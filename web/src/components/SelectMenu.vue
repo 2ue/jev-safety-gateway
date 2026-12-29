@@ -192,7 +192,7 @@ onBeforeUnmount(close)
         ref="menu"
         role="listbox"
         tabindex="-1"
-        class="fixed z-50 max-h-64 overflow-auto py-1 rounded-xl bg-surface-container-high border border-hairline shadow-lg focus:outline-none"
+        class="fixed z-50 max-h-64 overflow-auto overscroll-contain py-1 rounded-xl bg-surface-container-high border border-hairline shadow-lg focus:outline-none"
         :style="menuStyle"
         @keydown="onListKeydown"
       >

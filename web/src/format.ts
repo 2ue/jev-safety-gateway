@@ -90,10 +90,7 @@ export function deltaPctText(current: number, previous: number): string | null {
 export interface DecisionStyle {
   /** 主标签，随界面语言变化。 */
   label: string
-  /**
-   * 机器码（ALLOWED / BLOCKED / SKIPPED / FAIL_OPEN）。它是判定状态的稳定标识，
-   * 与 HTTP 方法、接口路径同类，因此**不随界面语言变化**。
-   */
+  /** 机器码（ALLOWED / BLOCKED / SKIPPED / ERROR）。 */
   code: string
   /** 前景文字色 class。 */
   text: string
@@ -105,7 +102,6 @@ export interface DecisionStyle {
   bar: string
 }
 
-/** 配色与机器码是静态的；只有 `label` 需要按当前语言求值，故用 getter 延迟到渲染时取。 */
 interface DecisionSpec extends Omit<DecisionStyle, 'label'> {
   labelKey: MessageKey
 }
@@ -137,7 +133,7 @@ const DECISION_SPECS: Record<string, DecisionSpec> = {
   },
   error: {
     labelKey: 'decision.error',
-    code: 'FAIL_OPEN',
+    code: 'ERROR',
     text: 'text-tertiary',
     badge: 'bg-tertiary-container/30 text-tertiary',
     dot: 'bg-tertiary',
@@ -169,6 +165,195 @@ function styleOf(spec: DecisionSpec): DecisionStyle {
 
 export function decisionStyle(d: Decision | string): DecisionStyle {
   return styleOf(DECISION_SPECS[d] ?? UNKNOWN_SPEC)
+}
+
+// --- 风险等级 / 动作 / 来源 / 作用域 / 严重级别 ---
+
+export interface RiskStyle {
+  label: string
+  badge: string
+  dot: string
+  text: string
+  bar: string
+}
+
+interface RiskSpec extends Omit<RiskStyle, 'label'> {
+  labelKey: MessageKey
+}
+
+const RISK_SPECS: Record<string, RiskSpec> = {
+  none: {
+    labelKey: 'risk.none',
+    badge: 'bg-secondary-container/30 text-secondary',
+    dot: 'bg-secondary',
+    text: 'text-secondary',
+    bar: 'bg-secondary',
+  },
+  suspicious: {
+    labelKey: 'risk.suspicious',
+    badge: 'bg-tertiary-container/40 text-tertiary',
+    dot: 'bg-tertiary',
+    text: 'text-tertiary',
+    bar: 'bg-tertiary',
+  },
+  risky: {
+    labelKey: 'risk.risky',
+    badge: 'bg-error-container text-error',
+    dot: 'bg-error',
+    text: 'text-error',
+    bar: 'bg-error',
+  },
+  unavailable: {
+    labelKey: 'risk.unavailable',
+    badge: 'bg-surface-bright text-on-surface-variant',
+    dot: 'bg-outline',
+    text: 'text-on-surface-variant',
+    bar: 'bg-outline',
+  },
+}
+
+const UNKNOWN_RISK: RiskSpec = {
+  labelKey: 'risk.unknown',
+  badge: 'bg-surface-container-high text-on-surface-variant',
+  dot: 'bg-outline',
+  text: 'text-outline',
+  bar: 'bg-outline',
+}
+
+export function riskStyle(level: string | undefined | null): RiskStyle {
+  const spec = RISK_SPECS[level ?? ''] ?? UNKNOWN_RISK
+  return {
+    get label() {
+      return t(spec.labelKey)
+    },
+    badge: spec.badge,
+    dot: spec.dot,
+    text: spec.text,
+    bar: spec.bar,
+  }
+}
+
+export interface ActionStyle {
+  label: string
+  badge: string
+  dot: string
+}
+
+interface ActionSpec extends Omit<ActionStyle, 'label'> {
+  labelKey: MessageKey
+}
+
+const ACTION_SPECS: Record<string, ActionSpec> = {
+  allow: {
+    labelKey: 'action.allow',
+    badge: 'bg-secondary-container/30 text-secondary',
+    dot: 'bg-secondary',
+  },
+  observe: {
+    labelKey: 'action.observe',
+    badge: 'bg-tertiary-container/40 text-tertiary',
+    dot: 'bg-tertiary',
+  },
+  block: {
+    labelKey: 'action.block',
+    badge: 'bg-error-container text-error',
+    dot: 'bg-error',
+  },
+  off: {
+    labelKey: 'action.off',
+    badge: 'bg-surface-bright text-on-surface-variant',
+    dot: 'bg-outline',
+  },
+}
+
+const UNKNOWN_ACTION: ActionSpec = {
+  labelKey: 'action.off',
+  badge: 'bg-surface-container-high text-on-surface-variant',
+  dot: 'bg-outline',
+}
+
+export function actionStyle(action: string | undefined | null): ActionStyle {
+  const spec = ACTION_SPECS[action ?? ''] ?? UNKNOWN_ACTION
+  return {
+    get label() {
+      return t(spec.labelKey)
+    },
+    badge: spec.badge,
+    dot: spec.dot,
+  }
+}
+
+const SOURCE_KEYS: Record<string, MessageKey> = {
+  local_rule: 'source.local_rule',
+  typesafe: 'source.typesafe',
+  openai: 'source.openai',
+  aliyun: 'source.aliyun',
+  qwenguard: 'source.qwenguard',
+  none: 'source.none',
+  unavailable: 'source.unavailable',
+  path: 'source.path',
+  iprule: 'source.iprule',
+  abuse: 'source.abuse',
+  response: 'source.response',
+}
+
+export function sourceLabel(source: string | undefined | null): string {
+  if (!source) return '-'
+  const key = SOURCE_KEYS[source]
+  return key ? t(key) : source
+}
+
+const SCOPE_KEYS: Record<string, MessageKey> = {
+  latest_turn: 'scope.latest_turn',
+  current_user: 'scope.current_user',
+  system: 'scope.system',
+  user_history: 'scope.user_history',
+  tool_results: 'scope.tool_results',
+}
+
+export function scopeLabel(scope: string): string {
+  const key = SCOPE_KEYS[scope]
+  return key ? t(key) : scope
+}
+
+const SEVERITY_KEYS: Record<string, MessageKey> = {
+  low: 'severity.low',
+  medium: 'severity.medium',
+  high: 'severity.high',
+  critical: 'severity.critical',
+}
+
+export function severityLabel(severity: string): string {
+  const key = SEVERITY_KEYS[severity]
+  return key ? t(key) : severity
+}
+
+const PROVIDER_KEYS: Record<string, MessageKey> = {
+  typesafe: 'provider.typesafe',
+  openai: 'provider.openai',
+  aliyun: 'provider.aliyun',
+  qwenguard: 'provider.qwenguard',
+}
+
+export function providerLabel(provider: string): string {
+  const key = PROVIDER_KEYS[provider]
+  return key ? t(key) : provider
+}
+
+/** 渠道 provider 徽章配色。 */
+export function providerBadge(provider: string): string {
+  switch (provider) {
+    case 'typesafe':
+      return 'bg-primary/15 text-primary'
+    case 'openai':
+      return 'bg-secondary/15 text-secondary'
+    case 'aliyun':
+      return 'bg-tertiary/15 text-tertiary'
+    case 'qwenguard':
+      return 'bg-surface-bright text-on-surface-variant'
+    default:
+      return 'bg-surface-container-high text-on-surface-variant'
+  }
 }
 
 /** HTTP 方法徽章色：POST/PUT/PATCH 走高亮，其余走中性。 */

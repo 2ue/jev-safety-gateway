@@ -2,6 +2,49 @@
 
 按版本汇总项目变更，最新版本在前。
 
+## 未发布（多渠道审核与本地规则）
+
+### 新增
+
+- 多渠道审核：内置 TypeSafe/JEV、OpenAI Moderations、阿里云 AI 安全围栏、自建 Qwen3Guard 四类 provider；渠道支持优先级、权重、并发上限、超时、故障切换、冷却与测试。
+- 本地规则前置拦截：关键词/正则规则支持边界、引用、否定、讨论、排除、窗口与 `min_matches`，内置 10 个默认关闭的模板；命中 `block` 短路不调用模型，命中 `observe` 记录后继续送审。
+- 统一风险等级（`none` / `suspicious` / `risky` / `unavailable`）与对外契约：统一错误包络、稳定错误码、`X-Safety-*` 响应头；新增 `docs/api/status-codes.md` 与 `docs/api/integration-guide.md`。
+- 审查范围可配置（最新一轮 / 全部对话 / 系统提示 / 工具输出等）；图片支持 `exclude` / `mixed` / `separate` 三种模式与 `image_fail_policy`。
+- 本地规则与大模型审核独立开关；`suspicious_action`、`fail_open`、`expose_review_details`、`trusted_proxies`、`log_retention_days` 等策略项。
+- 控制台新增「本地规则」页、审核渠道管理、审查范围/图片模式配置；审计页新增来源/渠道/规则/风险/分类筛选与详情展示；仪表盘与 IP 分析新增风险分布、来源分布、规则命中与渠道使用统计。
+- 本地规则批量操作：新增 `POST /api/local-rules/batch-create`、`batch-update`、`batch-delete`；控制台支持多选后批量设为拦截/观察/停用、批量修改字段、批量删除，以及按行批量新增关键词/正则规则。
+- 控制台新增「接入文档」左侧菜单页：快速接入、统一响应与状态码、四类审核渠道配置（明确区分阿里云 AI 安全围栏与自建 Qwen3Guard）、本地规则批量 API、审查范围/图片模式、审计排障与上线检查清单，并提供完整 Markdown 文档下载。
+- 审核渠道支持同一 provider 配置多个渠道；禁用状态允许先保存占位配置（如阿里云暂未填 AccessKey、自建 Qwen 暂未启动），启用时再校验完整 provider 配置。
+- 管理 API 新增 `/api/review-channels`、`/api/local-rules`（含 preview/templates/import/export）、`/api/logs/facets`、`/api/logs/export-token` 等；管理响应增加安全头、CSP、1 MiB 请求体限制、登录限速、会话上限与一次性导出 token。
+- 全局与渠道级配置抽离：全局新增 `dedup_max_entries`（默认 100000）、`review_cooldown_sec`（30）、`review_cooldown_rate_limit_sec`（60）、`review_cooldown_auth_sec`（300）、`review_retry_after_max_sec`（600）；渠道新增 `cooldown_sec`（0 继承全局，>0 覆盖常规/限流/鉴权冷却，`Retry-After` 优先）。
+- 渠道级长输入支持：`max_state_chars` 作为全局默认上限（1–200000），渠道 `max_input_chars` 为 0 时继承、>0 时单独覆盖至 200000（可分别配置 100000 / 200000 的长文本渠道）；文本提取上限提升至 1,000,000 字符，`clamp` 时审计尝试记录 `input_clamped`。
+- 本地规则扫描上限独立可配：新增 `local_rules_max_scan_chars`（默认 500000，≥1，无固定上限，热更新），每个作用域单独截断扫描，与大模型渠道 `max_input_chars` / `max_state_chars` 无关；本地规则页新增对应配置卡片。
+- 全局可配置限制与取消硬编码产品上限：本地规则不再限制规则总数、名称/分类长度、关键词组/关键词数量与长度、正则条数/长度、排除词/路由数量、上下文窗口 50–2000、`min_chars` 200000、`min_matches` 16、排序值 ±100000；保留的资源护栏全部改为全局配置：`extract_max_chars`（1000000）、`inspect_max_body_bytes`（8388608）、`response_max_body_bytes`（33554432）、`image_max_count` / `image_max_bytes` / `image_max_total_bytes`（8 / 5242880 / 20971520）、`local_rule_max_bytes`（262144）、`local_rule_max_regex_instructions`（8192）、`local_rules_max_hits`（128）、`local_rules_max_context_chars`（240）、`local_rules_max_events`（32768）、`local_rules_batch_max`（500）、`review_channel_max_api_keys`（20）、`abuse_max_tracker_entries`（100000）、`abuse_max_strikes_per_ip`（1000）；设置页新增「可配置限制」分组，本地规则页批量新增/表单校验同步读取全局配置；文档与测试同步更新。
+- multipart 单字段上限可配：新增 `multipart_max_field_kb`（默认 2048 KiB，范围 64–8192），只限制 multipart/form-data 单个文本字段的提取长度；文件上传本身不送审，整个请求体仍受 `inspect_max_body_bytes`（默认 8 MiB，可配置）检查上限。
+- 审计异步队列可配：新增 `audit_queue_size`（8192，256–65536）、`audit_batch_size`（100，1–1000）、`audit_flush_interval_ms`（50，10–5000），队列容量/批量/刷新间隔均支持热更新；`/api/state` 的 `audit.queue_cap` 反映当前配置。
+- 渠道多 API Key 密钥池：`new_api_keys` 追加、`remove_api_keys` 按下标移除、`clear_api_keys` 清空、`api_keys_masked` 只读掩码（最多 `review_channel_max_api_keys` 个，默认 20）；请求轮询使用，Key 遇 401/403/429 只冷却该 Key 并在本次请求内自动换下一个 Key，全部 Key 冷却时跳过渠道（`key_cooldown`）。
+- 渠道级限流与半开探测：新增渠道 `rate_limit_rps` / `rate_limit_burst` 令牌桶（超出时直接标记 `rate_limited` 并故障切换，不排队等待）；渠道冷却到期后只放行一个半开探测请求，探测期间其他请求记录 `half_open` 并切换渠道，成功恢复、失败重新冷却；健康接口返回 `half_open` 与每 Key 状态。
+- 新增后续改造路线文档 [docs/features/future-roadmap.md](docs/features/future-roadmap.md)，记录分片、消息级/分片缓存、Redis、开源库评估、同类项目借鉴与压测计划。
+
+### 改进与修复
+
+- 模块与命名中性化：Go module 改为 `safety-gateway`，入口改为 `cmd/safety-gateway`，二进制/服务名改为 `safety-gateway`，环境变量统一为 `SAFETY_*`；移除旧 `internal/jev`、`internal/scorecache` 与 JEV 密钥池。
+- 审核结果去重缓存改为 `internal/verdictcache`，缓存 key 覆盖渠道配置哈希；审计写入改为异步批量 `internal/audit`。
+- 相同内容去重增加并发合并：并发相同送审内容只触发一次渠道调用，等待者复用结果；失败不缓存，主请求取消时等待者自动接管。
+- 请求体检查增加并发与字节预算；可信代理判断；图片提取限制与 URL 脱敏；CSV 导出公式注入转义；数据目录/数据库文件权限收紧为 0700/0600。
+- 修复 `image_fail_policy=allow` 在仅图片、无图片渠道或图片渠道失败场景下误返回不可用的问题；`input_too_long` 始终返回 413。
+- 修复弹窗/抽屉滚动穿透：统一引用计数锁定 body 滚动，弹窗与抽屉滚动区域及下拉列表增加 `overscroll-contain`。
+- 修复代理转发响应中 `X-Safety-Request-Id` 与 `X-Safety-Contract-Version` 重复写入的问题。
+- 渠道健康状态新增 `saturated` 字段：并发已满时控制台显示「并发已满」而不是「最近错误」。
+- 去重缓存改为基于 `hashicorp/golang-lru/v2` 的 O(1) LRU 实现，容量由 `dedup_max_entries` 控制并支持热更新 `Resize`。
+- 503 `review_unavailable` 返回 `Retry-After`：取本次尝试渠道的最短剩余冷却秒数；并发排队超时按 `review_queue_timeout_ms` 向上取整；检查容量忙固定返回 `Retry-After: 1`。
+- `/api/state` 新增 `audit: {dropped, queue_len, queue_cap}` 异步审计队列指标；设置页新增冷却、重试上限、去重缓存上限与渠道冷却覆盖配置；审计详情展示 `input_clamped`。
+- 修复正则规则在 `min_matches > 16` 时因固定只收集 8 个命中而永不命中的问题；本地规则预览不再固定截断为 16 条，改为按 `local_rules_max_hits` 返回并标记 `truncated`。
+- 控制台设置页新增「可配置限制」分组（15 项全局限制）；本地规则页批量新增行数上限读取 `local_rules_batch_max`，表单移除硬编码的关键词组数/关键词数/长度/正则条数/排除词/路由/窗口/命中次数/排序范围校验；`local_rules_max_scan_chars` 输入不再限制上限。
+- 内存与稳定性加固（取消本地规则限制后）：本地规则编译引擎缓存改为仅保留当前规则集（避免更新/删除大规则后旧编译结果滞留），按 Store 规则快照键缓存编译结果、避免每次请求序列化/哈希整份规则；评估时每个作用域只截断/小写/生成引用掩码一次，并为无排除词/否定/讨论的规则跳过上下文构造；滥用追踪容量下调时在下一次命中立即裁剪到新上限。补充规则集哈希/缓存、滥用容量裁剪与 413 小上限回归测试。\n- 修复 separate 图片送检 pass 误携带文本的问题。
+- 修复审核渠道 Provider 每次调用都新建 HTTP 客户端与连接池的问题：注册表改为复用共享 Provider 实例，压测下连接和句柄不再随请求线性增长，空闲连接按 90 秒超时回收。
+- 提取阶段按 `MaxExtractChars`（1,000,000 字符）统一截断每个作用域，并优化 `Clamp` 与 `contentText` 避免为长文本复制整段 rune 切片/内容，显著降低大请求瞬时内存峰值。
+
 ## v1.0.1
 
 汇总 `v1.0.0` 标签之后的提交及本次更新。

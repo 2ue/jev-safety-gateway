@@ -18,7 +18,7 @@ import (
 // same submission, hence the same verdict and the same dedup cache key. The
 // pass is a single scan with a lookup table that allocates nothing unless a run
 // actually decodes (measured ~1.5 GB/s, i.e. microseconds for the sizes that
-// reach JEV, against a JEV round trip of ~300 ms), and decoding only ever
+// reach review, against a review round trip of ~300 ms), and decoding only ever
 // shortens the text — base64 is four characters per three bytes — so it cannot
 // push the user's own text out of max_state_chars.
 const (
@@ -59,7 +59,7 @@ var b64Byte = func() (t [256]bool) {
 // ExpandBase64 replaces long base64 runs in text with the text they encode,
 // when they encode plausible text at all. Runs that do not decode — hashes,
 // ids, image and audio data — are left exactly as they were, so the text sent
-// to JEV is never mangled into something else.
+// to review is never mangled into something else.
 //
 // Base64url (`-`/`_`) and unpadded variants are deliberately not matched:
 // guessing an offset for an unpadded run decodes garbage, and a JWT or a UUID

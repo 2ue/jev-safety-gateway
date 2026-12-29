@@ -8,7 +8,7 @@ import "strings"
 // like the `system` field the message extractors already ignore on purpose —
 // and they are large. A first turn in this repository carries ~24 KB of them,
 // more than the proxy's max_state_chars (16 KB), so the clamp kept the
-// boilerplate and cut the user's own prompt off the end: JEV scored the
+// boilerplate and cut the user's own prompt off the end: the review channel scored the
 // client's context and never saw the input it was asked about. Every new
 // session's first turn was blocked at ~0.10 because the rules text itself reads
 // as risky to the safety model.

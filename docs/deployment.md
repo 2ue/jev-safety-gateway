@@ -11,8 +11,8 @@
 |---|---|---|---|
 | 适用 | 首选，升级最省事 | 已有 Linux 主机、不想引入 Docker | Windows 主机 |
 | 安装 | `docker compose up -d --build` | `sudo ./install.sh` | `.\scripts\install-service.ps1` |
-| 数据位置 | 部署目录下的 `./data/` | `/var/lib/jev-safety-gateway/` | `%ProgramData%\jev-safety-gateway\data\` |
-| 日志 | `docker compose logs` | `journalctl -u jev-safety-gateway` | `%ProgramData%\jev-safety-gateway\logs\gateway.log` |
+| 数据位置 | 部署目录下的 `./data/` | `/var/lib/safety-gateway/` | `%ProgramData%\safety-gateway\data\` |
+| 日志 | `docker compose logs` | `journalctl -u safety-gateway` | `%ProgramData%\safety-gateway\logs\gateway.log` |
 | 开机自启 | `restart: unless-stopped` | systemd `enable` | SCM `start= auto` |
 | 崩溃重启 | 同上 | `Restart=always` | SCM failure actions |
 | 优雅停机 | `docker stop` | `systemctl stop` | `sc.exe stop` |
@@ -39,28 +39,26 @@
 
 ### 升级前必须备份
 
-数据库是 SQLite 三件套：`jev-safety-gateway.db`、`.db-wal`、`.db-shm`。
+数据库是 SQLite 三件套：`safety-gateway.db`、`.db-wal`、`.db-shm`。
 
 **`-wal` 可能远大于主库**（实测主库 40 KB / WAL 3.4 MB），数据主要落在 WAL 里——只留主库等于没备份。
 备份必须整体做，且要在**服务停止后**做，否则 WAL 可能还在被写入。
 
 各方式的备份命令见对应章节。
 
-### 表结构变更需要手工处理
+### 表结构变更
 
-`internal/config/store.go` 的 `migrate()` 只有 `CREATE TABLE IF NOT EXISTS`，没有 `ALTER`，也没有
-`PRAGMA user_version`。这带来两种截然不同的升级行为：
+`internal/config/store.go` 的 `migrate()` 使用 `CREATE TABLE IF NOT EXISTS` 创建新表，并对 `logs`
+表按列检查补齐新增列（`ALTER TABLE ... ADD COLUMN`），同时写入 `schema_version`。升级行为：
 
-- **加配置项：安全。** 设置是以 JSON blob 存在 `kv` 表里的，`load()` 把 blob 解码在 `DefaultSettings()`
+- **加配置项：安全。** 设置是以 JSON blob 存在 `settings` 表里的，`load()` 把 blob 解码在 `DefaultSettings()`
   **之上**，所以老库里缺的键会保持新版本的默认值，而不是读成零值。
-- **给表加列：不安全。** `logs` 表已存在时 `CREATE TABLE IF NOT EXISTS` 会被跳过，新列不会补上，
-  任何引用该列的查询会直接 `no such column` 失败。
-- **加新表：安全。** 全新的表——例如持久化 IP 封禁/白名单规则的 `ip_rules` 表——由 `CREATE TABLE
-  IF NOT EXISTS` 自动创建，不触碰既有表，升级后启动即生效、无需手工操作；老库首次启动时该表为空
-  （不影响内存态 abuse 自动封禁，二者互补）。
+- **给 `logs` 加列：自动。** `migrate()` 会检查 `hasColumn` 并补列；新增列应同时加入 `migrate()` 的补列清单。
+- **加新表：安全。** 全新的表——例如 `review_channels`、`local_rules`、`ip_rules`——由 `CREATE TABLE
+  IF NOT EXISTS` 自动创建，不触碰既有表，升级后启动即生效、无需手工操作。
+- **其他既有表加列：** 需要手工 `ALTER TABLE` 或补充迁移逻辑。
 
-所以：**升级前先看 release notes 有没有提到表结构变化**。如果有，按说明在服务停止时手工执行 `ALTER TABLE`，
-再启动新版本。数据库里没有版本号可以查，无法从库本身判断它是什么结构——这也是必须保留备份的原因。
+升级前仍建议先看 release notes 并备份数据库。
 
 ## 数据与配置的位置
 
@@ -69,12 +67,12 @@
 | 场景 | 数据库 | 说明 |
 |---|---|---|
 | 开发机直接跑 | 仓库根 `data/` | 相对启动时的工作目录。**不受版本控制，删了无法找回** |
-| Docker | 部署目录下的 `./data/` | compose 把它绑定挂载到容器内 `/data`（旧版用具名卷，见下方迁移） |
-| Linux 裸机 | `/var/lib/jev-safety-gateway/` | systemd `StateDirectory` 管理 |
-| Windows 服务 | `%ProgramData%\jev-safety-gateway\data\` | 安装脚本创建 |
+| Docker | 部署目录下的 `./data/` | compose 把它绑定挂载到容器内 `/data` |
+| Linux 裸机 | `/var/lib/safety-gateway/` | systemd `StateDirectory` 管理 |
+| Windows 服务 | `%ProgramData%\safety-gateway\data\` | 安装脚本创建 |
 
-配置**不**在这些文件里——运行时配置（上游地址、阈值、密钥、口令）全部存在 SQLite 里，是唯一真源。
-环境变量只在**首次启动**时提供初始值，之后不再覆盖已存在的值（见 `cmd/jev-safety-gateway/main.go` 的 `bootstrap`）。
+配置**不**在这些文件里——运行时配置（上游地址、审核渠道、本地规则、阈值、口令）全部存在 SQLite 里，是唯一真源。
+环境变量只在**首次启动**时提供初始值（`SAFETY_UPSTREAM_URL`、`SAFETY_ADMIN_PASSWORD`，以及可选的 `SAFETY_SETUP_TOKEN`），之后不再覆盖已存在的值（见 `cmd/safety-gateway/main.go` 的 `bootstrap`）。
 
 > 仓库里的 `data/` 是开发机的运行态，**不要删除其中任何文件**。`rm` 不进回收站、本机没有卷影副本，
 > 删掉就是永久丢失。生产部署请用上表里各自的独立路径，与仓库树分开。
@@ -109,34 +107,14 @@ docker compose up -d --build
 提交号与构建时间不在构建上下文里（`.git` 被 `.dockerignore` 排除），想带上就显式传：
 
 ```bash
-JEV_COMMIT=$(git rev-parse --short HEAD) \
-JEV_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+SAFETY_COMMIT=$(git rev-parse --short HEAD) \
+SAFETY_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
 docker compose up -d --build
 ```
-
-### 从旧版具名卷迁移（一次性）
-
-旧版 compose 把数据库放在具名卷 `jev-safety-gateway-data` 里，现在改为绑定挂载 `./data`。
-**用旧版部署过的，升级前务必先把卷里的数据搬过来**，否则 `up -d` 之后容器会以一个空库启动
-（旧卷不会被自动删除，数据仍在，搬完确认无误后再留着做保险）：
-
-```bash
-docker compose stop
-mkdir -p ./data
-docker run --rm \
-  -v jev-safety-gateway-data:/from \
-  -v "$PWD/data":/to \
-  alpine sh -c 'cp -a /from/. /to/'
-sudo chown -R 10001:10001 ./data   # 上面是 root 写的文件，得改回容器用户的属主
-docker compose up -d --build
-```
-
-（PowerShell 把 `"$PWD/data"` 写成 `"${PWD}/data"`。）若跳过这步而以空库启动，需要重新设
-管理员口令、重填上游地址与 JEV 密钥；审计日志与封禁规则仍留在旧卷里，恢复步骤同上。
 
 ### 配置
 
-打开 `http://<主机>:8081` 完成首次设置：管理员口令 → 上游地址 → 至少一个 JEV 密钥。
+打开 `http://<主机>:8081` 完成首次设置：管理员口令 → 上游地址 → 至少一个审核渠道（TypeSafe/JEV、OpenAI、阿里云 AI 安全围栏或 Qwen3Guard）。若设置了 `SAFETY_SETUP_TOKEN`，首次设置口令时还需输入该令牌。
 远程机器用 SSH 隧道，不要把 8081 暴露到公网：
 
 ```bash
@@ -163,7 +141,7 @@ docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} aliases={{
 
 ```yaml
 services:
-  jev-safety-gateway:
+  safety-gateway:
     # ...原有内容不动...
     networks:
       - default
@@ -191,7 +169,6 @@ docker compose stop                 # 优雅停机，在途请求放完
 docker compose up -d --build
 ```
 
-> 从旧版具名卷升级上来的，先做一次上文的「从旧版具名卷迁移」，再做这一步。
 
 ### 备份与恢复
 
@@ -200,7 +177,7 @@ docker compose up -d --build
 ```bash
 # 备份（必须先停：WAL 停止写入后再打包）
 docker compose stop
-tar czf "jev-safety-gateway-$(date +%F).tar.gz" -C ./data .
+tar czf "safety-gateway-$(date +%F).tar.gz" -C ./data .
 docker compose start
 ```
 
@@ -233,13 +210,13 @@ docker compose logs -f
 发布包解压后目录里就有 `install.sh`：
 
 ```bash
-tar xzf jev-safety-gateway-<版本>-linux-amd64.tar.gz
-cd jev-safety-gateway-<版本>-linux-amd64
+tar xzf safety-gateway-<版本>-linux-amd64.tar.gz
+cd safety-gateway-<版本>-linux-amd64
 sudo ./install.sh
 ```
 
-脚本是幂等的，重复执行即为升级。它会：建系统用户 `jev-safety-gateway`、装二进制到
-`/usr/local/bin/`、装 unit 到 `/etc/systemd/system/`、按需生成 `/etc/jev-safety-gateway/env`
+脚本是幂等的，重复执行即为升级。它会：建系统用户 `safety-gateway`、装二进制到
+`/usr/local/bin/`、装 unit 到 `/etc/systemd/system/`、按需生成 `/etc/safety-gateway/env`
 （权限 `0600`）、`systemctl enable --now`。
 
 **它从不删除、也从不覆盖数据库与配置。** 卸载（`sudo ./install.sh --uninstall`）同样保留它们，
@@ -248,8 +225,8 @@ sudo ./install.sh
 ### 配置
 
 ```bash
-sudo nano /etc/jev-safety-gateway/env      # 上游地址、JEV 密钥、管理员口令
-sudo systemctl restart jev-safety-gateway
+sudo nano /etc/safety-gateway/env      # 上游地址、管理员口令（审核渠道在控制台配置）
+sudo systemctl restart safety-gateway
 ```
 
 也可以留空，直接在控制台里配。远程访问控制台用 SSH 隧道：
@@ -262,7 +239,7 @@ ssh -L 8081:127.0.0.1:8081 <user>@<host>
 覆盖 unit 里的安全默认值。需要改动请用 systemd drop-in：
 
 ```bash
-sudo systemctl edit jev-safety-gateway
+sudo systemctl edit safety-gateway
 ```
 
 ### 升级
@@ -275,10 +252,10 @@ sudo ./install.sh          # 重新解压新版本包后执行，幂等
 ### 备份与恢复
 
 ```bash
-sudo systemctl stop jev-safety-gateway
-sudo tar czf ~/jev-safety-gateway-$(date +%F).tar.gz \
-  /var/lib/jev-safety-gateway /etc/jev-safety-gateway
-sudo systemctl start jev-safety-gateway
+sudo systemctl stop safety-gateway
+sudo tar czf ~/safety-gateway-$(date +%F).tar.gz \
+  /var/lib/safety-gateway /etc/safety-gateway
+sudo systemctl start safety-gateway
 ```
 
 恢复：停服务 → 解包覆盖两个目录 → 起服务。
@@ -286,10 +263,10 @@ sudo systemctl start jev-safety-gateway
 ### 日志
 
 ```bash
-journalctl -u jev-safety-gateway -f
+journalctl -u safety-gateway -f
 ```
 
-由 journald 负责轮转，**不要**设 `JEV_LOG_FILE`（那会让应用自己写文件并轮转，与 journald 重复）。
+由 journald 负责轮转，**不要**设 `SAFETY_LOG_FILE`（那会让应用自己写文件并轮转，与 journald 重复）。
 
 ### 没有 CI 时的手工构建
 
@@ -303,11 +280,11 @@ NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 for arch in amd64 arm64; do
   CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath \
     -ldflags="-s -w -X main.version=$VERSION -X main.commit=$COMMIT -X main.buildTime=$NOW" \
-    -o jev-safety-gateway ./cmd/jev-safety-gateway
+    -o safety-gateway ./cmd/safety-gateway
   # 与 release.yml 相同的包内布局
-  pkg="jev-safety-gateway-$VERSION-linux-$arch"
-  mkdir -p "dist/$pkg" && cp jev-safety-gateway "dist/$pkg/" && \
-    cp deploy/systemd/jev-safety-gateway.service deploy/systemd/env.example \
+  pkg="safety-gateway-$VERSION-linux-$arch"
+  mkdir -p "dist/$pkg" && cp safety-gateway "dist/$pkg/" && \
+    cp deploy/systemd/safety-gateway.service deploy/systemd/env.example \
        deploy/linux/install.sh docs/deployment.md "dist/$pkg/" && \
     chmod +x "dist/$pkg/install.sh" && \
     tar czf "dist/$pkg.tar.gz" -C dist "$pkg"
@@ -319,14 +296,14 @@ done
 ## 方式三：Windows 服务
 
 原生 Windows 服务，**不需要 nssm 之类的外部包装器**：二进制自身带服务支持
-（`cmd/jev-safety-gateway/entry_windows.go`），`sc.exe` 直接指向 exe。
+（`cmd/safety-gateway/entry_windows.go`），`sc.exe` 直接指向 exe。
 
 ### 安装
 
 以**管理员身份**打开 PowerShell：
 
 ```powershell
-.\scripts\build-local-test.ps1        # 先产出二进制到 out\jev-safety-gateway\
+.\scripts\build-local-test.ps1        # 先产出二进制到 out\safety-gateway\
 .\scripts\install-service.ps1
 ```
 
@@ -338,13 +315,13 @@ done
 有读写权限：
 
 ```powershell
-.\scripts\install-service.ps1 -ServiceAccount 'NT SERVICE\jev-safety-gateway'
+.\scripts\install-service.ps1 -ServiceAccount 'NT SERVICE\safety-gateway'
 ```
 
 ### 配置
 
 密钥**不**默认写进注册表。装完后打开 `http://127.0.0.1:8081` 在控制台里配置管理员口令、上游地址
-与 JEV 密钥——推荐这样做，注册表对管理员与 SYSTEM 可读。
+与审核渠道——推荐这样做，注册表对管理员与 SYSTEM 可读。
 
 需要无人值守首次配置时，用 `-EnvFile` 传入一个 `KEY=VALUE` 文件：
 
@@ -360,26 +337,26 @@ done
 .\scripts\install-service.ps1        # 停服务 → 换二进制 → 再起；data\ 与 logs\ 原样保留
 ```
 
-旧二进制会自动备份为 `jev-safety-gateway.exe.<时间戳>.bak`。
+旧二进制会自动备份为 `safety-gateway.exe.<时间戳>.bak`。
 
 ### 备份与恢复
 
 ```powershell
-Stop-Service jev-safety-gateway
-Compress-Archive -Path "$env:ProgramData\jev-safety-gateway" `
-  -DestinationPath "$env:USERPROFILE\jev-safety-gateway-$(Get-Date -Format yyyyMMdd).zip"
-Start-Service jev-safety-gateway
+Stop-Service safety-gateway
+Compress-Archive -Path "$env:ProgramData\safety-gateway" `
+  -DestinationPath "$env:USERPROFILE\safety-gateway-$(Get-Date -Format yyyyMMdd).zip"
+Start-Service safety-gateway
 ```
 
 恢复：停服务 → 解压覆盖 → 起服务。
 
 ### 日志
 
-SCM 不提供控制台，stdout/stderr 会被丢弃，所以安装脚本设了 `JEV_LOG_FILE`，应用自己写文件并按
+SCM 不提供控制台，stdout/stderr 会被丢弃，所以安装脚本设了 `SAFETY_LOG_FILE`，应用自己写文件并按
 10 MiB 轮转、保留 3 份：
 
 ```powershell
-Get-Content "$env:ProgramData\jev-safety-gateway\logs\gateway.log" -Wait -Tail 50
+Get-Content "$env:ProgramData\safety-gateway\logs\gateway.log" -Wait -Tail 50
 ```
 
 ### 卸载
@@ -411,16 +388,16 @@ IP 风险分析页的「全球与区域威胁来源分布」「攻击特征与 A
   代理转发（`proxy.ServeHTTP`）从不调用它，运行时也不联网。
 - **缺失即降级**。路径为空、文件不存在或打不开 → 该维度关闭、启动不失败、面板保持未接入。
 
-用两个**基础设施环境变量**开启（每次启动读取，与 `JEV_DB_PATH` 同类，**不写入数据库、
+用两个**基础设施环境变量**开启（每次启动读取，与 `SAFETY_DB_PATH` 同类，**不写入数据库、
 控制台里改不了**）：
 
 | 变量 | 指向 |
 |---|---|
-| `JEV_GEOIP_COUNTRY_DB` | 本地 `GeoLite2-Country.mmdb` 的路径 |
-| `JEV_GEOIP_ASN_DB` | 本地 `GeoLite2-ASN.mmdb` 的路径 |
-| `JEV_GATEWAY_LAT` / `JEV_GATEWAY_LON` | 可选：本网关的部署坐标（十进制度，WGS84），见下 |
+| `SAFETY_GEOIP_COUNTRY_DB` | 本地 `GeoLite2-Country.mmdb` 的路径 |
+| `SAFETY_GEOIP_ASN_DB` | 本地 `GeoLite2-ASN.mmdb` 的路径 |
+| `SAFETY_GATEWAY_LAT` / `SAFETY_GATEWAY_LON` | 可选：本网关的部署坐标（十进制度，WGS84），见下 |
 
-`JEV_GATEWAY_LAT` / `JEV_GATEWAY_LON` 只用来源图上的**中心节点**：各来源标点向它汇聚。
+`SAFETY_GATEWAY_LAT` / `SAFETY_GATEWAY_LON` 只用来源图上的**中心节点**：各来源标点向它汇聚。
 网关自身的公网出口 IP 离线不可知（可能藏在 nginx 或 NAT 之后），所以这个位置只能由运维
 **声明**，不做推断。两个都必须给且落在纬度 −90..90、经度 −180..180 才算声明；只给一个、
 给不出数或超出范围会被忽略并打一行日志，等同于没配（图里只画来源标点，不画中心节点与
@@ -432,9 +409,9 @@ IP 风险分析页的「全球与区域威胁来源分布」「攻击特征与 A
 - **Docker / compose**：`docker-compose.yml` 已把 `./geoip` 只读挂到容器 `/geoip`，两个 env 的默认值
   也已指向容器内路径——**把 `GeoLite2-Country.mmdb` / `GeoLite2-ASN.mmdb` 放进部署目录的 `./geoip/`
   即可**，不用改任何配置（目录为空 = 该维度关闭；`.mmdb` 已在 `.gitignore` 里，不会被误提交）。
-- **Linux 裸机（systemd）**：在 `/etc/jev-safety-gateway/env` 里填**绝对路径**（见 `env.example` 注释）。
+- **Linux 裸机（systemd）**：在 `/etc/safety-gateway/env` 里填**绝对路径**（见 `env.example` 注释）。
   若 unit 开了沙箱（`ProtectSystem` / `ReadOnlyPaths`），数据库须放在服务可读的路径下，
-  例如 `/etc/jev-safety-gateway/geoip/`。
+  例如 `/etc/safety-gateway/geoip/`。
 - **Windows 服务**：`install-service.ps1` 的 `-EnvFile` 会把 `KEY=VALUE` 写进服务注册表的
   `Environment`，两条 GeoIP 变量走同一通道即可，值填绝对路径。
 
@@ -460,7 +437,7 @@ IP 风险分析页的「全球与区域威胁来源分布」「攻击特征与 A
 ## 反向代理
 
 `nginx/gateway.conf` 是可直接使用的示例，默认 `upstream` 写的是 `127.0.0.1:8080`（裸机口径）。
-若 nginx 与网关都在 compose 里，改成服务名 `jev-safety-gateway:8080`。
+若 nginx 与网关都在 compose 里，改成服务名 `safety-gateway:8080`。
 
 ```bash
 sudo cp nginx/gateway.conf /etc/nginx/conf.d/ && sudo nginx -t && sudo nginx -s reload
@@ -473,9 +450,9 @@ sudo cp nginx/gateway.conf /etc/nginx/conf.d/ && sudo nginx -t && sudo nginx -s 
 覆盖的前提是**网关只经这一层访问**；nginx 前面还有 CDN / 另一级代理时要改成信任链的写法，
 否则拿到的是上一跳的地址。
 
-> ⚠️ 网关对 `X-Forwarded-For` 的信任是**无条件**的（`clientIP` 不做可信代理判断，这是刻意的，
-> 见 `internal/proxy/proxy.go` 的注释）。所以「代理口只绑 127.0.0.1」不是加固建议而是这套配置的
-> **前置条件**——见下一节。
+> 网关只信任来自可信代理的 `X-Forwarded-For`：默认信任回环与私有网段，可在控制台「设置 → 安全防护 →
+> 可信代理」用 `trusted_proxies`（逗号分隔 CIDR）覆盖。nginx 示例使用**覆盖**写法，避免客户端伪造第一段；
+> 若 nginx 前面还有 CDN，请把 CDN 网段加入 `trusted_proxies` 并改为信任链写法。
 
 ## 公网加固（防端口扫描）
 
@@ -493,7 +470,7 @@ sudo cp nginx/gateway.conf /etc/nginx/conf.d/ && sudo nginx -t && sudo nginx -s 
 Docker 默认的 `-p 8080:8080` 会把代理口直接放到公网，那有两条路可绕过 nginx：扫描器直连 8080
 就跳过了全部 nginx 规则；客户端也能自己伪造 `X-Forwarded-For`，既绕过封禁、也能把任意 IP 封掉。
 所以 compose 现在发布的是 `127.0.0.1:8080:8080`。容器内仍监听所有接口，同一 compose 网络里的
-nginx 用服务名 `jev-safety-gateway:8080` 照样直连。
+nginx 用服务名 `safety-gateway:8080` 照样直连。
 
 **裸机同理，但 unit 写死的是 `:8080`（所有接口）**，需要你自己确认公网进不来，例如只放行 nginx 所在链路：
 
@@ -524,7 +501,7 @@ nginx 的 deny-list 只能拦「猜得到的坏路径」，对付不了「猜不
 
 - **路径白名单**（`path_allowlist_enabled`）：开启后，既不在内置接口表里、也不在下方前缀里的路径，
   直接返回 404，**不转发上游**。404 的响应体刻意做成上游 `not_found` 的形状，且不带
-  `X-JEV-Gateway` 头，扫描器无法从响应里认出网关。审计行记为 `kind=path` / `decision=block`，
+  `X-Safety-*` 指纹头（仅保留 `X-Safety-Request-Id` 与 `X-Safety-Contract-Version`），扫描器无法从响应里认出网关。审计行记为 `kind=path` / `decision=block`，
   与控制台里「内容拦截」区分开。
 - **前缀清单**（`path_allowlist_prefixes`，默认 `/v1/,/v1beta/`）：裸机部署时若客户端走的是
   `https://api.example.com/`（前缀被 nginx 剥掉）之类，把这些前缀加进来即可。留空回落默认值。
@@ -556,14 +533,14 @@ curl -s -o /dev/null -w '%{http_code}\n' https://<你的域名>/wp-login.php  # 
 | 现象 | 多半是 |
 |---|---|
 | 控制台打不开 | 它只绑 `127.0.0.1:8081`。远程请用 SSH 隧道，不要改绑 `0.0.0.0` |
-| 一直 `error` / fail-open 放行 | JEV 密钥无效或网络不通。看日志里的 `jev evaluation error` |
-| 正常内容被拦 | 调「安全阈值」（默认 0.5）或改「安全判定指令」。分数越接近 1 越安全 |
-| 有害内容放行 | 同上，反方向调 |
+| 一直 `error` / fail-open 放行 | 审核渠道凭据无效、渠道不可用或网络不通。看审计详情里的渠道尝试与错误码 |
+| 正常内容被拦 | 调审核渠道的「安全阈值」或「安全判定指令」，或检查本地规则是否误命中 |
+| 有害内容放行 | 同上，反方向调；确认 `llm_review_enabled` / `local_rules_enabled` 与渠道启用状态 |
 | 想临时全放行 | 控制台关掉「启用过滤」总开关 |
 | 服务起不来（Windows） | 端口被占用、数据目录不可写、服务账号权限不足。看 `logs\gateway.log` |
-| 服务起不来（Linux） | `journalctl -u jev-safety-gateway -n 50` |
-| 忘了管理员口令 | **不要删库**。备份三件套后只删 `kv` 表里的 `admin_hash` 一行，详见 README「常见问题」 |
-| 大文件上传被拒 | 检查 `reject_oversize_body`（默认关）。关着时超 8 MiB 的包体原样转发不送检 |
+| 服务起不来（Linux） | `journalctl -u safety-gateway -n 50` |
+| 忘了管理员口令 | **不要删库**。备份三件套后只删 `settings` 表里的 `admin_hash` 一行，详见 README「常见问题」 |
+| 大文件上传被拒 | 检查 `reject_oversize_body`（默认关）。关着时超过 `inspect_max_body_bytes`（默认 8 MiB，可配置）的包体原样转发不送检 |
 | 正常接口被 404、审计里 `kind=path` | 开了「路径白名单」但客户端前缀没列进「前缀清单」。补上前缀，或先关掉白名单 |
 | 扫描器能绕过 nginx / 冒充来源 IP | 代理口被直接暴露了。compose 用 `127.0.0.1:8080:8080`，裸机加防火墙，见「公网加固」 |
 

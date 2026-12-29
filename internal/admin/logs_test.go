@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"jev-safety-gateway/internal/config"
+	"safety-gateway/internal/config"
 )
 
 // 审计页的筛选条件与模型下拉都走这里：新增的模型选项端点、以及 /api/logs 新增的
@@ -128,7 +128,7 @@ func TestLogsEndpointFiltersByPathIPAndModel(t *testing.T) {
 			}
 			var out struct {
 				Items []config.LogEntry `json:"items"`
-				Total int64              `json:"total"`
+				Total int64             `json:"total"`
 			}
 			if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 				t.Fatalf("decode response: %v", err)
@@ -211,21 +211,39 @@ func TestLogsExportRequiresToken(t *testing.T) {
 	}
 }
 
-// 导出走的是浏览器下载，<a download> 带不了请求头，所以只有这条路由额外接受
-// 查询串里的 token；其它 /api/* 路由仍只认 Authorization 头。
+// 导出走的是浏览器下载，<a download> 带不了请求头，所以这条路由额外接受
+// 一次性导出 token（由 POST /api/logs/export-token 签发）；会话 token 不能
+// 放在查询串里，其它 /api/* 路由仍只认 Authorization 头。
 func TestLogsExportAcceptsQueryToken(t *testing.T) {
 	h, store := newTestHandler(t)
 	seedLogs(t, store)
+	session := loginToken(t, h)
 
 	if w := getWithToken(t, h, "/api/logs/export?token=bogus", ""); w.Code != http.StatusUnauthorized {
 		t.Errorf("bogus query token = %d, want 401", w.Code)
 	}
-	w := getWithToken(t, h, "/api/logs/export?token="+loginToken(t, h), "")
+	if w := getWithToken(t, h, "/api/logs/export?token="+session, ""); w.Code != http.StatusUnauthorized {
+		t.Errorf("session token in query = %d, want 401", w.Code)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/logs/export-token", nil)
+	req.Header.Set("Authorization", "Bearer "+session)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
-		t.Errorf("valid query token = %d, want 200", w.Code)
+		t.Fatalf("export-token status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var out struct{ Token string }
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || out.Token == "" {
+		t.Fatalf("export-token response = %s (%v)", w.Body.String(), err)
+	}
+	if w := getWithToken(t, h, "/api/logs/export?token="+out.Token, ""); w.Code != http.StatusOK {
+		t.Errorf("valid export token = %d, want 200", w.Code)
+	}
+	if w := getWithToken(t, h, "/api/logs/export?token="+out.Token, ""); w.Code != http.StatusUnauthorized {
+		t.Errorf("reused export token = %d, want 401", w.Code)
 	}
 	// 同样的查询串 token 在别的路由上不生效。
-	if w := getWithToken(t, h, "/api/logs?token="+loginToken(t, h), ""); w.Code != http.StatusUnauthorized {
+	if w := getWithToken(t, h, "/api/logs?token="+session, ""); w.Code != http.StatusUnauthorized {
 		t.Errorf("query token on /api/logs = %d, want 401", w.Code)
 	}
 }

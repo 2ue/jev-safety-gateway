@@ -21,6 +21,13 @@ export const SCREEN_MODULES: ScreenModule[] = [
     component: () => import('./settings/SettingsView.vue'),
   },
   {
+    name: 'local-rules',
+    path: '/local-rules',
+    title: { zh: '本地规则', en: 'Local Rules' },
+    icon: 'rule',
+    component: () => import('./local-rules/LocalRulesView.vue'),
+  },
+  {
     name: 'audit',
     path: '/audit',
     title: { zh: '转发审计记录', en: 'Forwarding & Audit Stream' },
@@ -33,6 +40,13 @@ export const SCREEN_MODULES: ScreenModule[] = [
     title: { zh: 'IP 风险分析与统计', en: 'IP Analytics' },
     icon: 'network',
     component: () => import('./ip-analytics/IpAnalyticsView.vue'),
+  },
+  {
+    name: 'integration-docs',
+    path: '/integration-docs',
+    title: { zh: '接入文档', en: 'Integration Guide' },
+    icon: 'book',
+    component: () => import('./integration-docs/IntegrationDocsView.vue'),
   },
 ]
 

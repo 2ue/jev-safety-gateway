@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"jev-safety-gateway/internal/config"
+	"safety-gateway/internal/config"
 )
 
 // gateHarness is an upstream that records how many requests reached it, plus the
@@ -63,8 +63,8 @@ func TestPathGateRejectsScannerPaths(t *testing.T) {
 				t.Errorf("upstream called %d times for %q, want 0", g.hits, path)
 			}
 			// The response must not confirm that a filter is present.
-			if v := rec.Header().Get("X-JEV-Gateway"); v != "" {
-				t.Errorf("X-JEV-Gateway = %q, want it absent so the gateway is not advertised", v)
+			if v := rec.Header().Get("X-Safety-Gateway"); v != "" {
+				t.Errorf("X-Safety-Gateway = %q, want it absent so the gateway is not advertised", v)
 			}
 			if !strings.Contains(rec.Body.String(), "not_found") {
 				t.Errorf("body = %q, want an upstream-shaped not_found error", rec.Body.String())

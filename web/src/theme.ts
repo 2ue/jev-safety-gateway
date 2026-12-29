@@ -14,7 +14,7 @@ export type ThemeMode = 'system' | 'light' | 'dark'
 export type ResolvedTheme = 'light' | 'dark'
 
 /** 与 `index.html` 的首屏脚本共用同一个键。 */
-export const THEME_KEY = 'jev-console-theme'
+export const THEME_KEY = 'safety-console-theme'
 
 const MEDIA = '(prefers-color-scheme: dark)'
 

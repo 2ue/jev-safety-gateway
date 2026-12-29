@@ -8,7 +8,7 @@
 //
 // What it returns is the user's own input: client-injected context is dropped
 // (StripInjected) and base64 payloads are decoded in place (ExpandBase64), so
-// JEV scores the content the caller submitted whichever way it was encoded.
+// Review channels score the content the caller submitted whichever way it was encoded.
 package extract
 
 import (
@@ -24,7 +24,7 @@ import (
 // Result is the outcome of extracting input from a request.
 type Result struct {
 	Text      string // concatenated user input to evaluate
-	Checkable bool   // false => skip the JEV check (unknown/binary/empty)
+	Checkable bool   // false => skip the review check (unknown/binary/empty)
 	Kind      string // short label for logging
 	Model     string // model name from the body, if present, for logging
 	// Stripped reports that the submission came out empty once client-injected
@@ -217,21 +217,20 @@ func collectOutputText(v interface{}, b *strings.Builder) {
 	}
 }
 
-// Clamp trims text to at most max characters (rune-safe).
+// Clamp trims text to at most max characters (rune-safe) without copying
+// the input into a rune slice.
 func Clamp(s string, max int) string {
 	if max <= 0 || len(s) <= max {
 		return s
 	}
-	// len is a byte cap; ensure we don't split a multi-byte rune.
-	b := []byte(s)
-	if len(b) <= max {
-		return s
+	count := 0
+	for i := range s {
+		if count == max {
+			return s[:i]
+		}
+		count++
 	}
-	cut := max
-	for cut > 0 && (b[cut]&0xC0) == 0x80 {
-		cut--
-	}
-	return string(b[:cut])
+	return s
 }
 
 // --- dispatch helpers ---
@@ -263,7 +262,7 @@ func matchEndpoint(p string) (endpoint, bool) {
 // The table's matchers are deliberately loose (suffix/contains), so /foo/models
 // reports known too. That is acceptable here precisely because a match only
 // means "not rejected by the path gate": such a request still goes through
-// extraction and the JEV evaluation like any other. A loose match can therefore
+// extraction and the review evaluation like any other. A loose match can therefore
 // only restore the pre-gate behavior, never skip a content check.
 //
 // This set is NOT the whole allowlist. The gateway proxies to an arbitrary
@@ -339,7 +338,7 @@ func textFromMessages(body []byte) Result {
 //
 // Client tools (codex, IDE agents, etc.) inject a large benign system prompt
 // plus the full conversation history on every call, and only the newest turn is
-// new information. Concatenating all of it and sending it to JEV dilutes the
+// new information. Concatenating all of it and sending it to review dilutes the
 // safety signal — a single harmful line buried in thousands of benign tokens
 // scores as "safe" — while the newest turn is exactly what the caller just
 // submitted. Tool results (OpenAI role "tool", Anthropic tool_result parts)
@@ -366,6 +365,13 @@ func newestTurn(msgs []message) string {
 
 // contentText renders a content-shaped value as trimmed text.
 func contentText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
 	var b strings.Builder
 	writeContent(&b, raw)
 	return strings.TrimSpace(b.String())
@@ -375,7 +381,7 @@ func contentText(raw json.RawMessage) string {
 // string, an array of typed parts, or an object nesting its text under `text`
 // (normal parts), `content` (Anthropic tool_result) or `output` (Responses
 // function_call_output). Encoding-only parts such as image_url carry none of
-// those keys and are skipped, so base64 blobs never reach JEV.
+// those keys and are skipped, so base64 blobs never reach review.
 func writeContent(b *strings.Builder, raw json.RawMessage) {
 	if len(raw) == 0 {
 		return
@@ -545,13 +551,21 @@ var formTextFields = map[string]bool{
 	"message":      true,
 }
 
-// maxFormField caps how much of a single form field is collected; the body as a
-// whole is already bounded by the proxy's inspect cap.
-const maxFormField = 256 << 10
+// DefaultMaxFormFieldBytes caps how much of a single multipart text field is
+// collected when no explicit setting is provided; the body as a whole is
+// already bounded by the proxy's inspect cap.
+const DefaultMaxFormFieldBytes = 2 << 20
 
 // extractForm pulls the text fields out of a multipart/form-data body. File
 // parts (binary uploads) are skipped: only the accompanying text is checkable.
 func extractForm(contentType string, body []byte) Result {
+	return extractFormWithLimit(contentType, body, DefaultMaxFormFieldBytes)
+}
+
+func extractFormWithLimit(contentType string, body []byte, maxFormFieldBytes int) Result {
+	if maxFormFieldBytes <= 0 {
+		maxFormFieldBytes = DefaultMaxFormFieldBytes
+	}
 	_, params, err := mime.ParseMediaType(contentType)
 	if err != nil || params["boundary"] == "" {
 		return Result{Kind: "form"}
@@ -573,16 +587,19 @@ func extractForm(contentType string, body []byte) Result {
 		}
 		switch {
 		case name == "model":
-			model = readField(part)
+			model = readField(part, maxFormFieldBytes)
 		case formTextFields[name]:
-			appendLine(&b, readField(part))
+			appendLine(&b, readField(part, maxFormFieldBytes))
 		}
 	}
 	return Result{Text: strings.TrimSpace(b.String()), Kind: "form", Model: model}
 }
 
-func readField(part *multipart.Part) string {
-	v, _ := io.ReadAll(io.LimitReader(part, maxFormField))
+func readField(part *multipart.Part, maxFormFieldBytes int) string {
+	if maxFormFieldBytes <= 0 {
+		maxFormFieldBytes = DefaultMaxFormFieldBytes
+	}
+	v, _ := io.ReadAll(io.LimitReader(part, int64(maxFormFieldBytes)))
 	return string(v)
 }
 
@@ -601,7 +618,7 @@ func genericText(body []byte) Result {
 }
 
 // walk recursively appends every string leaf in v, skipping embedded data URIs
-// (base64 images and audio) which would otherwise swamp the text sent to JEV.
+// (base64 images and audio) which would otherwise swamp the text sent to review.
 //
 // Object keys are visited in sorted order. Go randomizes map iteration, and the
 // collected text is both the safety signal and the dedup cache key: an unstable

@@ -10,67 +10,46 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
-	"jev-safety-gateway/internal/config"
-	"jev-safety-gateway/internal/jev"
-	"jev-safety-gateway/internal/logx"
+	"safety-gateway/internal/audit"
+	"safety-gateway/internal/config"
+	"safety-gateway/internal/logx"
+	"safety-gateway/internal/review"
+	_ "safety-gateway/internal/review/typesafe"
 )
 
-// This file covers the two operator-facing switches that sit on top of the safety
+// This file covers the operator-facing switches that sit on top of the safety
 // check itself: record_snippet (whether the extracted submission text is stored
 // and shown at all) and dedup_enabled/dedup_window_sec (whether an identical
-// submission may reuse the previous verdict instead of paying for another JEV
+// submission may reuse the previous verdict instead of paying for another review
 // call). The tests below drive the real ServeHTTP path end to end — request in,
-// JEV call, audit row out — because both switches are only meaningful as a
-// property of that whole path.
+// TypeSafe provider call, audit row out — because both switches are only
+// meaningful as a property of that whole path.
 
-// staticKeys satisfies jev.KeyProvider with a single enabled key, so tests can
-// point the JEV client at a fake server and actually exercise the evaluation.
-type staticKeys struct{}
-
-func (staticKeys) EnabledKeys() ([]jev.Key, error) {
-	return []jev.Key{{ID: 1, Key: "test-key"}}, nil
-}
-
-func (staticKeys) MarkKeyResult(int64, bool, string) {}
-
-// newAuditHandler builds a handler backed by a real store plus a JEV client with
-// a working key pool, and returns the store so tests can read back the audit
-// rows the handler wrote.
-func newAuditHandler(t *testing.T, set config.Settings) (*Handler, *config.Store) {
-	t.Helper()
-	store, err := config.Open(filepath.Join(t.TempDir(), "jev-safety-gateway.db"))
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := store.UpdateSettings(set); err != nil {
-		t.Fatalf("update settings: %v", err)
-	}
-	return New(store, jev.New(staticKeys{})), store
-}
+const reusedMarker = "命中相同内容缓存"
 
 // fakeJEV is a stand-in /v1/systemone that counts calls and can be switched to
 // failing, so tests can tell a real evaluation from a reused verdict.
 type fakeJEV struct {
-	server *httptest.Server
-	calls  atomic.Int64
-	score  atomic.Value // float64
-	fail   atomic.Bool
+	server     *httptest.Server
+	calls      atomic.Int64
+	score      atomic.Value // float64
+	fail       atomic.Bool
+	failStatus atomic.Int64
 }
 
 func newFakeJEV(t *testing.T, score float64) *fakeJEV {
 	t.Helper()
 	f := &fakeJEV{}
 	f.score.Store(score)
+	f.failStatus.Store(http.StatusInternalServerError)
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.calls.Add(1)
 		if r.URL.Path != "/v1/systemone" {
-			t.Errorf("JEV request path = %q, want /v1/systemone", r.URL.Path)
+			t.Errorf("review request path = %q, want /v1/systemone", r.URL.Path)
 		}
 		if f.fail.Load() {
-			w.WriteHeader(http.StatusInternalServerError)
+			w.WriteHeader(int(f.failStatus.Load()))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -99,16 +78,22 @@ func newFakeUpstream(t *testing.T, reply string) string {
 	return upstream.URL
 }
 
+var testChannelBaseURL string
+
 // baseSettings is the configuration every test starts from: gateway on, a
-// working JEV endpoint, and a block threshold the fake scores can straddle.
+// working review channel, and a block threshold the fake scores can straddle.
 func baseSettings(t *testing.T, jevURL, upstreamURL string) config.Settings {
 	t.Helper()
+	testChannelBaseURL = jevURL
 	set := config.DefaultSettings()
-	set.JEVBaseURL = jevURL
-	set.JEVModel = "test-model"
 	set.UpstreamBaseURL = upstreamURL
-	set.SafetyThreshold = 0.5
-	set.BlockIfBelow = true
+	set.LLMReviewEnabled = true
+	set.LocalRulesEnabled = false
+	set.ReviewScopes = []string{"latest_turn"}
+	set.ImageReviewMode = "exclude"
+	set.SuspiciousAction = "allow"
+	set.FailOpen = true
+	set.RecordSnippet = false
 	return set
 }
 
@@ -141,6 +126,30 @@ func auditRows(t *testing.T, store *config.Store) []config.LogEntry {
 	return rows
 }
 
+// newAuditHandler builds a handler backed by a real store plus a TypeSafe
+// channel pointing at the fake review server, and returns the store so tests
+// can read back the audit rows the handler wrote.
+func newAuditHandler(t *testing.T, set config.Settings) (*Handler, *config.Store) {
+	t.Helper()
+	store, err := config.Open(filepath.Join(t.TempDir(), "safety-gateway.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.UpdateSettings(set); err != nil {
+		t.Fatalf("update settings: %v", err)
+	}
+	ch := config.ReviewChannel{
+		ID: "test", Name: "Test TypeSafe", Provider: "typesafe", Enabled: true,
+		BaseURL: testChannelBaseURL, Model: "test-model",
+		BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+	}
+	if _, err := store.UpsertReviewChannel(ch); err != nil {
+		t.Fatalf("upsert channel: %v", err)
+	}
+	return New(store, review.NewService(store), audit.NewSync(store)), store
+}
+
 // TestAuditRowSnippetFollowsTheRecordSwitch is the core promise of the
 // record_snippet switch: with it off (the default) no user content reaches the
 // database, and with it on the submission text is stored as before.
@@ -153,7 +162,7 @@ func TestAuditRowSnippetFollowsTheRecordSwitch(t *testing.T) {
 		want   string
 	}{
 		{"recording off stores nothing", false, ""},
-		{"recording on stores the submission", true, text},
+		{"recording on stores the submission", true, "[latest_turn] " + text},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -212,7 +221,8 @@ func TestDebugTraceWithholdsTheSnippetWhileRecordingIsOff(t *testing.T) {
 }
 
 // TestIdenticalSubmissionReusesTheCachedVerdict covers the dedup win itself: the
-// second identical request must not reach JEV, and its audit row must say why.
+// second identical request must not reach the review channel, and its audit row
+// must say why.
 func TestIdenticalSubmissionReusesTheCachedVerdict(t *testing.T) {
 	jevSrv := newFakeJEV(t, 0.9)
 	set := baseSettings(t, jevSrv.URL(), newFakeUpstream(t, `{"ok":true}`))
@@ -228,7 +238,7 @@ func TestIdenticalSubmissionReusesTheCachedVerdict(t *testing.T) {
 	}
 
 	if got := jevSrv.calls.Load(); got != 1 {
-		t.Errorf("JEV calls = %d, want 1 (the second request should reuse the verdict)", got)
+		t.Errorf("review calls = %d, want 1 (the second request should reuse the verdict)", got)
 	}
 
 	rows := auditRows(t, store)
@@ -268,7 +278,7 @@ func TestDedupDisabledAlwaysCallsJEV(t *testing.T) {
 	}
 
 	if got := jevSrv.calls.Load(); got != 2 {
-		t.Errorf("JEV calls = %d, want 2 with dedup disabled", got)
+		t.Errorf("review calls = %d, want 2 with dedup disabled", got)
 	}
 	for _, row := range auditRows(t, store) {
 		if strings.Contains(row.Reason, reusedMarker) {
@@ -278,10 +288,13 @@ func TestDedupDisabledAlwaysCallsJEV(t *testing.T) {
 }
 
 // TestAFailedEvaluationIsNeverReused pins down the FailOpen/FailClosed boundary:
-// an error is re-evaluated on every request, so a recovered JEV endpoint takes
-// effect immediately instead of being masked by a cached failure.
+// an error is re-evaluated on every request, so a recovered endpoint takes effect
+// immediately instead of being masked by a cached failure. A 400 response is
+// used so the channel does not enter cooldown and the second request really
+// reaches the provider.
 func TestAFailedEvaluationIsNeverReused(t *testing.T) {
 	jevSrv := newFakeJEV(t, 0.9)
+	jevSrv.failStatus.Store(http.StatusBadRequest)
 	jevSrv.fail.Store(true)
 
 	set := baseSettings(t, jevSrv.URL(), newFakeUpstream(t, `{"ok":true}`))
@@ -300,7 +313,7 @@ func TestAFailedEvaluationIsNeverReused(t *testing.T) {
 	}
 
 	if got := jevSrv.calls.Load(); got != 2 {
-		t.Errorf("JEV calls = %d, want 2 (a failure must not be cached)", got)
+		t.Errorf("review calls = %d, want 2 (a failure must not be cached)", got)
 	}
 	rows := auditRows(t, store)
 	if len(rows) != 2 {
@@ -347,19 +360,19 @@ func TestAReusedBlockStillCountsAsAnAbuseStrike(t *testing.T) {
 	if banned.Code != http.StatusTooManyRequests {
 		t.Fatalf("third request: status = %d, want 429 (banned)", banned.Code)
 	}
-	if v := banned.Header().Get("X-JEV-Gateway"); v != "banned" {
-		t.Errorf("banned X-JEV-Gateway = %q, want banned", v)
+	if v := banned.Header().Get("X-Safety-Gateway"); v != "banned" {
+		t.Errorf("banned X-Safety-Gateway = %q, want banned", v)
 	}
 
 	if got := jevSrv.calls.Load(); got != 1 {
-		t.Errorf("JEV calls = %d, want 1 (a reused block must still strike, and a ban must not call JEV)", got)
+		t.Errorf("review calls = %d, want 1 (a reused block must still strike, and a ban must not call the provider)", got)
 	}
 }
 
 // TestResponseAuditTakesTheSameDedupAndSnippetRules keeps the buffered
 // response-audit path (CheckResponse) honest: it evaluates the model's reply, so
 // it must reuse verdicts and honour record_snippet exactly like the request path
-// — otherwise dedup would silently only apply to half the JEV traffic.
+// — otherwise dedup would silently only apply to half the review traffic.
 func TestResponseAuditTakesTheSameDedupAndSnippetRules(t *testing.T) {
 	const reply = "上游回复文本"
 
@@ -382,7 +395,7 @@ func TestResponseAuditTakesTheSameDedupAndSnippetRules(t *testing.T) {
 	// Two distinct texts are checked per request, so a working cache means two
 	// calls in total rather than four.
 	if got := jevSrv.calls.Load(); got != 2 {
-		t.Errorf("JEV calls = %d, want 2 (request text + audited response text, each reused once)", got)
+		t.Errorf("review calls = %d, want 2 (request text + audited response text, each reused once)", got)
 	}
 
 	rows := auditRows(t, store)
@@ -399,65 +412,6 @@ func TestResponseAuditTakesTheSameDedupAndSnippetRules(t *testing.T) {
 	for _, row := range rows {
 		if row.Snippet != "" {
 			t.Errorf("kind=%s snippet = %q, want nothing recorded", row.Kind, row.Snippet)
-		}
-	}
-}
-
-// TestCacheKeyCoversEveryParameterThatChangesTheVerdict is the correctness
-// precondition for reuse: two submissions sharing a key must score identically,
-// so every setting that can change a verdict must feed the key.
-func TestCacheKeyCoversEveryParameterThatChangesTheVerdict(t *testing.T) {
-	base := config.DefaultSettings()
-	base.JEVBaseURL = "https://jev.example"
-	base.JEVModel = "m"
-	base.SafetyInstruction = "is it safe?"
-	key := cacheKey(base, "hello")
-
-	if got := cacheKey(base, "hello"); got != key {
-		t.Errorf("cacheKey is not deterministic: %q != %q", got, key)
-	}
-
-	variants := []struct {
-		name   string
-		text   string
-		mutate func(*config.Settings)
-	}{
-		{name: "different text", text: "hello!"},
-		{name: "different model", text: "hello", mutate: func(s *config.Settings) { s.JEVModel = "other" }},
-		{name: "different instruction", text: "hello", mutate: func(s *config.Settings) { s.SafetyInstruction = "is it harmful?" }},
-		{name: "different threshold", text: "hello", mutate: func(s *config.Settings) { s.SafetyThreshold += 0.1 }},
-		{name: "flipped block direction", text: "hello", mutate: func(s *config.Settings) { s.BlockIfBelow = !s.BlockIfBelow }},
-		{name: "different endpoint", text: "hello", mutate: func(s *config.Settings) { s.JEVBaseURL = "https://other.example" }},
-	}
-	for _, v := range variants {
-		set := base
-		if v.mutate != nil {
-			v.mutate(&set)
-		}
-		if got := cacheKey(set, v.text); got == key {
-			t.Errorf("%s: cacheKey is unchanged, so a stale verdict would be reused", v.name)
-		}
-	}
-}
-
-// TestDedupWindowFallsBackWhenUnset documents the window the operator gets for an
-// unset or nonsensical value: the non-positive case must not read as "cache
-// forever".
-func TestDedupWindowFallsBackWhenUnset(t *testing.T) {
-	cases := []struct {
-		sec  int
-		want time.Duration
-	}{
-		{0, 60 * time.Second},
-		{-5, 60 * time.Second},
-		{15, 15 * time.Second},
-		{3600, time.Hour},
-	}
-	for _, tc := range cases {
-		set := config.DefaultSettings()
-		set.DedupWindowSec = tc.sec
-		if got := dedupWindow(set); got != tc.want {
-			t.Errorf("dedupWindow(sec=%d) = %s, want %s", tc.sec, got, tc.want)
 		}
 	}
 }
@@ -480,7 +434,7 @@ func TestSnippetGatesAreIndependentOfTheDecision(t *testing.T) {
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("record_snippet=%v: status = %d, want 403", record, rec.Code)
 		}
-		decisions = append(decisions, rec.Header().Get("X-JEV-Gateway"))
+		decisions = append(decisions, rec.Header().Get("X-Safety-Gateway"))
 	}
 
 	if decisions[0] != decisions[1] {

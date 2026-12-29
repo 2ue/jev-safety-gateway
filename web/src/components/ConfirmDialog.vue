@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { computed, nextTick, ref, useId, watch } from 'vue'
 import { clearConfirmOptions, confirmState, settleConfirm } from '../confirm'
 import { t } from '../i18n'
+import { useBodyScrollLock } from '../scrollLock'
 import Icon from './Icon.vue'
 
 /**
@@ -61,29 +62,23 @@ function onKeydown(e: KeyboardEvent): void {
 /** 打开前的焦点，关闭后还回去。 */
 let restoreFocus: HTMLElement | null = null
 
-function releaseScroll(): void {
-  document.body.style.overflow = ''
-}
+useBodyScrollLock(() => confirmState.open)
 
 watch(
   () => confirmState.open,
   async (open) => {
     if (open) {
       restoreFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
-      document.body.style.overflow = 'hidden'
       await nextTick()
       // 危险操作的初始焦点落在「取消」：回车键不该顺手执行不可撤销的那一项。
       const list = focusables()
       ;(danger.value ? cancelButton() : list[list.length - 1])?.focus()
     } else {
-      releaseScroll()
       restoreFocus?.focus()
       restoreFocus = null
     }
   },
 )
-
-onBeforeUnmount(releaseScroll)
 </script>
 
 <template>

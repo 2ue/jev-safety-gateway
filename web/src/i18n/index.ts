@@ -13,7 +13,7 @@ import { en } from './en'
 export type Locale = 'zh' | 'en'
 
 /** 与 `index.html` 的首屏脚本共用同一个键：主题/语言必须在绘制前就能读到。 */
-export const LOCALE_KEY = 'jev-console-locale'
+export const LOCALE_KEY = 'safety-console-locale'
 
 const DICTS: Record<Locale, Record<MessageKey, string>> = { zh, en }
 

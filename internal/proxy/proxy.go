@@ -1,6 +1,6 @@
 // Package proxy implements the filtering reverse proxy: it reads the request
-// body, extracts the user input, asks JEV whether it is safe, and either
-// forwards the request to the configured upstream or returns 403.
+// body, extracts review scopes and images, runs local rules, asks the review
+// service, aggregates the verdict and forwards allowed requests upstream.
 package proxy
 
 import (
@@ -12,84 +12,127 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"jev-safety-gateway/internal/abuse"
-	"jev-safety-gateway/internal/config"
-	"jev-safety-gateway/internal/extract"
-	"jev-safety-gateway/internal/jev"
-	"jev-safety-gateway/internal/logx"
-	"jev-safety-gateway/internal/scorecache"
+	"safety-gateway/internal/abuse"
+	"safety-gateway/internal/audit"
+	"safety-gateway/internal/config"
+	"safety-gateway/internal/extract"
+	"safety-gateway/internal/localrules"
+	"safety-gateway/internal/logx"
+	"safety-gateway/internal/review"
 )
 
 // Handler is the filtering reverse proxy HTTP handler.
 type Handler struct {
-	store *config.Store
-	jev   *jev.Client
-	abuse *abuse.Tracker
-	cache *scorecache.Cache
-	http  *http.Client // used only when response auditing is enabled
+	store     *config.Store
+	reviewer  *review.Service
+	abuse     *abuse.Tracker
+	audit     audit.Sink
+	http      *http.Client
+	transport *http.Transport
+
+	inspectSem   *dynSem
+	inspectBytes *byteSem
+
+	trustedMu  sync.Mutex
+	trustedRaw string
+	trusted    []netip.Prefix
 }
 
-// New builds the proxy handler.
-func New(store *config.Store, client *jev.Client) *Handler {
+// New builds the proxy handler. reviewer and sink may be nil; defaults are
+// created from store.
+func New(store *config.Store, reviewer *review.Service, sink audit.Sink) *Handler {
+	if reviewer == nil {
+		reviewer = review.NewService(store)
+	}
+	if sink == nil {
+		sink = audit.NewSync(store)
+	}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          200,
+		MaxIdleConnsPerHost:   50,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
 	return &Handler{
-		store: store,
-		jev:   client,
-		abuse: abuse.New(),
-		cache: scorecache.New(),
-		http:  &http.Client{Timeout: 10 * time.Minute},
+		store:        store,
+		reviewer:     reviewer,
+		abuse:        abuse.New(),
+		audit:        sink,
+		http:         &http.Client{Transport: tr, Timeout: 10 * time.Minute},
+		transport:    tr,
+		inspectSem:   newDynSem(0),
+		inspectBytes: newByteSem(0),
 	}
 }
 
-// Abuse exposes the proxy's live abuse tracker so the admin console can report
-// the current temporary bans. Read-only use only: the ban lifecycle stays owned
-// by the proxy path (Banned/Strike) and the tracker's own sweeper.
+// Abuse exposes the live abuse tracker for the admin console.
 func (h *Handler) Abuse() *abuse.Tracker { return h.abuse }
 
-const (
-	// maxInspectBody is the largest request body the gateway buffers in order to
-	// inspect it. Larger bodies are streamed through untouched (or rejected,
-	// when RejectOversizeBody is set) but are never truncated: a truncated body
-	// is corrupt JSON, so the upstream would reject every large client request
-	// and the client would never learn the gateway was at fault.
-	maxInspectBody = 8 << 20
+// Close drains the audit sink.
+func (h *Handler) Close() { h.audit.Close() }
 
-	// maxResponseBody caps the upstream response buffered when auditing
-	// responses (CheckResponse).
+type auditQueueStats interface {
+	Dropped() int64
+	QueueLen() int
+	QueueCap() int
+}
+
+// AuditStats returns the async audit queue drop count, current length and
+// capacity. Synchronous sinks report zeros.
+func (h *Handler) AuditStats() (dropped int64, queueLen, queueCap int) {
+	if s, ok := h.audit.(auditQueueStats); ok {
+		return s.Dropped(), s.QueueLen(), s.QueueCap()
+	}
+	return 0, 0, 0
+}
+
+const (
+	maxInspectBody  = 8 << 20
 	maxResponseBody = 32 << 20
 )
 
-// requestBody is a request body that can be inspected and then forwarded
-// byte-for-byte. Bodies larger than maxInspectBody keep only a prefix for
-// logging; the unread remainder is still on the client connection and is
-// streamed through after that prefix, so the upstream always receives exactly
-// the bytes the client sent.
 type requestBody struct {
 	prefix  []byte
-	rest    io.ReadCloser // unread remainder; nil once the whole body is buffered
-	inspect bool          // prefix holds the complete body, so it can be checked
-	size    int64         // original Content-Length, or -1 when unknown
+	rest    io.ReadCloser
+	inspect bool
+	size    int64
 }
 
-// readBody buffers the request body when it is small enough to inspect, and
-// otherwise leaves the remainder streaming (see requestBody).
-func readBody(r *http.Request) (*requestBody, error) {
+func drainSmallBody(r *http.Request) {
+	if r.Body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 64<<10))
+	_ = r.Body.Close()
+}
+
+func readBody(r *http.Request, maxInspect int64) (*requestBody, error) {
+	if maxInspect <= 0 {
+		maxInspect = maxInspectBody
+	}
 	b := &requestBody{size: r.ContentLength}
-	if r.ContentLength > maxInspectBody {
-		b.rest = r.Body // far too large to buffer: forward it as it arrives
+	if r.ContentLength > maxInspect {
+		b.rest = r.Body
 		return b, nil
 	}
-	prefix, err := io.ReadAll(io.LimitReader(r.Body, maxInspectBody))
+	prefix, err := io.ReadAll(io.LimitReader(r.Body, maxInspect))
 	if err != nil {
+		_ = r.Body.Close()
 		return nil, err
 	}
 	b.prefix = prefix
-	// With no Content-Length, filling the cap means more may still be coming.
-	if r.ContentLength < 0 && int64(len(prefix)) == maxInspectBody {
+	if r.ContentLength < 0 && int64(len(prefix)) == maxInspect {
 		b.rest = r.Body
 		return b, nil
 	}
@@ -98,10 +141,8 @@ func readBody(r *http.Request) (*requestBody, error) {
 	return b, nil
 }
 
-// oversize reports whether the body was too large to buffer and inspect.
 func (b *requestBody) oversize() bool { return b.rest != nil }
 
-// describe renders the body size for logs.
 func (b *requestBody) describe() string {
 	if b.size < 0 {
 		return "unknown length"
@@ -109,7 +150,6 @@ func (b *requestBody) describe() string {
 	return strconv.FormatInt(b.size, 10) + " bytes"
 }
 
-// reader returns a fresh reader over the whole body (prefix plus remainder).
 func (b *requestBody) reader() io.ReadCloser {
 	if b.rest == nil {
 		return io.NopCloser(bytes.NewReader(b.prefix))
@@ -120,219 +160,324 @@ func (b *requestBody) reader() io.ReadCloser {
 	}{io.MultiReader(bytes.NewReader(b.prefix), b.rest), b.rest}
 }
 
-// auditRow is the audit row already written for the request in flight: its id,
-// its trace id, the inspect phase measured for it, and the request start. It is
-// handed to the forward paths so they can complete the row once the upstream has
-// answered (see completeRow); a row whose insert failed carries id 0 and every
-// completion is then a no-op.
-type auditRow struct {
-	id        int64
-	traceID   string
-	inspectMS int64
-	start     time.Time
-}
-
-// completeRow records the forward leg of row: the time to the upstream's first
-// byte and the resulting row total (inspect phase + that leg, so the audit
-// drawer's breakdown always adds up to the total). upstreamMS is nil when no
-// upstream response was received, in which case the row keeps the total it was
-// inserted with and its upstream_ms stays NULL — "not forwarded" rather than a
-// fabricated 0 ms.
-func (h *Handler) completeRow(row auditRow, upstreamMS *int64) {
-	if upstreamMS == nil {
-		return
-	}
-	h.store.UpdateLogForward(row.id, *upstreamMS, row.inspectMS+*upstreamMS)
+type evalResult struct {
+	verdict    review.Verdict
+	kind       string
+	model      string
+	snippet    string
+	stateText  string
+	localHits  []review.LocalRuleHit
+	scopes     []review.Scope
+	scopeChars map[string]int
+	skip       bool
+	reason     string
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	// One id per request through the gateway, returned on every response path
-	// (set before anything can write a status, so blocks and bans carry it too).
 	traceID := newTraceID()
-	w.Header().Set(TraceHeader, traceID)
+	w.Header().Set(review.HeaderRequestID, traceID)
+	w.Header().Set(review.HeaderContractVersion, review.ContractVersion)
 	set := h.store.Settings()
-
-	ip := clientIP(r)
+	ip := h.clientIP(r, set)
 	logx.Debugf("→ %s %s ip=%s ct=%q trace=%s", r.Method, r.URL.Path, ip, r.Header.Get("Content-Type"), traceID)
 
 	if set.UpstreamBaseURL == "" {
-		http.Error(w, `{"error":{"message":"gateway upstream not configured"}}`, http.StatusBadGateway)
+		drainSmallBody(r)
+		h.logSimple(start, r, traceID, ip, "upstream", "error", "none", "none", "upstream not configured")
+		h.writeSimpleError(w, review.CodeUpstreamNotConfigured, traceID, nil, "", "")
 		return
 	}
 
-	// Persisted IP rules and live abuse bans both reject before any JEV call. An
-	// allowlist match wins over every ban — persisted or automatic — and also
-	// suppresses abuse strike accrual below, but it never bypasses content
-	// filtering: an allowlisted source can still be blocked on a harmful payload.
+	if !set.Enabled {
+		body := &requestBody{rest: r.Body, size: r.ContentLength}
+		row := h.audit.Add(config.LogEntry{
+			TS: start, TraceID: traceID, Method: r.Method, Path: r.URL.Path, Kind: "disabled",
+			Decision: "skip", Source: "none", RiskLevel: "none", IP: ip,
+			Reason: "gateway disabled", LatencyMS: time.Since(start).Milliseconds(),
+		})
+		h.forward(w, r, set, body, row, nil, traceID, ip, false, 0)
+		return
+	}
+
 	allowlisted := false
-	if set.Enabled {
-		allow, blocked, until, permanent := h.store.MatchIPRules(ip, start)
-		allowlisted = allow
-		if !allow && blocked {
-			reason := "IP 处于永久封禁名单，请求被拒绝"
-			if !permanent {
-				reason = "IP 处于封禁名单，封禁至 " + until.Format("15:04:05")
-			}
-			logx.Debugf("  ip=%s matched block rule (permanent=%v) → 429", ip, permanent)
-			h.store.AddLog(config.LogEntry{
-				TS: start, Method: r.Method, Path: r.URL.Path, Kind: "iprule",
-				Decision: "block", LatencyMS: time.Since(start).Milliseconds(),
-				IP: ip, Reason: reason, TraceID: traceID,
-			})
-			h.writeRuleBanned(w, permanent, until)
-			return
+	allow, blocked, until, permanent := h.store.MatchIPRules(ip, start)
+	allowlisted = allow
+	if !allow && blocked {
+		reason := "IP 处于永久封禁名单，请求被拒绝"
+		if !permanent {
+			reason = "IP 处于封禁名单，封禁至 " + until.Format("15:04:05")
 		}
+		drainSmallBody(r)
+		h.logSimple(start, r, traceID, ip, "iprule", "block", "iprule", "none", reason)
+		h.writeRuleBanned(w, traceID, permanent, until)
+		return
 	}
 
-	// Fast path: reject IPs already banned for abuse, without calling JEV.
-	if set.Enabled && set.AbuseEnabled && !allowlisted {
+	if set.AbuseEnabled && !allowlisted {
 		if banned, until := h.abuse.Banned(ip, start); banned {
-			logx.Debugf("  ip=%s is banned until %s → 429", ip, until.Format("15:04:05"))
-			h.store.AddLog(config.LogEntry{
-				TS: start, Method: r.Method, Path: r.URL.Path, Kind: "abuse",
-				Decision: "block", LatencyMS: time.Since(start).Milliseconds(),
-				IP: ip, Reason: "IP 因滥用被临时封禁至 " + until.Format("15:04:05"), TraceID: traceID,
-			})
-			h.writeBanned(w, set, until)
+			drainSmallBody(r)
+			h.logSimple(start, r, traceID, ip, "abuse", "block", "abuse", "none", "IP 因滥用被临时封禁至 "+until.Format("15:04:05"))
+			h.writeBanned(w, traceID, until)
 			return
 		}
 	}
 
-	// Path gate: reject requests for paths that are not part of the LLM API
-	// surface. Sited here, before readBody, because a scanner's request has
-	// nothing worth reading: this rejects it without buffering a body, calling
-	// JEV, or reaching the upstream.
-	//
-	// It also keeps a scan flood off the audit log's single SQLite connection
-	// (internal/config serializes on one connection), which is otherwise a
-	// self-inflicted way for port scans to slow down real traffic.
-	//
-	// The IP allowlist deliberately does NOT exempt this. Per the allowlist
-	// contract it only exempts IP-based bans; like content filtering, the path
-	// gate is a property of the request rather than of who sent it. An operator
-	// who needs an exotic path adds a prefix instead.
-	if set.Enabled && set.PathAllowlistEnabled && !isKnownPath(set, r.URL.Path) {
+	if set.PathAllowlistEnabled && !isKnownPath(set, r.URL.Path) {
 		reason := "请求路径不在白名单内，未送检直接拒绝"
-		// Opt-in: a source that keeps guessing paths accrues strikes like a
-		// source that keeps sending harmful content. Note it never writes a
-		// permanent rule (unlike the harmful-content site below) — a path guess
-		// is a much weaker signal, and permanent bans stay reserved for content.
 		if set.AbuseEnabled && set.AbuseCountUnknownPath && !allowlisted {
-			if tripped, until := h.abuse.Strike(ip, start, set.AbuseWindowSec, set.AbuseMaxHarmful, set.AbuseBanSec); tripped {
+			if tripped, until := h.abuse.StrikeWithLimits(ip, start, set.AbuseWindowSec, set.AbuseMaxHarmful, set.AbuseBanSec, set.AbuseMaxTrackerEntries, set.AbuseMaxStrikesPerIP); tripped {
 				reason += "；已触发滥用封禁至 " + until.Format("15:04:05")
 			}
 		}
-		logx.Debugf("  path %q is not allowlisted → 404", r.URL.Path)
-		h.store.AddLog(config.LogEntry{
-			TS: start, Method: r.Method, Path: r.URL.Path, Kind: "path",
-			Decision: "block", LatencyMS: time.Since(start).Milliseconds(),
-			IP: ip, Reason: reason, TraceID: traceID,
-		})
-		h.writeNotFound(w)
+		drainSmallBody(r)
+		h.logSimple(start, r, traceID, ip, "path", "block", "path", "none", reason)
+		h.writeNotFound(w, traceID)
 		return
 	}
 
-	// Read and retain the body so we can both inspect and forward it. A body too
-	// large to inspect is streamed through untouched rather than truncated.
-	body, err := readBody(r)
+	if !h.acquireInspect(r, set) {
+		if set.FailOpen {
+			body := &requestBody{rest: r.Body, size: r.ContentLength}
+			row := h.audit.Add(config.LogEntry{
+				TS: start, TraceID: traceID, Method: r.Method, Path: r.URL.Path, Kind: "inspect_busy",
+				Decision: "skip", Source: "none", RiskLevel: "none", IP: ip,
+				Reason: "inspection capacity busy, fail-open", LatencyMS: time.Since(start).Milliseconds(),
+			})
+			h.forward(w, r, set, body, row, &review.Verdict{Decision: review.DecisionAllow, RiskLevel: review.RiskNone, Source: "none"}, traceID, ip, true, 0)
+			return
+		}
+		drainSmallBody(r)
+		h.logSimple(start, r, traceID, ip, "inspect", "error", "unavailable", "unavailable", "inspection capacity busy")
+		h.writeReviewUnavailable(w, traceID)
+		return
+	}
+	defer h.releaseInspect(r, set)
+
+	body, err := readBody(r, set.InspectMaxBodyBytes)
 	if err != nil {
-		http.Error(w, `{"error":{"message":"failed to read request body"}}`, http.StatusBadRequest)
+		h.logSimple(start, r, traceID, ip, "body", "error", "none", "none", "failed to read request body")
+		h.writeBadRequest(w, traceID)
 		return
 	}
 	logx.Debugf("  body=%d bytes inspect=%v", len(body.prefix), body.inspect)
 
-	decision, kind, model, score, reason, snippet := h.decide(r, set, body)
-
-	// An un-inspectable body is forwarded untouched by default; operators who
-	// would rather fail closed reject it outright instead.
-	oversizeReject := false
-	if body.oversize() && set.Enabled && set.RejectOversizeBody {
-		decision, oversizeReject = "block", true
-		reason = "oversize body rejected: " + reason
+	if body.oversize() && set.RejectOversizeBody {
+		h.logSimple(start, r, traceID, ip, "oversize", "error", "none", "none", "oversize body rejected")
+		h.writeTooLarge(w, traceID)
+		return
 	}
-	logx.Debugf("  decision=%s kind=%s model=%q score=%s reason=%q snippet=%s",
-		decision, kind, model, scoreStr(score), reason, debugSnippet(set, snippet))
 
-	// A genuine harmful-content block (score present) counts as a strike; enough
-	// strikes within the window ban the IP. Allowlisted sources never accrue
-	// strikes, so a trusted-but-noisy origin is not auto-banned.
-	if set.Enabled && set.AbuseEnabled && !allowlisted && decision == "block" && score != nil {
-		if tripped, until := h.abuse.Strike(ip, start, set.AbuseWindowSec, set.AbuseMaxHarmful, set.AbuseBanSec); tripped {
-			reason += "；已触发滥用封禁至 " + until.Format("15:04:05")
+	var eval evalResult
+	if body.oversize() {
+		eval = evalResult{
+			verdict: review.Verdict{Decision: review.DecisionAllow, RiskLevel: review.RiskNone, Source: "none"},
+			kind:    "oversize", model: peekModel(body.prefix), skip: true,
+			reason: "body too large to inspect (" + body.describe() + ")",
+		}
+	} else if r.Method != http.MethodPost && r.Method != http.MethodPut && r.Method != http.MethodPatch {
+		eval = evalResult{
+			verdict: review.Verdict{Decision: review.DecisionAllow, RiskLevel: review.RiskNone, Source: "none"},
+			kind:    "non-write", skip: true, reason: "non-write method",
+		}
+	} else {
+		ct := strings.ToLower(r.Header.Get("Content-Type"))
+		if !strings.Contains(ct, "json") && !strings.HasPrefix(ct, "multipart/form-data") {
+			eval = evalResult{
+				verdict: review.Verdict{Decision: review.DecisionAllow, RiskLevel: review.RiskNone, Source: "none"},
+				kind:    "non-json", skip: true, reason: "uninspectable content-type",
+			}
+		} else {
+			eval = h.evaluate(r, set, body, traceID)
+		}
+	}
+
+	// Abuse strikes: any content block (local rule or model) counts.
+	if set.AbuseEnabled && !allowlisted && eval.verdict.Decision == review.DecisionBlock {
+		if tripped, until := h.abuse.StrikeWithLimits(ip, start, set.AbuseWindowSec, set.AbuseMaxHarmful, set.AbuseBanSec, set.AbuseMaxTrackerEntries, set.AbuseMaxStrikesPerIP); tripped {
+			eval.verdict.Reason += "；已触发滥用封禁至 " + until.Format("15:04:05")
 			if set.AbuseBanPermanent {
-				// The in-memory ban is process-local and lasts abuse_ban_sec; the
-				// rule is what makes "permanent" mean it. It also lands in the IP
-				// rule pool, which is where an operator lifts it again.
 				rule, err := h.store.AddIPRule(ip, config.IPRuleBlock,
 					"滥用自动封禁（永久）：窗口内 "+strconv.Itoa(set.AbuseMaxHarmful)+" 次有害内容", nil)
 				if err != nil {
 					log.Printf("permanent abuse ban failed for %s: %v", ip, err)
-					reason += "；写入永久封禁规则失败：" + err.Error()
+					eval.verdict.Reason += "；写入永久封禁规则失败：" + err.Error()
 				} else {
-					reason += "；已写入永久封禁规则（解封：「IP 风险分析」页删除该规则）"
+					eval.verdict.Reason += "；已写入永久封禁规则（解封：「IP 风险分析」页删除该规则）"
 					logx.Debugf("  permanent abuse ban rule created for %s (rule %d)", ip, rule.ID)
 				}
 			}
 		}
 	}
 
-	// Log the outcome (best-effort); the id is kept so the forward paths can
-	// complete this row with the upstream leg.
 	inspectMS := time.Since(start).Milliseconds()
-	row := auditRow{
-		traceID:   traceID,
-		inspectMS: inspectMS,
-		start:     start,
-		id: h.store.AddLog(config.LogEntry{
-			TS:        start,
-			Method:    r.Method,
-			Path:      r.URL.Path,
-			Kind:      kind,
-			Decision:  decision,
-			Score:     score,
-			Model:     model,
-			LatencyMS: inspectMS,
-			InspectMS: &inspectMS,
-			IP:        ip,
-			Reason:    reason,
-			Snippet:   auditSnippet(set, snippet),
-			TraceID:   traceID,
-		}),
-	}
-
-	if decision == "block" {
-		if oversizeReject {
-			_ = r.Body.Close() // the body was never read
-			h.writeTooLarge(w)
-			return
+	decisionWord := "allow"
+	if eval.skip {
+		decisionWord = "skip"
+	} else {
+		switch eval.verdict.Decision {
+		case review.DecisionBlock:
+			decisionWord = "block"
+		case review.DecisionError:
+			decisionWord = "error"
 		}
-		h.writeBlocked(w, set, score)
+	}
+	modelName := eval.model
+	if eval.verdict.Model != "" {
+		modelName = eval.verdict.Model
+	}
+	entry := config.LogEntry{
+		TS: start, TraceID: traceID, Method: r.Method, Path: r.URL.Path, Kind: eval.kind,
+		Decision: decisionWord, Source: eval.verdict.Source, ChannelID: eval.verdict.ChannelID,
+		ChannelName: eval.verdict.ChannelName, RuleID: eval.verdict.RuleID, RuleName: eval.verdict.RuleName,
+		RiskLevel: string(eval.verdict.RiskLevel), Categories: strings.Join(eval.verdict.Categories, ","),
+		Score: eval.verdict.Score, Model: modelName, LatencyMS: inspectMS, InspectMS: &inspectMS,
+		IP: ip, Reason: eval.verdict.Reason, Snippet: auditSnippet(set, eval.snippet),
+		Detail: buildDetail(set, eval),
+	}
+	if eval.skip {
+		entry.Source = "none"
+		entry.RiskLevel = "none"
+		entry.Reason = eval.reason
+	}
+	row := h.audit.Add(entry)
+	logx.Debugf("  decision=%s source=%s risk=%s model=%q score=%s reason=%q snippet=%s",
+		decisionWord, entry.Source, entry.RiskLevel, modelName, scoreStr(eval.verdict.Score), entry.Reason, debugSnippet(set, eval.snippet))
+
+	if eval.verdict.Decision == review.DecisionBlock {
+		h.writeVerdictError(w, set, eval.verdict, traceID)
+		return
+	}
+	if eval.verdict.Decision == review.DecisionError {
+		h.writeVerdictError(w, set, eval.verdict, traceID)
 		return
 	}
 
-	// Response auditing buffers the full upstream reply (losing streaming); only
-	// used when explicitly enabled. Otherwise stream through transparently.
-	if set.Enabled && set.CheckResponse {
-		h.forwardChecked(w, r, set, body, row)
+	if set.CheckResponse {
+		h.forwardChecked(w, r, set, body, row, eval.verdict, traceID, ip, inspectMS, start)
 		return
 	}
-	h.forward(w, r, set, body, row)
+	h.forward(w, r, set, body, row, &eval.verdict, traceID, ip, true, inspectMS)
 }
 
-// isKnownPath reports whether path belongs to the LLM API surface this gateway
-// serves: either an endpoint the extraction table recognizes, or one matching a
-// configured prefix.
-//
-// The two are unioned because neither is complete on its own. The table tracks
-// what the gateway can extract from, so it never needs updating when new
-// endpoints are added; the operator's prefixes cover the rest of an arbitrary
-// OpenAI-compatible upstream's path space, which the gateway — a transparent
-// proxy — cannot enumerate. A miss on both is a path with no business being
-// forwarded.
-//
-// Prefix matching is case-sensitive on purpose: HTTP paths are, and an upstream
-// would treat /V1/chat/completions as a different (nonexistent) endpoint.
+func (h *Handler) evaluate(r *http.Request, set config.Settings, body *requestBody, traceID string) evalResult {
+	scopes := parseScopes(set.ReviewScopes)
+	ext := extract.ExtractScopesWithOptions(r.URL.Path, r.Header.Get("Content-Type"), body.prefix, set.ExpandBase64, scopes, extract.ScopeOptions{
+		MaxFormFieldBytes:  set.MultipartMaxFieldKB << 10,
+		MaxExtractChars:    set.ExtractMaxChars,
+		ImageMaxCount:      set.ImageMaxCount,
+		ImageMaxBytes:      set.ImageMaxBytes,
+		ImageMaxTotalBytes: set.ImageMaxTotalBytes,
+	})
+	model := ext.Model
+	if model == "" {
+		model = peekModel(body.prefix)
+	}
+	kind := ext.Kind
+	if kind == "" {
+		kind = "generic"
+	}
+	stateText := extract.AssembleText(ext.Texts, scopes, set.MaxStateChars)
+	scopeChars := map[string]int{}
+	for _, sc := range scopes {
+		if t := ext.Texts[sc]; t != "" {
+			scopeChars[string(sc)] = len([]rune(t))
+		}
+	}
+	snippet := preview(stateText, 200)
+	opts := policyOpts(set)
+	var localHits []review.LocalRuleHit
+	if set.LocalRulesEnabled {
+		rules, key := h.store.LocalRulesSnapshot()
+		engine := localrules.NewEngineWithKey(key, rules)
+		localHits = engine.EvaluateWithOptions(ext.Raw, r.URL.Path, localrules.EvalOptions{
+			MaxScanChars:    set.LocalRulesMaxScanChars,
+			MaxHits:         set.LocalRulesMaxHits,
+			MaxContextChars: set.LocalRulesMaxContextChars,
+			MaxEvents:       set.LocalRulesMaxEvents,
+		})
+	}
+	if hasBlockHit(localHits) {
+		verdict := review.Aggregate(localHits, review.ModelResult{}, opts)
+		return evalResult{
+			verdict: verdict, kind: kind, model: model, snippet: snippet, stateText: stateText,
+			localHits: localHits, scopes: scopes, scopeChars: scopeChars,
+		}
+	}
+	if !ext.Checkable || (strings.TrimSpace(stateText) == "" && len(ext.Images) == 0) {
+		if len(localHits) > 0 {
+			verdict := review.Aggregate(localHits, review.ModelResult{}, opts)
+			return evalResult{
+				verdict: verdict, kind: kind, model: model, snippet: snippet, stateText: stateText,
+				localHits: localHits, scopes: scopes, scopeChars: scopeChars,
+			}
+		}
+		reason := "no extractable input"
+		if ext.Stripped {
+			reason = "no extractable input, client-injected context only"
+		}
+		return evalResult{
+			verdict: review.Verdict{Decision: review.DecisionAllow, RiskLevel: review.RiskNone, Source: "none"},
+			kind:    kind, model: model, skip: true, reason: reason, scopes: scopes, scopeChars: scopeChars,
+		}
+	}
+
+	if !set.LocalRulesEnabled && !set.LLMReviewEnabled {
+		return evalResult{
+			verdict: review.Verdict{Decision: review.DecisionAllow, RiskLevel: review.RiskNone, Source: "none"},
+			kind:    "review-disabled", model: model, skip: true, reason: "review disabled",
+			stateText: stateText, snippet: snippet, scopes: scopes, scopeChars: scopeChars,
+		}
+	}
+
+	var modelRes review.ModelResult
+	if set.LLMReviewEnabled {
+		req := review.ReviewRequest{
+			RequestID: traceID, Path: r.URL.Path, Model: model, Text: stateText,
+			ScopeTexts: ext.Texts,
+			Images:     ext.Images, Scopes: scopes, ImageMode: review.ImageMode(set.ImageReviewMode),
+		}
+		modelRes = h.reviewer.Review(r.Context(), req)
+	}
+	verdict := review.Aggregate(localHits, modelRes, opts)
+	return evalResult{
+		verdict: verdict, kind: kind, model: model, snippet: snippet, stateText: stateText,
+		localHits: localHits, scopes: scopes, scopeChars: scopeChars,
+	}
+}
+
+func hasBlockHit(hits []review.LocalRuleHit) bool {
+	for _, h := range hits {
+		if h.Action == review.ActionBlock {
+			return true
+		}
+	}
+	return false
+}
+
+func policyOpts(set config.Settings) review.PolicyOptions {
+	return review.PolicyOptions{
+		SuspiciousAction: review.NormalizeAction(set.SuspiciousAction),
+		FailOpen:         set.FailOpen,
+		ImageFailPolicy:  set.ImageFailPolicy,
+		ExposeDetails:    set.ExposeReviewDetails,
+	}
+}
+
+func parseScopes(in []string) []review.Scope {
+	out := make([]review.Scope, 0, len(in))
+	for _, s := range in {
+		sc := review.Scope(s)
+		if review.ValidScope(sc) {
+			out = append(out, sc)
+		}
+	}
+	if len(out) == 0 {
+		out = []review.Scope{review.ScopeLatestTurn}
+	}
+	return out
+}
+
 func isKnownPath(set config.Settings, path string) bool {
 	if extract.KnownPath(path) {
 		return true
@@ -345,250 +490,200 @@ func isKnownPath(set config.Settings, path string) bool {
 	return false
 }
 
-// decide runs the safety evaluation and returns the decision plus metadata.
-// decision is one of: allow, block, skip, error.
-func (h *Handler) decide(r *http.Request, set config.Settings, body *requestBody) (decision, kind, model string, score *float64, reason, snippet string) {
-	if !set.Enabled {
-		return "skip", "disabled", peekModel(body.prefix), nil, "gateway disabled", ""
-	}
-	// Only inspect write methods; forward the rest untouched.
-	if r.Method != http.MethodPost && r.Method != http.MethodPut && r.Method != http.MethodPatch {
-		return "skip", "non-write", "", nil, "non-write method", ""
-	}
-	if !body.inspect {
-		return "skip", "oversize", peekModel(body.prefix), nil,
-			"body too large to inspect (" + body.describe() + ")", ""
-	}
-	// Only inspect bodies we can parse: JSON and multipart/form-data (the
-	// form-accepting endpoints: audio transcriptions, image edits, uploads).
-	// Anything else — raw binary uploads, text/plain — forwards untouched.
-	ct := strings.ToLower(r.Header.Get("Content-Type"))
-	if !strings.Contains(ct, "json") && !strings.HasPrefix(ct, "multipart/form-data") {
-		return "skip", "non-json", "", nil, "uninspectable content-type", ""
-	}
+// --- audit detail ---
 
-	res := extract.Extract(r.URL.Path, r.Header.Get("Content-Type"), body.prefix, set.ExpandBase64)
-	if !res.Checkable || strings.TrimSpace(res.Text) == "" {
-		reason := "no extractable input"
-		if res.Stripped {
-			// The turn held nothing but client-injected context. Worth saying
-			// so explicitly: it is also what hiding a payload in a
-			// <system-reminder> block looks like from here.
-			reason = "no extractable input, client-injected context only"
+type scopeDetail struct {
+	Scope string `json:"scope"`
+	Chars int    `json:"chars"`
+}
+
+type auditDetail struct {
+	LocalHits   []review.LocalRuleHit   `json:"local_hits,omitempty"`
+	Attempts    []review.ChannelAttempt `json:"attempts,omitempty"`
+	Images      *review.ImageSummary    `json:"images,omitempty"`
+	Scopes      []scopeDetail           `json:"scopes,omitempty"`
+	Cached      bool                    `json:"cached,omitempty"`
+	Unavailable bool                    `json:"unavailable,omitempty"`
+	ErrorCode   string                  `json:"error_code,omitempty"`
+}
+
+func buildDetail(set config.Settings, eval evalResult) string {
+	d := auditDetail{
+		Cached:      eval.verdict.Cached,
+		Unavailable: eval.verdict.RiskLevel == review.RiskUnavailable,
+		ErrorCode:   eval.verdict.ErrorCode,
+	}
+	if d.ErrorCode == "" && d.Unavailable {
+		d.ErrorCode = review.CodeReviewUnavailable
+	}
+	if len(eval.localHits) > 0 {
+		hits := eval.localHits
+		if len(hits) > 16 {
+			hits = hits[:16]
 		}
-		return "skip", res.Kind, res.Model, nil, reason, ""
+		for _, hit := range hits {
+			hit.Matched = localrules.Redact(hit.Matched)
+			if set.RecordSnippet {
+				hit.Context = localrules.Redact(hit.Context)
+			} else {
+				hit.Context = ""
+			}
+			d.LocalHits = append(d.LocalHits, hit)
+		}
 	}
-
-	stateText := extract.Clamp(res.Text, set.MaxStateChars)
-	// The exact text sent to JEV, kept for the audit trail and the debug trace.
-	// Whether the audit row stores it is up to the operator (auditSnippet).
-	snippet = preview(stateText, 200)
-	key := cacheKey(set, stateText)
-	now := time.Now()
-
-	// An identical submission — same text, same evaluation parameters — reuses the
-	// previous verdict inside the dedup window instead of paying for another JEV
-	// call. Only successful evaluations are cached: an error is re-evaluated every
-	// time, so FailOpen/FailClosed keep their meaning.
-	if val, ok := h.cachedScore(set, key, now); ok {
-		score = &val
-		decision, reason = classify(set, val, reusedMarker)
-		return decision, res.Kind, res.Model, score, reason, snippet
+	if len(eval.verdict.Attempts) > 0 {
+		attempts := eval.verdict.Attempts
+		if len(attempts) > 16 {
+			attempts = attempts[:16]
+		}
+		d.Attempts = attempts
 	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(set.JEVTimeoutMS+2000)*time.Millisecond)
-	defer cancel()
-
-	val, err := h.jev.Score(ctx, jev.Params{
-		BaseURL:     set.JEVBaseURL,
-		Model:       set.JEVModel,
-		State:       stateText,
-		Instruction: set.SafetyInstruction,
-		TimeoutMS:   set.JEVTimeoutMS,
-	})
+	if eval.verdict.Image.Mode != "" || eval.verdict.Image.Total > 0 {
+		img := eval.verdict.Image
+		d.Images = &img
+	}
+	for _, sc := range eval.scopes {
+		if n := eval.scopeChars[string(sc)]; n > 0 {
+			d.Scopes = append(d.Scopes, scopeDetail{Scope: string(sc), Chars: n})
+		}
+	}
+	b, err := json.Marshal(d)
 	if err != nil {
-		log.Printf("jev evaluation error: %v", err)
-		if set.FailOpen {
-			return "error", res.Kind, res.Model, nil, "JEV error, fail-open: " + err.Error(), snippet
-		}
-		return "block", res.Kind, res.Model, nil, "JEV error, fail-closed: " + err.Error(), snippet
-	}
-
-	if set.DedupEnabled {
-		h.cache.Put(key, val, now)
-	}
-	score = &val
-	decision, reason = classify(set, val, "")
-	return decision, res.Kind, res.Model, score, reason, snippet
-}
-
-// cacheKey identifies one submission to the safety model: the text plus every
-// parameter that can change the verdict. Two submissions sharing a key must
-// score identically, so a stored score may be reused verbatim.
-func cacheKey(set config.Settings, stateText string) string {
-	return scorecache.Key(
-		set.JEVBaseURL,
-		set.JEVModel,
-		set.SafetyInstruction,
-		strconv.FormatFloat(set.SafetyThreshold, 'g', -1, 64),
-		strconv.FormatBool(set.BlockIfBelow),
-		stateText,
-	)
-}
-
-// cachedScore returns a reusable verdict for key, or false when dedup is off or
-// nothing was cached inside the (currently configured) window.
-func (h *Handler) cachedScore(set config.Settings, key string, now time.Time) (float64, bool) {
-	if !set.DedupEnabled {
-		return 0, false
-	}
-	return h.cache.Get(key, dedupWindow(set), now)
-}
-
-// dedupWindow is how long a verdict may be reused. A non-positive configured
-// window falls back to the default, matching config.UpdateSettings.
-func dedupWindow(set config.Settings) time.Duration {
-	sec := set.DedupWindowSec
-	if sec <= 0 {
-		sec = 60
-	}
-	return time.Duration(sec) * time.Second
-}
-
-// harmfulScore reports whether a score crosses the block threshold in the
-// direction the configured instruction is phrased for.
-func harmfulScore(set config.Settings, score float64) bool {
-	if set.BlockIfBelow {
-		return score < set.SafetyThreshold
-	}
-	return score >= set.SafetyThreshold
-}
-
-// classify maps a safety score to the decision and reason shared by a fresh and
-// a reused verdict. mark is appended to the reason: callers pass reusedMarker for
-// a cached verdict and "" for a freshly evaluated one.
-func classify(set config.Settings, score float64, mark string) (decision, reason string) {
-	if harmfulScore(set, score) {
-		return "block", "safety score below threshold" + mark
-	}
-	return "allow", "safe" + mark
-}
-
-// reusedMarker is appended to the reason of a verdict that came from the dedup
-// cache rather than a fresh JEV call, so the console explains the missing call.
-const reusedMarker = "；命中相同内容缓存"
-
-// snippetSuppressed replaces the submission text in the debug trace while
-// snippet recording is off.
-const snippetSuppressed = "<未记录：已关闭送检摘要记录>"
-
-// auditSnippet returns the text to persist in the audit row. With record_snippet
-// off (the default) the gateway stores no user content at all: the row carries an
-// empty snippet and the console renders a placeholder instead.
-func auditSnippet(set config.Settings, snippet string) string {
-	if !set.RecordSnippet {
 		return ""
 	}
-	return snippet
-}
-
-// debugSnippet renders the submission text for the debug trace. With recording
-// off the text must not reach stdout — but printing an empty string would read as
-// "nothing was extracted", so the trace says the text was withheld instead.
-func debugSnippet(set config.Settings, snippet string) string {
-	if !set.RecordSnippet && snippet != "" {
-		return strconv.Quote(snippetSuppressed)
+	if len(b) > 4096 {
+		return `{"truncated":true}`
 	}
-	return strconv.Quote(snippet)
+	return string(b)
 }
 
-// preview returns a single-line, truncated copy of s for logging.
-func preview(s string, max int) string {
-	s = strings.Join(strings.Fields(s), " ") // collapse whitespace/newlines
-	r := []rune(s)
-	if len(r) > max {
-		return string(r[:max]) + "…"
+// --- error writers ---
+
+func (h *Handler) writeVerdictError(w http.ResponseWriter, set config.Settings, v review.Verdict, traceID string) {
+	code := v.ErrorCode
+	if code == "" {
+		if v.Decision == review.DecisionBlock {
+			if v.RiskLevel == review.RiskSuspicious {
+				code = review.CodeContentSuspicious
+			} else {
+				code = review.CodeContentBlocked
+			}
+		} else {
+			code = review.CodeReviewUnavailable
+		}
 	}
-	return s
-}
-
-func (h *Handler) writeBlocked(w http.ResponseWriter, set config.Settings, score *float64) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("X-JEV-Gateway", "blocked")
-	if score != nil {
-		w.Header().Set("X-JEV-Score", formatScore(*score))
+	spec := review.SpecFor(code)
+	message := spec.Message
+	if review.IsContentCode(code) {
+		message = set.BlockMessage
 	}
-	w.WriteHeader(http.StatusForbidden)
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"error": map[string]interface{}{
-			"message": set.BlockMessage,
-			"type":    "jev_safety_block",
-			"code":    "content_blocked",
-		},
-	})
+	var cats []string
+	if set.ExposeReviewDetails {
+		cats = v.Categories
+		if len(cats) > 16 {
+			cats = cats[:16]
+		}
+	}
+	review.SetSafetyHeaders(w.Header(), traceID, spec.Decision, spec.RiskLevel, review.GatewayHeaderFor(code), v.Score)
+	if spec.Decision == review.DecisionError && code == review.CodeReviewUnavailable {
+		if ra := h.reviewRetryAfter(set, v); ra != "" {
+			w.Header().Set(review.HeaderRetryAfter, ra)
+		}
+	}
+	review.WriteErrorWithMessage(w, spec, traceID, message, cats)
 }
 
-// writeBanned rejects a request from a currently-banned IP.
-func (h *Handler) writeBanned(w http.ResponseWriter, set config.Settings, until time.Time) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("X-JEV-Gateway", "banned")
-	w.Header().Set("Retry-After", formatRetryAfter(until))
-	w.WriteHeader(http.StatusTooManyRequests)
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"error": map[string]interface{}{
-			"message": "检测到大量攻击性请求，来源 IP 已被临时封禁 (rate limited by JEV safety gateway).",
-			"type":    "jev_abuse_block",
-			"code":    "ip_temporarily_banned",
-		},
-	})
+func (h *Handler) reviewRetryAfter(set config.Settings, v review.Verdict) string {
+	minSecs := 0
+	if h.reviewer != nil {
+		for _, a := range v.Attempts {
+			hh, ok := h.reviewer.ChannelHealthFor(a.ChannelID)
+			if !ok || hh.CooldownUntil == nil {
+				continue
+			}
+			secs := int(time.Until(*hh.CooldownUntil).Seconds())
+			if secs < 1 {
+				secs = 1
+			}
+			if minSecs == 0 || secs < minSecs {
+				minSecs = secs
+			}
+		}
+	}
+	if minSecs > 0 {
+		return strconv.Itoa(minSecs)
+	}
+	for _, a := range v.Attempts {
+		if a.Status == "concurrency_full" {
+			secs := (set.ReviewQueueTimeoutMS + 999) / 1000
+			if secs < 1 {
+				secs = 1
+			}
+			return strconv.Itoa(secs)
+		}
+	}
+	return ""
 }
 
-// writeRuleBanned rejects a request from an IP matched by a persisted block rule
-// (manual ban, CIDR block, or permanent blacklist). A permanent ban omits
-// Retry-After; a temporary one reports the remaining seconds like an abuse ban.
-func (h *Handler) writeRuleBanned(w http.ResponseWriter, permanent bool, until time.Time) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("X-JEV-Gateway", "banned")
+func (h *Handler) writeSimpleError(w http.ResponseWriter, code, traceID string, retryable *bool, retryAfter, message string) {
+	spec := review.SpecFor(code)
+	if retryable != nil {
+		spec.Retryable = *retryable
+	}
+	if message != "" {
+		spec.Message = message
+	}
+	review.SetSafetyHeaders(w.Header(), traceID, spec.Decision, spec.RiskLevel, review.GatewayHeaderFor(code), nil)
+	if retryAfter != "" {
+		w.Header().Set(review.HeaderRetryAfter, retryAfter)
+	}
+	review.WriteError(w, spec, traceID, nil)
+}
+
+func (h *Handler) writeBanned(w http.ResponseWriter, traceID string, until time.Time) {
+	spec := review.SpecFor(review.CodeIPTemporarilyBanned)
+	review.SetSafetyHeaders(w.Header(), traceID, spec.Decision, spec.RiskLevel, review.GatewayHeaderFor(spec.Code), nil)
+	w.Header().Set(review.HeaderRetryAfter, formatRetryAfter(until))
+	review.WriteError(w, spec, traceID, nil)
+}
+
+func (h *Handler) writeRuleBanned(w http.ResponseWriter, traceID string, permanent bool, until time.Time) {
+	spec := review.SpecFor(review.CodeIPBlockedByRule)
+	if permanent {
+		spec.Retryable = false
+	}
+	review.SetSafetyHeaders(w.Header(), traceID, spec.Decision, spec.RiskLevel, review.GatewayHeaderFor(spec.Code), nil)
 	if !permanent {
-		w.Header().Set("Retry-After", formatRetryAfter(until))
+		w.Header().Set(review.HeaderRetryAfter, formatRetryAfter(until))
 	}
-	w.WriteHeader(http.StatusTooManyRequests)
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"error": map[string]interface{}{
-			"message": "来源 IP 已被安全网关封禁 (blocked by JEV safety gateway IP rules).",
-			"type":    "jev_ip_rule_block",
-			"code":    "ip_blocked_by_rule",
-		},
-	})
+	review.WriteError(w, spec, traceID, nil)
 }
 
-// writeTooLarge rejects a request body that is too large to inspect. Used only
-// when RejectOversizeBody is on, so that an operator can fail closed instead of
-// forwarding an unchecked body.
-func (h *Handler) writeTooLarge(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("X-JEV-Gateway", "blocked")
-	w.WriteHeader(http.StatusRequestEntityTooLarge)
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"error": map[string]interface{}{
-			"message": "请求体超过安全网关可检查的体积上限，已被拒绝 (request body too large to inspect by JEV safety gateway).",
-			"type":    "jev_oversize_body",
-			"code":    "request_too_large",
-		},
-	})
+func (h *Handler) writeTooLarge(w http.ResponseWriter, traceID string) {
+	h.writeSimpleError(w, review.CodeRequestTooLarge, traceID, nil, "", "")
 }
 
-// writeNotFound answers a path-gate rejection. The body deliberately mimics the
-// error an OpenAI-compatible upstream returns for a URL it does not serve, so a
-// scanner cannot distinguish "this gateway has a filter" from "you requested the
-// wrong path". The gateway's own verdict header (X-JEV-Gateway) is omitted here
-// for the same reason — it would confirm a filter is standing in front of the
-// upstream. The request id header set at the top of ServeHTTP is kept: operators
-// need it to trace the row in the audit log.
-func (h *Handler) writeNotFound(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(http.StatusNotFound)
-	_, _ = w.Write([]byte(`{"error":{"message":"not found","type":"invalid_request_error","code":"not_found"}}`))
+func (h *Handler) writeReviewUnavailable(w http.ResponseWriter, traceID string) {
+	h.writeSimpleError(w, review.CodeReviewUnavailable, traceID, nil, "1", "")
+}
+
+func (h *Handler) writeBadRequest(w http.ResponseWriter, traceID string) {
+	h.writeSimpleError(w, review.CodeBadRequest, traceID, nil, "", "")
+}
+
+func (h *Handler) writeNotFound(w http.ResponseWriter, traceID string) {
+	spec := review.SpecFor(review.CodeNotFound)
+	// Deliberately no X-Safety-Gateway/Decision/Risk: the path gate hides the
+	// gateway fingerprint. Request id and contract version were set at the top.
+	review.WriteError(w, spec, traceID, nil)
+}
+
+func (h *Handler) logSimple(start time.Time, r *http.Request, traceID, ip, kind, decision, source, risk, reason string) {
+	h.audit.Add(config.LogEntry{
+		TS: start, TraceID: traceID, Method: r.Method, Path: r.URL.Path, Kind: kind,
+		Decision: decision, Source: source, RiskLevel: risk, IP: ip, Reason: reason,
+		LatencyMS: time.Since(start).Milliseconds(),
+	})
 }
 
 func formatRetryAfter(until time.Time) string {
@@ -599,71 +694,91 @@ func formatRetryAfter(until time.Time) string {
 	return strconv.Itoa(secs)
 }
 
-// forward proxies the (approved) request to the upstream base URL, preserving
-// path, query, headers and streaming the response back.
-func (h *Handler) forward(w http.ResponseWriter, r *http.Request, set config.Settings, body *requestBody, row auditRow) {
+// --- forwarding ---
+
+func (h *Handler) forward(w http.ResponseWriter, r *http.Request, set config.Settings, body *requestBody, row audit.Row, verdict *review.Verdict, traceID, ip string, safetyHeaders bool, inspectMS int64) {
 	target, err := url.Parse(set.UpstreamBaseURL)
-	if err != nil {
-		http.Error(w, `{"error":{"message":"invalid upstream url"}}`, http.StatusBadGateway)
+	if err != nil || target.Scheme == "" || target.Host == "" {
+		h.writeSimpleError(w, review.CodeUpstreamNotConfigured, traceID, nil, "", "")
 		return
 	}
-
-	// Tested by the closures below, so it is declared before them.
 	var forwardStart time.Time
 	rp := &httputil.ReverseProxy{
-		FlushInterval: 100 * time.Millisecond, // stream SSE responses promptly
-		Director: func(req *http.Request) {
-			req.URL.Scheme = target.Scheme
-			req.URL.Host = target.Host
-			// Join upstream base path with the incoming path.
-			req.URL.Path = singleJoin(target.Path, req.URL.Path)
-			req.Host = target.Host
-			// Restore the body and keep its original framing: -1 means the client
-			// sent no Content-Length, so the request must stay chunked.
-			req.Body = body.reader()
-			req.ContentLength = body.size
-			// Start the forward clock here, in the same callback that hands the
-			// request to the transport.
+		FlushInterval: 100 * time.Millisecond,
+		Transport:     h.transport,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Host = target.Host
+			pr.Out.Body = body.reader()
+			pr.Out.ContentLength = body.size
+			for k := range pr.Out.Header {
+				if strings.HasPrefix(strings.ToLower(k), "x-safety-") {
+					delete(pr.Out.Header, k)
+				}
+			}
+			if ip != "" {
+				pr.Out.Header.Set("X-Forwarded-For", ip)
+				pr.Out.Header.Set("X-Real-IP", ip)
+			}
 			forwardStart = time.Now()
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			// The gateway's verdict belongs on the response to the client, not on
-			// the request forwarded upstream.
-			resp.Header.Set("X-JEV-Gateway", "allow")
+			for k := range resp.Header {
+				if strings.HasPrefix(strings.ToLower(k), "x-safety-") {
+					delete(resp.Header, k)
+				}
+			}
+			if safetyHeaders && verdict != nil {
+				review.SetSafetyHeaders(resp.Header, traceID, review.DecisionAllow, verdict.RiskLevel, "allow", verdict.Score)
+			} else {
+				resp.Header.Set(review.HeaderRequestID, traceID)
+				resp.Header.Set(review.HeaderContractVersion, review.ContractVersion)
+			}
 			logx.Debugf("  ← upstream %d %s (stream passthrough)", resp.StatusCode, resp.Request.URL)
-			// This runs at response-header time, i.e. on the first byte. Completing
-			// the row here rather than after ServeHTTP returns keeps a long SSE
-			// stream from holding the row's timing open for its whole duration.
 			ttfb := time.Since(forwardStart).Milliseconds()
-			h.completeRow(row, &ttfb)
+			h.audit.Complete(row, ttfb, inspectMS+ttfb)
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, err error) {
 			log.Printf("upstream proxy error: %v", err)
-			rw.Header().Set("Content-Type", "application/json")
-			rw.WriteHeader(http.StatusBadGateway)
-			_, _ = rw.Write([]byte(`{"error":{"message":"upstream request failed"}}`))
+			h.writeSimpleError(rw, review.CodeUpstreamUnavailable, traceID, nil, "", "")
 		},
 	}
 	logx.Debugf("  → forwarding to %s (stream)", singleJoin(target.String(), r.URL.Path))
+	// Headers set at the start of ServeHTTP are for early error paths. Clear
+	// them before ReverseProxy copies the upstream response headers, otherwise
+	// Request-Id / Contract-Version would be appended twice.
+	for k := range w.Header() {
+		if strings.HasPrefix(strings.ToLower(k), "x-safety-") {
+			delete(w.Header(), k)
+		}
+	}
 	rp.ServeHTTP(w, r)
 }
 
-// hopHeaders are per-connection headers that must not be forwarded.
 var hopHeaders = map[string]bool{
-	"Connection":          true,
-	"Keep-Alive":          true,
-	"Proxy-Authenticate":  true,
-	"Proxy-Authorization": true,
-	"Te":                  true,
-	"Trailer":             true,
-	"Transfer-Encoding":   true,
-	"Upgrade":             true,
+	"connection":          true,
+	"keep-alive":          true,
+	"proxy-authenticate":  true,
+	"proxy-authorization": true,
+	"te":                  true,
+	"trailer":             true,
+	"transfer-encoding":   true,
+	"upgrade":             true,
 }
 
 func copyHeaders(dst, src http.Header) {
+	skip := map[string]bool{}
+	for _, v := range src.Values("Connection") {
+		for _, f := range strings.Split(v, ",") {
+			if f = strings.ToLower(strings.TrimSpace(f)); f != "" {
+				skip[f] = true
+			}
+		}
+	}
 	for k, vs := range src {
-		if hopHeaders[k] {
+		lk := strings.ToLower(k)
+		if hopHeaders[lk] || skip[lk] || strings.HasPrefix(lk, "x-safety-") {
 			continue
 		}
 		for _, v := range vs {
@@ -672,134 +787,97 @@ func copyHeaders(dst, src http.Header) {
 	}
 }
 
-// forwardChecked performs a buffered round-trip to the upstream, then audits the
-// response body with JEV before returning it. Used only when CheckResponse is on.
-func (h *Handler) forwardChecked(w http.ResponseWriter, r *http.Request, set config.Settings, body *requestBody, row auditRow) {
+func (h *Handler) forwardChecked(w http.ResponseWriter, r *http.Request, set config.Settings, body *requestBody, row audit.Row, reqVerdict review.Verdict, traceID, ip string, inspectMS int64, start time.Time) {
 	target, err := url.Parse(set.UpstreamBaseURL)
-	if err != nil {
-		http.Error(w, `{"error":{"message":"invalid upstream url"}}`, http.StatusBadGateway)
+	if err != nil || target.Scheme == "" || target.Host == "" {
+		h.writeSimpleError(w, review.CodeUpstreamNotConfigured, traceID, nil, "", "")
 		return
 	}
 	outURL := *target
 	outURL.Path = singleJoin(target.Path, r.URL.Path)
 	outURL.RawQuery = r.URL.RawQuery
-
 	out, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), body.reader())
 	if err != nil {
-		http.Error(w, `{"error":{"message":"build upstream request failed"}}`, http.StatusBadGateway)
+		h.writeSimpleError(w, review.CodeUpstreamUnavailable, traceID, nil, "", "")
 		return
 	}
 	copyHeaders(out.Header, r.Header)
 	out.Host = target.Host
-	// Preserve the client's framing: -1 keeps the request chunked.
 	out.ContentLength = body.size
+	if ip != "" {
+		out.Header.Set("X-Forwarded-For", ip)
+		out.Header.Set("X-Real-IP", ip)
+	}
 
 	forwardStart := time.Now()
 	resp, err := h.http.Do(out)
 	if err != nil {
 		log.Printf("upstream request error: %v", err)
-		http.Error(w, `{"error":{"message":"upstream request failed"}}`, http.StatusBadGateway)
+		h.writeSimpleError(w, review.CodeUpstreamUnavailable, traceID, nil, "", "")
 		return
 	}
 	defer resp.Body.Close()
-	// This path buffers the whole response, so the forward leg is the complete
-	// round trip rather than a first-byte time.
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
+	maxResp := set.ResponseMaxBodyBytes
+	if maxResp <= 0 {
+		maxResp = maxResponseBody
+	}
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
+	if readErr != nil || int64(len(respBody)) > maxResp {
+		h.writeSimpleError(w, review.CodeUpstreamUnavailable, traceID, nil, "", "")
+		return
+	}
 	respForwardMS := time.Since(forwardStart).Milliseconds()
-	h.completeRow(row, &respForwardMS)
+	h.audit.Complete(row, respForwardMS, inspectMS+respForwardMS)
 	logx.Debugf("  ← upstream %d %s resp=%d bytes (buffered for audit)", resp.StatusCode, outURL.String(), len(respBody))
 
-	// The response audit is its own phase, and gets its own row: inspect_ms is
-	// the JEV evaluation of the response body, upstream_ms the buffered round
-	// trip that produced it.
-
-	// Only audit successful, textual responses; pass errors straight through.
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	finalVerdict := reqVerdict
+	if set.LLMReviewEnabled && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		res := extract.Output(resp.Header.Get("Content-Type"), respBody)
 		if res.Checkable {
 			auditStart := time.Now()
 			stateText := extract.Clamp(res.Text, set.MaxStateChars)
-			key := cacheKey(set, stateText)
-			now := time.Now()
-
-			blocked := false
-			reason := "response safe"
-			var score *float64
-			var jerr error
-
-			// Same dedup rule as the request path: an identical audited response
-			// reuses the previous verdict instead of paying for another JEV call.
-			if val, ok := h.cachedScore(set, key, now); ok {
-				score = &val
-				blocked = harmfulScore(set, val)
-				if blocked {
-					reason = "response score below threshold" + reusedMarker
-				} else {
-					reason = "response safe" + reusedMarker
-				}
-			} else {
-				ctx, cancel := context.WithTimeout(r.Context(), time.Duration(set.JEVTimeoutMS+2000)*time.Millisecond)
-				val, err := h.jev.Score(ctx, jev.Params{
-					BaseURL:     set.JEVBaseURL,
-					Model:       set.JEVModel,
-					State:       stateText,
-					Instruction: set.SafetyInstruction,
-					TimeoutMS:   set.JEVTimeoutMS,
-				})
-				cancel()
-				jerr = err
-
-				if jerr != nil {
-					log.Printf("jev response evaluation error: %v", jerr)
-					if !set.FailOpen {
-						blocked = true
-						reason = "response JEV error, fail-closed"
-					} else {
-						reason = "response JEV error, fail-open"
-					}
-				} else {
-					if set.DedupEnabled {
-						h.cache.Put(key, val, now)
-					}
-					score = &val
-					if harmfulScore(set, val) {
-						blocked = true
-						reason = "response score below threshold"
-					}
-				}
-			}
-
-			auditMS := time.Since(auditStart).Milliseconds()
-			h.store.AddLog(config.LogEntry{
-				TS: row.start, Method: r.Method, Path: r.URL.Path, Kind: "response",
-				Decision: decisionWord(blocked, jerr), Score: score,
-				LatencyMS: auditMS + respForwardMS, IP: clientIP(r), Reason: reason,
-				Snippet: auditSnippet(set, preview(res.Text, 200)),
-				TraceID: row.traceID, InspectMS: &auditMS, UpstreamMS: &respForwardMS,
+			modelRes := h.reviewer.Review(r.Context(), review.ReviewRequest{
+				RequestID: traceID, Path: r.URL.Path, Model: peekModel(body.prefix), Text: stateText,
+				ScopeTexts: map[review.Scope]string{review.ScopeLatestTurn: stateText},
+				Scopes:     []review.Scope{review.ScopeLatestTurn}, ImageMode: review.ImageExclude,
 			})
-			if blocked {
-				h.writeBlocked(w, set, score)
+			respVerdict := review.Aggregate(nil, modelRes, policyOpts(set))
+			auditMS := time.Since(auditStart).Milliseconds()
+			decisionWord := "allow"
+			if respVerdict.Decision == review.DecisionBlock {
+				decisionWord = "block"
+			} else if respVerdict.Decision == review.DecisionError {
+				decisionWord = "error"
+			}
+			h.audit.Add(config.LogEntry{
+				TS: start, TraceID: traceID, Method: r.Method, Path: r.URL.Path, Kind: "response",
+				Decision: decisionWord, Source: respVerdict.Source, ChannelID: respVerdict.ChannelID,
+				ChannelName: respVerdict.ChannelName, RuleID: respVerdict.RuleID, RuleName: respVerdict.RuleName,
+				RiskLevel: string(respVerdict.RiskLevel), Categories: strings.Join(respVerdict.Categories, ","),
+				Score: respVerdict.Score, Model: respVerdict.Model, LatencyMS: auditMS + respForwardMS,
+				InspectMS: &auditMS, UpstreamMS: &respForwardMS, IP: ip, Reason: respVerdict.Reason,
+				Snippet: auditSnippet(set, preview(res.Text, 200)),
+				Detail:  buildDetail(set, evalResult{verdict: respVerdict, scopes: []review.Scope{review.ScopeLatestTurn}, scopeChars: map[string]int{"latest_turn": len([]rune(stateText))}}),
+			})
+			if respVerdict.Decision == review.DecisionBlock || respVerdict.Decision == review.DecisionError {
+				h.writeVerdictError(w, set, respVerdict, traceID)
 				return
+			}
+			finalVerdict.RiskLevel = review.MaxRisk(reqVerdict.RiskLevel, respVerdict.RiskLevel)
+			if finalVerdict.Score == nil {
+				finalVerdict.Score = respVerdict.Score
 			}
 		}
 	}
 
-	// Relay the upstream response verbatim.
 	copyHeaders(w.Header(), resp.Header)
-	w.Header().Set("X-JEV-Gateway", "allow")
+	w.Header().Del("Content-Length")
+	review.SetSafetyHeaders(w.Header(), traceID, review.DecisionAllow, finalVerdict.RiskLevel, "allow", finalVerdict.Score)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
 }
 
-func decisionWord(blocked bool, jerr error) string {
-	if blocked {
-		return "block"
-	}
-	if jerr != nil {
-		return "error"
-	}
-	return "allow"
-}
+// --- helpers ---
 
 func singleJoin(a, b string) string {
 	a = strings.TrimSuffix(a, "/")
@@ -820,36 +898,29 @@ func peekModel(body []byte) string {
 	return m.Model
 }
 
-// clientIP returns the originating client address, preferring the forwarding
-// headers so that requests arriving through nginx are attributed to the real
-// client rather than to nginx itself.
-//
-// CAVEAT: these headers are trusted unconditionally, so whoever can reach this
-// listener can claim any source address. That is only safe while the gateway is
-// unreachable except through a proxy that overwrites the header rather than
-// appending to it — which is why nginx/gateway.conf sets
-// `X-Forwarded-For $remote_addr` and why the proxy port must not be published
-// publicly (docker-compose binds it to 127.0.0.1). $proxy_add_x_forwarded_for
-// would be wrong here: it appends the client's own value, and this function
-// reads the FIRST element, so the client would control the result.
-//
-// The settings that act on this value — IP rules, abuse bans, and
-// AbuseCountUnknownPath — inherit that assumption.
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i >= 0 {
-			return strings.TrimSpace(xff[:i])
-		}
-		return strings.TrimSpace(xff)
+func preview(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if len(r) > max {
+		return string(r[:max]) + "…"
 	}
-	if xr := r.Header.Get("X-Real-IP"); xr != "" {
-		return xr
+	return s
+}
+
+const snippetSuppressed = "<未记录：已关闭送检摘要记录>"
+
+func auditSnippet(set config.Settings, snippet string) string {
+	if !set.RecordSnippet {
+		return ""
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+	return snippet
+}
+
+func debugSnippet(set config.Settings, snippet string) string {
+	if !set.RecordSnippet && snippet != "" {
+		return strconv.Quote(snippetSuppressed)
 	}
-	return host
+	return strconv.Quote(snippet)
 }
 
 func formatScore(f float64) string {
@@ -862,4 +933,286 @@ func scoreStr(f *float64) string {
 		return "-"
 	}
 	return strconv.FormatFloat(*f, 'f', 3, 64)
+}
+
+// --- client IP / trusted proxies ---
+
+func (h *Handler) clientIP(r *http.Request, set config.Settings) string {
+	remote := remoteIP(r.RemoteAddr)
+	trusted := h.trustedPrefixes(set)
+	if !isTrusted(remote, trusted) {
+		return remote
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			ip := strings.TrimSpace(parts[i])
+			if ip == "" {
+				continue
+			}
+			if !isTrusted(ip, trusted) {
+				return canonicalIP(ip)
+			}
+		}
+		if len(parts) > 0 {
+			return canonicalIP(strings.TrimSpace(parts[0]))
+		}
+	}
+	if xr := strings.TrimSpace(r.Header.Get("X-Real-IP")); xr != "" {
+		return canonicalIP(xr)
+	}
+	return remote
+}
+
+func remoteIP(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	return canonicalIP(host)
+}
+
+func canonicalIP(s string) string {
+	s = strings.TrimSpace(s)
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.Unmap().String()
+	}
+	return s
+}
+
+func isTrusted(ip string, prefixes []netip.Prefix) bool {
+	a, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return false
+	}
+	a = a.Unmap()
+	for _, p := range prefixes {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) trustedPrefixes(set config.Settings) []netip.Prefix {
+	h.trustedMu.Lock()
+	defer h.trustedMu.Unlock()
+	if h.trustedRaw == set.TrustedProxies && h.trusted != nil {
+		return h.trusted
+	}
+	var out []netip.Prefix
+	if strings.TrimSpace(set.TrustedProxies) == "" {
+		for _, s := range []string{"127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10"} {
+			if p, err := netip.ParsePrefix(s); err == nil {
+				out = append(out, p)
+			}
+		}
+	} else {
+		for _, part := range strings.Split(set.TrustedProxies, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if strings.Contains(part, "/") {
+				if p, err := netip.ParsePrefix(part); err == nil {
+					out = append(out, p)
+				}
+			} else if a, err := netip.ParseAddr(part); err == nil {
+				a = a.Unmap()
+				out = append(out, netip.PrefixFrom(a, a.BitLen()))
+			}
+		}
+	}
+	h.trustedRaw = set.TrustedProxies
+	h.trusted = out
+	return out
+}
+
+// --- inspection budget ---
+
+func (h *Handler) acquireInspect(r *http.Request, set config.Settings) bool {
+	h.inspectSem.SetLimit(set.InspectMaxConcurrency)
+	h.inspectBytes.SetLimit(set.InspectMaxBytes)
+	timeout := time.Duration(set.ReviewQueueTimeoutMS) * time.Millisecond
+	if !h.inspectSem.Acquire(r.Context(), timeout) {
+		return false
+	}
+	maxInspect := set.InspectMaxBodyBytes
+	if maxInspect <= 0 {
+		maxInspect = maxInspectBody
+	}
+	reserve := maxInspect
+	if r.ContentLength > 0 && r.ContentLength <= maxInspect {
+		reserve = r.ContentLength
+	}
+	if r.ContentLength > maxInspect {
+		reserve = 0
+	}
+	if !h.inspectBytes.Acquire(r.Context(), reserve, timeout) {
+		h.inspectSem.Release()
+		return false
+	}
+	return true
+}
+
+func (h *Handler) releaseInspect(r *http.Request, set config.Settings) {
+	maxInspect := set.InspectMaxBodyBytes
+	if maxInspect <= 0 {
+		maxInspect = maxInspectBody
+	}
+	reserve := maxInspect
+	if r.ContentLength > 0 && r.ContentLength <= maxInspect {
+		reserve = r.ContentLength
+	}
+	if r.ContentLength > maxInspect {
+		reserve = 0
+	}
+	h.inspectBytes.Release(reserve)
+	h.inspectSem.Release()
+}
+
+type dynSem struct {
+	mu     sync.Mutex
+	limit  int
+	active int
+	notify chan struct{}
+}
+
+func newDynSem(limit int) *dynSem {
+	return &dynSem{limit: limit, notify: make(chan struct{})}
+}
+
+func (s *dynSem) SetLimit(n int) {
+	s.mu.Lock()
+	if s.limit != n {
+		s.limit = n
+		close(s.notify)
+		s.notify = make(chan struct{})
+	}
+	s.mu.Unlock()
+}
+
+func (s *dynSem) Acquire(ctx context.Context, timeout time.Duration) bool {
+	s.mu.Lock()
+	if s.limit <= 0 || s.active < s.limit {
+		s.active++
+		s.mu.Unlock()
+		return true
+	}
+	if timeout <= 0 {
+		s.mu.Unlock()
+		return false
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		ch := s.notify
+		s.mu.Unlock()
+		timer := time.NewTimer(time.Until(deadline))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+			return false
+		case <-ch:
+			timer.Stop()
+		}
+		s.mu.Lock()
+		if s.limit <= 0 || s.active < s.limit {
+			s.active++
+			s.mu.Unlock()
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			s.mu.Unlock()
+			return false
+		}
+	}
+}
+
+func (s *dynSem) Release() {
+	s.mu.Lock()
+	if s.active > 0 {
+		s.active--
+	}
+	close(s.notify)
+	s.notify = make(chan struct{})
+	s.mu.Unlock()
+}
+
+type byteSem struct {
+	mu     sync.Mutex
+	limit  int64
+	used   int64
+	notify chan struct{}
+}
+
+func newByteSem(limit int64) *byteSem {
+	return &byteSem{limit: limit, notify: make(chan struct{})}
+}
+
+func (b *byteSem) SetLimit(n int64) {
+	b.mu.Lock()
+	if b.limit != n {
+		b.limit = n
+		close(b.notify)
+		b.notify = make(chan struct{})
+	}
+	b.mu.Unlock()
+}
+
+func (b *byteSem) Acquire(ctx context.Context, n int64, timeout time.Duration) bool {
+	if n <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	if b.limit <= 0 || b.used+n <= b.limit {
+		b.used += n
+		b.mu.Unlock()
+		return true
+	}
+	if timeout <= 0 {
+		b.mu.Unlock()
+		return false
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		ch := b.notify
+		b.mu.Unlock()
+		timer := time.NewTimer(time.Until(deadline))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+			return false
+		case <-ch:
+			timer.Stop()
+		}
+		b.mu.Lock()
+		if b.limit <= 0 || b.used+n <= b.limit {
+			b.used += n
+			b.mu.Unlock()
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			b.mu.Unlock()
+			return false
+		}
+	}
+}
+
+func (b *byteSem) Release(n int64) {
+	if n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	if b.used >= n {
+		b.used -= n
+	} else {
+		b.used = 0
+	}
+	close(b.notify)
+	b.notify = make(chan struct{})
+	b.mu.Unlock()
 }

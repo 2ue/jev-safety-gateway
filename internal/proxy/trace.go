@@ -11,13 +11,7 @@ import (
 // report from the client side can be matched to its audit row (and to an
 // upstream log line). It is set on every response the gateway produces —
 // allowed, blocked or banned.
-//
-// This is a new header on responses that previously carried only X-JEV-Gateway
-// and X-JEV-Score. Adding a response header is backwards compatible for clients
-// (unknown headers are ignored), and it is deliberately not added to the request
-// forwarded upstream: the gateway's own identity stays on the gateway's side of
-// the hop.
-const TraceHeader = "X-JEV-Request-Id"
+const TraceHeader = "X-Safety-Request-Id"
 
 // traceIDBytes is the entropy of a trace id: 6 bytes → 12 hex digits.
 const traceIDBytes = 6

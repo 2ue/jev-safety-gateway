@@ -7,48 +7,44 @@ import SelectMenu from '../../components/SelectMenu.vue'
 import * as api from '../../api'
 import { confirmDialog } from '../../confirm'
 import { useConsole } from '../../console'
-import { clockOf, dateTimeOf, decisionStyle, methodClass, num, score, scoreWidth } from '../../format'
+import {
+  actionStyle,
+  clockOf,
+  dateTimeOf,
+  decisionStyle,
+  methodClass,
+  num,
+  riskStyle,
+  score,
+  scoreWidth,
+  scopeLabel,
+  severityLabel,
+  sourceLabel,
+} from '../../format'
 import { useI18n } from '../../i18n'
+import { useBodyScrollLock } from '../../scrollLock'
 import type { MessageKey } from '../../i18n/zh'
-import type { LogEntry, ModelCount } from '../../types'
+import type { LogDetail, LogEntry, LogFacets, ModelCount } from '../../types'
 
 /**
  * 转发审计记录。
  *
- * 数据全部来自既有 `GET /api/logs`（参数语义：limit / offset / decision / model / path /
- * ip / q / since，响应 `{items,total}`）、`GET /api/logs/models`（模型下拉选项）与
- * `GET /api/state` 带回的 `stats24h`。
+ * 数据来自 `GET /api/logs`（decision / source / channel_id / rule_id / risk_level /
+ * category / model / path / ip / q / since / limit / offset）、`GET /api/logs/facets`
+ * （筛选下拉）、`GET /api/logs/models`（模型下拉）与 `GET /api/state` 的 `stats24h`。
  *
- * 三个文本条件的匹配语义各不相同，与后端一致：模型为**精确**匹配（取值来自下拉，
- * 精确才不会把 gpt-4o-mini 一起带出来）、来源 IP 为**前缀**匹配（完整地址与
- * `194.26.*` 都可用）、请求路径为**子串**匹配。
- *
- * 已落地的原型能力：处置入口「加入黑名单」（`POST /api/ip-rules`，见 `banIp`）、
- * 全局请求唯一 ID 与耗时分解（`trace_id` 与 `inspect_ms` / `upstream_ms`，见详情抽屉）、
- * CSV 导出（`GET /api/logs/export`，走与列表完全相同的筛选条件）。
- * 仍然没有后端来源的是：地理位置（只落原始 IP，归属地在 IP 风险分析页离线解析）、
- * Token 估算与风险级、处置规则矩阵、完整原始请求体、重放测试——这些不显示无来源
- * 数值，也不提供无后端支撑的操作。
- *
- * 所有字段经 Vue 模板插值渲染，默认转义，等价于原实现的 `escapeHtml`，可防 XSS。
+ * CSV 导出先 `POST /api/logs/export-token` 换取一次性 token（60s 有效），再拼到
+ * `GET /api/logs/export?...&token=...` 上交给浏览器下载。
  */
 const { settings, stats24h } = useConsole()
 const { t } = useI18n()
 const route = useRoute()
 
-/**
- * 送检摘要是否落盘。关闭时后端写入的 `snippet` 恒为空串，界面用占位符说明，
- * 而不是显示成与「没抽到可送检内容」无法区分的 `-`；开关打开期间写入的旧记录
- * 照常有值、照常显示。
- */
 const snippetRecorded = computed(() => settings.value.record_snippet)
-
-/** 关闭摘要记录时，审计列表与详情中代替摘要的占位文本。 */
 const snippetPlaceholder = computed(() => t('audit.snippetOff'))
 
 const PAGE_SIZE = 50
 
-/** 时间范围控件：换算为 `/api/logs` 的 `since`（unix 毫秒下界）。 */
 const SINCE_OPTIONS: { labelKey: MessageKey; ms: number }[] = [
   { labelKey: 'audit.since.all', ms: 0 },
   { labelKey: 'audit.since.1h', ms: 3600_000 },
@@ -57,10 +53,6 @@ const SINCE_OPTIONS: { labelKey: MessageKey; ms: number }[] = [
   { labelKey: 'audit.since.7d', ms: 7 * 86400_000 },
 ]
 
-/**
- * 判定状态控件：`value` 取值与后端 `decision` 完全一致，`code` 是机器码（不随语言变化），
- * 界面显示的是按当前语言取到的 `labelKey`。`code` 在筛选条件的副标题里保留，便于与日志对照。
- */
 const DECISIONS: { value: string; labelKey: MessageKey; code: string }[] = [
   { value: '', labelKey: 'decision.all', code: 'ALL' },
   { value: 'allow', labelKey: 'decision.allow', code: 'ALLOWED' },
@@ -70,25 +62,31 @@ const DECISIONS: { value: string; labelKey: MessageKey; code: string }[] = [
 ]
 
 const decision = ref('')
+const source = ref('')
+const channelId = ref('')
+const ruleId = ref('')
+const riskLevel = ref('')
+const category = ref('')
 const model = ref('')
 const path = ref('')
-// 支持从其它页面（如 IP 风险分析）带 ?ip= 深链接进入，预置来源 IP 前缀筛选。
-// 仅初始化 ref，不会触发筛选 watch；onMounted 的首次 load() 会读到该预置值。
 const ip = ref(typeof route.query.ip === 'string' ? route.query.ip : '')
 const q = ref('')
 const sinceIdx = ref(0)
 const offset = ref(0)
 
-/** 模型下拉的选项：`GET /api/logs/models` 返回的真实取值与次数。 */
 const modelOptions = ref<ModelCount[]>([])
+const facets = ref<LogFacets>({ sources: [], channels: [], rules: [], risk_levels: [], categories: [] })
 
 const items = ref<LogEntry[]>([])
 const total = ref(0)
 const loading = ref(false)
 const loadError = ref('')
+const exporting = ref(false)
+const exportError = ref('')
 const selected = ref<LogEntry | null>(null)
 
-/** 处置（一键封禁）的反馈。列表卡头与详情抽屉共用同一条，两处入口都能看到结果。 */
+useBodyScrollLock(() => selected.value !== null)
+
 const actionMsg = ref<{ text: string; ok: boolean } | null>(null)
 
 const pages = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
@@ -108,7 +106,6 @@ async function load(): Promise<void> {
     const res = await api.queryLogs(currentFilter())
     items.value = res.items ?? []
     total.value = res.total ?? 0
-    // 记录在翻页途中被过滤/清理时，回到最后一个有效页。
     if (!items.value.length && offset.value > 0 && total.value > 0) {
       offset.value = Math.max(0, (Math.ceil(total.value / PAGE_SIZE) - 1) * PAGE_SIZE)
       await load()
@@ -122,15 +119,16 @@ async function load(): Promise<void> {
   }
 }
 
-/**
- * 当前筛选条件，列表查询与 CSV 导出共用同一套取值——导出的必须是屏幕上正在看的
- * 那批记录，两处各拼一份参数迟早会漂移。
- */
 function currentFilter(): api.LogFilter {
   return {
     limit: PAGE_SIZE,
     offset: offset.value,
     decision: decision.value,
+    source: source.value,
+    channel_id: channelId.value,
+    rule_id: ruleId.value,
+    risk_level: riskLevel.value,
+    category: category.value,
     model: model.value.trim(),
     path: path.value.trim(),
     ip: ip.value.trim(),
@@ -139,23 +137,25 @@ function currentFilter(): api.LogFilter {
   }
 }
 
-/**
- * 导出当前筛选条件下的整份流水（不是当前页）。`limit` / `offset` 不参与导出。
- *
- * 触发方式交给浏览器：后端回 `Content-Disposition: attachment`，浏览器按它命名落盘，
- * 所以不需要（也不应该）先把几十万行读进前端内存再自己造 Blob。`download` 属性置空串
- * 表示「文件名以后端给的为准」。
- */
-function exportCsv(): void {
-  const a = document.createElement('a')
-  a.href = api.logsExportURL(currentFilter())
-  a.download = ''
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
+async function exportCsv(): Promise<void> {
+  if (exporting.value) return
+  exporting.value = true
+  exportError.value = ''
+  try {
+    const href = await api.exportLogsURL(currentFilter())
+    const a = document.createElement('a')
+    a.href = href
+    a.download = ''
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  } catch (e) {
+    exportError.value = t('audit.exportError', { msg: e instanceof Error ? e.message : String(e) })
+  } finally {
+    exporting.value = false
+  }
 }
 
-/** 任一筛选控件变化：立即回到第 1 页，并对连续输入做 300ms 防抖。 */
 let debounceTimer: number | undefined
 function onFilterChange(): void {
   offset.value = 0
@@ -163,12 +163,8 @@ function onFilterChange(): void {
   debounceTimer = window.setTimeout(() => void load(), 300)
 }
 
-watch([decision, sinceIdx, model, path, ip, q], onFilterChange)
+watch([decision, sinceIdx, source, channelId, ruleId, riskLevel, category, model, path, ip, q], onFilterChange)
 
-/**
- * 拉取模型下拉的选项。失败时不阻塞列表：下拉退化为只剩「全部模型」与当前选中项，
- * 而不是编造选项——控制台只显示有来源的值。
- */
 async function loadModels(): Promise<void> {
   try {
     const res = await api.queryLogModels(sinceMs.value)
@@ -178,25 +174,32 @@ async function loadModels(): Promise<void> {
   }
 }
 
-/**
- * 选项只受时间窗影响（与其他筛选条件无关，否则选中一个模型后下拉里就只剩它自己），
- * 因此只跟时间窗联动重取。
- */
-watch(sinceIdx, () => void loadModels())
+async function loadFacets(): Promise<void> {
+  try {
+    const f = await api.queryLogFacets(sinceMs.value)
+    facets.value = {
+      sources: f.sources ?? [],
+      channels: f.channels ?? [],
+      rules: f.rules ?? [],
+      risk_levels: f.risk_levels ?? [],
+      categories: f.categories ?? [],
+    }
+  } catch {
+    facets.value = { sources: [], channels: [], rules: [], risk_levels: [], categories: [] }
+  }
+}
 
-/**
- * 真正渲染的选项。若当前选中的模型已不在列表里（时间窗变化或该模型记录被清理），
- * 仍保留它并标注 `count === 0`，否则原生 select 会显示成空选项、而筛选条件其实
- * 还在生效——界面不能显示与实际过滤不一致的状态。聚合只返回 count ≥ 1 的模型，
- * 所以 count 为 0 唯一标识这条兜底选项。
- */
+watch(sinceIdx, () => {
+  void loadModels()
+  void loadFacets()
+})
+
 const modelChoices = computed<ModelCount[]>(() => {
   const cur = model.value.trim()
   if (!cur || modelOptions.value.some((m) => m.value === cur)) return modelOptions.value
   return [{ value: cur, count: 0 }, ...modelOptions.value]
 })
 
-/** 模型筛选下拉的选项（SelectMenu 自绘以对齐控制台风格）：首项为「全部模型」，其余带最近计数。 */
 const modelSelectOptions = computed(() => [
   { value: '', label: t('audit.filter.allModels') },
   ...modelChoices.value.map((m) => ({
@@ -204,6 +207,24 @@ const modelSelectOptions = computed(() => [
     label: m.count > 0 ? `${m.value} (${num(m.count)})` : t('audit.filter.noRecent', { model: m.value }),
   })),
 ])
+
+function withAll(values: string[], allLabel: string): { value: string; label: string }[] {
+  return [{ value: '', label: allLabel }, ...values.map((v) => ({ value: v, label: v }))]
+}
+
+const sourceOptions = computed(() => withAll(facets.value.sources, t('audit.filter.allSources')))
+const channelOptions = computed(() => withAll(facets.value.channels, t('audit.filter.allChannels')))
+const ruleOptions = computed(() => withAll(facets.value.rules, t('audit.filter.allRules')))
+const categoryOptions = computed(() => withAll(facets.value.categories, t('audit.filter.allCategories')))
+const riskOptions = computed(() => {
+  const values = facets.value.risk_levels.length
+    ? facets.value.risk_levels
+    : ['none', 'suspicious', 'risky', 'unavailable']
+  return [
+    { value: '', label: t('audit.filter.allRisks') },
+    ...values.map((v) => ({ value: v, label: riskStyle(v).label })),
+  ]
+})
 
 function go(delta: number): void {
   const next = offset.value + delta * PAGE_SIZE
@@ -215,6 +236,7 @@ function go(delta: number): void {
 function refresh(): void {
   void load()
   void loadModels()
+  void loadFacets()
 }
 
 // --- 活跃筛选条件 ---
@@ -231,6 +253,11 @@ const chips = computed<Chip[]>(() => {
     const name = d ? t(d.labelKey) : decision.value
     out.push({ label: t('audit.chip.decision', { v: name }), clear: () => (decision.value = '') })
   }
+  if (source.value) out.push({ label: t('audit.chip.source', { v: sourceLabel(source.value) }), clear: () => (source.value = '') })
+  if (channelId.value) out.push({ label: t('audit.chip.channel', { v: channelId.value }), clear: () => (channelId.value = '') })
+  if (ruleId.value) out.push({ label: t('audit.chip.rule', { v: ruleId.value }), clear: () => (ruleId.value = '') })
+  if (riskLevel.value) out.push({ label: t('audit.chip.risk', { v: riskStyle(riskLevel.value).label }), clear: () => (riskLevel.value = '') })
+  if (category.value) out.push({ label: t('audit.chip.category', { v: category.value }), clear: () => (category.value = '') })
   if (model.value.trim()) out.push({ label: t('audit.chip.model', { v: model.value.trim() }), clear: () => (model.value = '') })
   if (ip.value.trim()) out.push({ label: t('audit.chip.ip', { v: ip.value.trim() }), clear: () => (ip.value = '') })
   if (path.value.trim()) out.push({ label: t('audit.chip.path', { v: path.value.trim() }), clear: () => (path.value = '') })
@@ -246,6 +273,11 @@ const chips = computed<Chip[]>(() => {
 
 function clearAll(): void {
   decision.value = ''
+  source.value = ''
+  channelId.value = ''
+  ruleId.value = ''
+  riskLevel.value = ''
+  category.value = ''
   model.value = ''
   ip.value = ''
   path.value = ''
@@ -267,9 +299,34 @@ function onKeydown(e: KeyboardEvent): void {
   if (e.key === 'Escape' && selected.value) closeDetail()
 }
 
+function categoriesOf(e: LogEntry): string[] {
+  return (e.categories || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+const detailParsed = computed<{ data: LogDetail | null; raw: string; invalid: boolean }>(() => {
+  const raw = selected.value?.detail?.trim() ?? ''
+  if (!raw) return { data: null, raw: '', invalid: false }
+  try {
+    const parsed = JSON.parse(raw) as LogDetail
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { data: parsed, raw, invalid: false }
+    }
+    return { data: null, raw, invalid: true }
+  } catch {
+    return { data: null, raw, invalid: true }
+  }
+})
+
+const detailLocalHits = computed(() => detailParsed.value.data?.local_hits ?? [])
+const detailAttempts = computed(() => detailParsed.value.data?.attempts ?? [])
+const detailImages = computed(() => detailParsed.value.data?.images ?? null)
+const detailScopes = computed(() => detailParsed.value.data?.scopes ?? [])
+
 // --- 处置 ---
 
-/** 反馈消息的自动消退计时器；卸载时清掉，避免在已销毁的组件上写状态。 */
 let actionTimer: number | undefined
 
 function flashAction(text: string, ok: boolean): void {
@@ -278,13 +335,6 @@ function flashAction(text: string, ok: boolean): void {
   actionTimer = window.setTimeout(() => (actionMsg.value = null), 6000)
 }
 
-/**
- * 一键封禁来源 IP：固定 1 小时临时封禁，与「IP 风险分析」排行表的快捷封禁同语义。
- * 后端 `POST /api/ip-rules` 对同一 pattern+kind 是刷新而非重复插入，重复点击不会堆规则。
- *
- * 永久封禁与自定义时长不在这一页做——规则池（IP 风险分析页）是权威视图，
- * 且在列表里判断「该 IP 是否已在封禁中」需要 CIDR 匹配，前端做不可靠，故不做状态标记。
- */
 async function banIp(ip: string): Promise<void> {
   const target = ip.trim()
   if (!target) return
@@ -315,6 +365,7 @@ async function banIp(ip: string): Promise<void> {
 onMounted(() => {
   void load()
   void loadModels()
+  void loadFacets()
   window.addEventListener('keydown', onKeydown)
 })
 onBeforeUnmount(() => {
@@ -330,18 +381,17 @@ onBeforeUnmount(() => {
     <div class="flex flex-col lg:flex-row lg:items-end justify-between gap-space-md">
       <div class="flex flex-col gap-1">
         <h1 class="text-title-2 font-title-2 text-on-surface tracking-tight">{{ t('audit.title') }}</h1>
-        <p class="text-subheadline font-subheadline text-on-surface-variant">
-          {{ t('audit.sub') }}
-        </p>
+        <p class="text-subheadline font-subheadline text-on-surface-variant">{{ t('audit.sub') }}</p>
       </div>
-      <div class="flex items-center gap-space-sm">
+      <div class="flex items-center gap-space-sm flex-wrap">
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-surface-container hover:bg-surface-container-high text-subheadline font-subheadline text-on-surface transition-all"
+          class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-surface-container hover:bg-surface-container-high text-subheadline font-subheadline text-on-surface transition-all disabled:opacity-50"
+          :disabled="exporting"
           @click="exportCsv"
         >
-          <Icon name="download" class="text-[16px]" />
-          <span>{{ t('audit.export') }}</span>
+          <Icon :name="exporting ? 'loader' : 'download'" class="text-[16px]" :class="exporting ? 'animate-spin' : ''" />
+          <span>{{ exporting ? t('audit.exporting') : t('audit.export') }}</span>
         </button>
         <button
           type="button"
@@ -364,7 +414,15 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 24 小时真实计数（来源 GET /api/state 的 stats24h） -->
+    <div
+      v-if="exportError"
+      class="flex items-center gap-2 px-space-md py-2.5 rounded-xl bg-error-container/20 border border-error/40 text-error"
+    >
+      <Icon name="alert-circle" class="text-[16px]" />
+      <span class="text-subheadline font-subheadline">{{ exportError }}</span>
+    </div>
+
+    <!-- 24 小时真实计数 -->
     <section class="grid grid-cols-2 lg:grid-cols-4 gap-space-md">
       <div class="flex flex-col p-space-sm rounded-2xl bg-surface-container shadow-sm border border-hairline">
         <span class="eyebrow">{{ t('audit.stat.total') }}</span>
@@ -421,8 +479,36 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 四个条件按原型顺序：来源 IP → 目标模型 → 请求路径 → 关键词 -->
-      <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-space-sm">
+      <!-- 来源 / 渠道 / 规则 / 风险 / 分类 / 模型 -->
+      <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-space-sm">
+        <label class="flex flex-col gap-1.5">
+          <span class="text-caption-2 font-caption-2 text-outline">{{ t('audit.filter.source') }}</span>
+          <SelectMenu v-model="source" :options="sourceOptions" :aria-label="t('audit.filter.source')" />
+        </label>
+        <label class="flex flex-col gap-1.5">
+          <span class="text-caption-2 font-caption-2 text-outline">{{ t('audit.filter.channel') }}</span>
+          <SelectMenu v-model="channelId" :options="channelOptions" mono :aria-label="t('audit.filter.channel')" />
+        </label>
+        <label class="flex flex-col gap-1.5">
+          <span class="text-caption-2 font-caption-2 text-outline">{{ t('audit.filter.rule') }}</span>
+          <SelectMenu v-model="ruleId" :options="ruleOptions" mono :aria-label="t('audit.filter.rule')" />
+        </label>
+        <label class="flex flex-col gap-1.5">
+          <span class="text-caption-2 font-caption-2 text-outline">{{ t('audit.filter.risk') }}</span>
+          <SelectMenu v-model="riskLevel" :options="riskOptions" :aria-label="t('audit.filter.risk')" />
+        </label>
+        <label class="flex flex-col gap-1.5">
+          <span class="text-caption-2 font-caption-2 text-outline">{{ t('audit.filter.category') }}</span>
+          <SelectMenu v-model="category" :options="categoryOptions" mono :aria-label="t('audit.filter.category')" />
+        </label>
+        <label class="flex flex-col gap-1.5">
+          <span class="text-caption-2 font-caption-2 text-outline">{{ t('audit.filter.model') }}</span>
+          <SelectMenu v-model="model" :options="modelSelectOptions" mono :aria-label="t('audit.filter.model')" />
+        </label>
+      </div>
+
+      <!-- 来源 IP / 路径 / 关键词 -->
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-space-sm">
         <label class="flex flex-col gap-1.5">
           <span class="text-caption-2 font-caption-2 text-outline">{{ t('audit.filter.ip') }}</span>
           <input
@@ -431,15 +517,6 @@ onBeforeUnmount(() => {
             :placeholder="t('audit.filter.ipPlaceholder')"
             spellcheck="false"
             class="w-full px-3 py-2 rounded-xl bg-surface-container-high text-on-surface text-subheadline font-subheadline focus:outline-none focus:bg-surface-container-highest transition-colors shadow-inset mono"
-          />
-        </label>
-        <label class="flex flex-col gap-1.5">
-          <span class="text-caption-2 font-caption-2 text-outline">{{ t('audit.filter.model') }}</span>
-          <SelectMenu
-            v-model="model"
-            :options="modelSelectOptions"
-            mono
-            :aria-label="t('audit.filter.model')"
           />
         </label>
         <label class="flex flex-col gap-1.5">
@@ -503,15 +580,17 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 容器最大高度 + 内部纵向滚动 + 表头吸顶 -->
       <div class="max-h-[32rem] overflow-auto">
-        <table class="w-full min-w-[62rem] text-left border-collapse">
+        <table class="w-full min-w-[86rem] text-left border-collapse">
           <thead class="sticky top-0 z-10 bg-surface-container-high">
             <tr class="text-caption-2 font-caption-2 text-on-surface-variant">
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('audit.col.time') }}</th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('audit.col.path') }}</th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('audit.col.model') }}</th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('audit.col.decision') }}</th>
+              <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('audit.col.risk') }}</th>
+              <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('audit.col.source') }}</th>
+              <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('audit.col.categories') }}</th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('audit.col.score') }}</th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('audit.col.latency') }}</th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('audit.col.ip') }}</th>
@@ -549,6 +628,39 @@ onBeforeUnmount(() => {
                 </span>
                 <span class="block text-caption-2 font-caption-2 text-outline mono">{{ decisionStyle(e.decision).code }}</span>
               </td>
+              <td class="px-space-sm py-2.5 whitespace-nowrap">
+                <span
+                  v-if="e.risk_level"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-code-badge font-code-badge"
+                  :class="riskStyle(e.risk_level).badge"
+                >
+                  <span class="h-1.5 w-1.5 rounded-full" :class="riskStyle(e.risk_level).dot"></span>
+                  {{ riskStyle(e.risk_level).label }}
+                </span>
+                <span v-else class="text-caption-2 font-caption-2 text-outline">-</span>
+              </td>
+              <td class="px-space-sm py-2.5">
+                <span class="text-caption-1 font-caption-1 text-on-surface">{{ sourceLabel(e.source) }}</span>
+                <span v-if="e.channel_id || e.channel_name" class="block text-caption-2 font-caption-2 text-outline mono truncate max-w-[14rem]" :title="`${e.channel_name || ''} ${e.channel_id || ''}`">
+                  {{ e.channel_name || e.channel_id }}
+                </span>
+                <span v-if="e.rule_id || e.rule_name" class="block text-caption-2 font-caption-2 text-outline truncate max-w-[14rem]" :title="`${e.rule_name || ''} ${e.rule_id || ''}`">
+                  {{ e.rule_name || e.rule_id }}
+                </span>
+              </td>
+              <td class="px-space-sm py-2.5">
+                <div v-if="categoriesOf(e).length" class="flex items-center gap-1 flex-wrap max-w-[12rem]">
+                  <span
+                    v-for="c in categoriesOf(e).slice(0, 4)"
+                    :key="c"
+                    class="inline-flex px-1.5 py-0.5 rounded bg-surface-container-high text-caption-2 font-caption-2 text-on-surface-variant"
+                  >
+                    {{ c }}
+                  </span>
+                  <span v-if="categoriesOf(e).length > 4" class="text-caption-2 font-caption-2 text-outline">+{{ categoriesOf(e).length - 4 }}</span>
+                </div>
+                <span v-else class="text-caption-2 font-caption-2 text-outline">-</span>
+              </td>
               <td class="px-space-sm py-2.5">
                 <span class="font-code-body text-code-body mono" :class="decisionStyle(e.decision).text">{{ score(e.score) }}</span>
                 <span class="block mt-1 w-14 h-1 bg-surface-container-highest rounded-full overflow-hidden">
@@ -569,8 +681,6 @@ onBeforeUnmount(() => {
               </td>
               <td class="px-space-sm py-2.5 text-right">
                 <span class="inline-flex items-center gap-1">
-                  <!-- 该行本身可点开详情，按钮必须 stop，否则点封禁会顺带打开抽屉。
-                       没有来源 IP 的记录（如本地/健康检查流量）不给入口。 -->
                   <button
                     v-if="e.ip"
                     type="button"
@@ -638,7 +748,7 @@ onBeforeUnmount(() => {
     >
       <aside
         v-if="selected"
-        class="fixed top-16 right-0 bottom-0 w-[420px] max-w-full z-40 bg-surface-container-low border-l border-hairline shadow-overlay flex flex-col"
+        class="fixed top-16 right-0 bottom-0 w-[460px] max-w-full z-40 bg-surface-container-low border-l border-hairline shadow-overlay flex flex-col"
       >
         <div class="shrink-0 px-space-md py-space-sm border-b border-hairline flex items-center justify-between gap-space-sm">
           <div class="flex items-center gap-space-xs min-w-0">
@@ -658,20 +768,23 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <!-- 唯一可滚动的区域。`min-h-0` 不能省：纵向 flex 子项的自动最小尺寸默认为
-             内容高度，没有它这一层就不会收缩，滚动条也就不会出现。
-             与它配套的是每个子项上的 `shrink-0`——否则撑不下的那部分会被子项自己
-             压缩掉（「已持久化字段」块带 overflow-hidden，会把自己裁到只剩几行，
-             而被裁掉的行既看不见也滚不到，正是「字段加载不完整」的来源）。 -->
-        <div class="flex-1 min-h-0 overflow-auto px-space-md py-space-md flex flex-col gap-space-md">
+        <div class="flex-1 min-h-0 overflow-auto overscroll-contain px-space-md py-space-md flex flex-col gap-space-md">
           <!-- 判定结论 -->
-          <div class="shrink-0 flex items-center justify-between p-space-sm rounded-xl" :class="decisionStyle(selected.decision).badge">
-            <div class="flex items-center gap-2">
+          <div class="shrink-0 flex items-center justify-between gap-space-sm p-space-sm rounded-xl" :class="decisionStyle(selected.decision).badge">
+            <div class="flex items-center gap-2 flex-wrap">
               <span class="h-2.5 w-2.5 rounded-full" :class="decisionStyle(selected.decision).dot"></span>
               <span class="text-headline font-headline">{{ decisionStyle(selected.decision).label }}</span>
               <span class="text-caption-2 font-caption-2 opacity-80 mono">{{ decisionStyle(selected.decision).code }}</span>
+              <span
+                v-if="selected.risk_level"
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-code-badge font-code-badge"
+                :class="riskStyle(selected.risk_level).badge"
+              >
+                <span class="h-1.5 w-1.5 rounded-full" :class="riskStyle(selected.risk_level).dot"></span>
+                {{ riskStyle(selected.risk_level).label }}
+              </span>
             </div>
-            <span class="text-title-3 font-title-3 mono">{{ score(selected.score) }}</span>
+            <span class="text-title-3 font-title-3 mono shrink-0">{{ score(selected.score) }}</span>
           </div>
 
           <!-- 全部已持久化字段 -->
@@ -701,6 +814,46 @@ onBeforeUnmount(() => {
                 <dd class="text-caption-1 font-caption-1 text-on-surface mono text-right">{{ selected.kind || '-' }}</dd>
               </div>
               <div class="flex items-start justify-between gap-space-sm px-space-sm py-2">
+                <dt class="text-caption-1 font-caption-1 text-on-surface-variant shrink-0">{{ t('audit.field.source') }}</dt>
+                <dd class="text-caption-1 font-caption-1 text-on-surface text-right">{{ sourceLabel(selected.source) }}</dd>
+              </div>
+              <div class="flex items-start justify-between gap-space-sm px-space-sm py-2">
+                <dt class="text-caption-1 font-caption-1 text-on-surface-variant shrink-0">{{ t('audit.field.channel') }}</dt>
+                <dd class="text-caption-1 font-caption-1 text-on-surface mono text-right break-all">
+                  {{ selected.channel_name || selected.channel_id || '-' }}
+                  <span v-if="selected.channel_name && selected.channel_id" class="block text-caption-2 font-caption-2 text-outline">{{ selected.channel_id }}</span>
+                </dd>
+              </div>
+              <div class="flex items-start justify-between gap-space-sm px-space-sm py-2">
+                <dt class="text-caption-1 font-caption-1 text-on-surface-variant shrink-0">{{ t('audit.field.rule') }}</dt>
+                <dd class="text-caption-1 font-caption-1 text-on-surface text-right break-all">
+                  {{ selected.rule_name || selected.rule_id || '-' }}
+                  <span v-if="selected.rule_name && selected.rule_id" class="block text-caption-2 font-caption-2 text-outline mono">{{ selected.rule_id }}</span>
+                </dd>
+              </div>
+              <div class="flex items-start justify-between gap-space-sm px-space-sm py-2">
+                <dt class="text-caption-1 font-caption-1 text-on-surface-variant shrink-0">{{ t('audit.field.risk') }}</dt>
+                <dd class="text-caption-1 font-caption-1 text-on-surface text-right">
+                  <span v-if="selected.risk_level" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-code-badge font-code-badge" :class="riskStyle(selected.risk_level).badge">
+                    {{ riskStyle(selected.risk_level).label }}
+                  </span>
+                  <span v-else>-</span>
+                </dd>
+              </div>
+              <div class="flex flex-col gap-1 px-space-sm py-2">
+                <dt class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('audit.field.categories') }}</dt>
+                <dd v-if="categoriesOf(selected).length" class="flex items-center gap-1 flex-wrap">
+                  <span
+                    v-for="c in categoriesOf(selected)"
+                    :key="c"
+                    class="inline-flex px-1.5 py-0.5 rounded bg-surface-container-high text-caption-2 font-caption-2 text-on-surface-variant"
+                  >
+                    {{ c }}
+                  </span>
+                </dd>
+                <dd v-else class="text-caption-1 font-caption-1 text-on-surface-variant">-</dd>
+              </div>
+              <div class="flex items-start justify-between gap-space-sm px-space-sm py-2">
                 <dt class="text-caption-1 font-caption-1 text-on-surface-variant shrink-0">{{ t('audit.field.model') }}</dt>
                 <dd class="text-caption-1 font-caption-1 text-on-surface mono text-right break-all">{{ selected.model || '-' }}</dd>
               </div>
@@ -716,8 +869,6 @@ onBeforeUnmount(() => {
                 <dt class="text-caption-1 font-caption-1 text-on-surface-variant shrink-0">{{ t('audit.field.latency') }}</dt>
                 <dd class="text-caption-1 font-caption-1 text-on-surface mono text-right">{{ selected.latency_ms }} ms</dd>
               </div>
-              <!-- 耗时分解：检定阶段（读 body + 抽取 + JEV）与转发阶段（到上游首字节）。
-                   未转发的记录没有转发阶段，显示占位而不是 0——0 ms 会被读成「瞬间返回」。 -->
               <div class="flex items-start justify-between gap-space-sm px-space-sm py-2">
                 <dt class="text-caption-1 font-caption-1 text-on-surface-variant shrink-0">{{ t('audit.field.inspect') }}</dt>
                 <dd class="text-caption-1 font-caption-1 text-on-surface mono text-right">
@@ -745,9 +896,6 @@ onBeforeUnmount(() => {
               </div>
               <div class="flex flex-col gap-1 px-space-sm py-2">
                 <dt class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('audit.field.snippet') }}</dt>
-                <!-- 送检摘要是用户原文，上限是 max_state_chars（16000 字）。给它自己的
-                     滚动区而不是让它自由撑高：否则一条记录就能把上面所有字段顶出可视区，
-                     而这一块恰恰是最不需要整屏铺开的内容。pre-wrap 保留原文换行。 -->
                 <dd
                   v-if="selected.snippet"
                   class="max-h-40 overflow-auto rounded-lg bg-surface-container-low px-2 py-1.5 text-caption-1 font-caption-1 text-on-surface whitespace-pre-wrap break-words"
@@ -760,8 +908,125 @@ onBeforeUnmount(() => {
             </dl>
           </div>
 
-          <!-- 未持久化字段：明确降级，不留空值也不编造。地理位置是唯一一项：
-               审计只落原始来源 IP，归属地在「IP 风险分析」页离线解析。 -->
+          <!-- 审核详情 detail JSON -->
+          <div class="shrink-0 flex flex-col rounded-xl bg-surface-container overflow-hidden">
+            <div class="px-space-sm py-2 border-b border-hairline flex items-center justify-between gap-space-sm flex-wrap">
+              <span class="eyebrow">{{ t('audit.detail.detailJson') }}</span>
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span v-if="detailParsed.data?.cached" class="inline-flex px-1.5 py-0.5 rounded bg-surface-bright text-caption-2 font-caption-2 text-on-surface-variant">{{ t('audit.detail.cached') }}</span>
+                <span v-if="detailParsed.data?.unavailable" class="inline-flex px-1.5 py-0.5 rounded bg-tertiary-container/40 text-caption-2 font-caption-2 text-tertiary">{{ t('audit.detail.unavailable') }}</span>
+                <span v-if="detailParsed.data?.error_code" class="inline-flex px-1.5 py-0.5 rounded bg-error-container text-caption-2 font-caption-2 text-error mono">{{ detailParsed.data.error_code }}</span>
+              </div>
+            </div>
+
+            <div v-if="!detailParsed.raw" class="px-space-sm py-3 text-caption-1 font-caption-1 text-outline">
+              {{ t('audit.detail.detailEmpty') }}
+            </div>
+            <div v-else-if="detailParsed.invalid" class="px-space-sm py-3 flex flex-col gap-1.5">
+              <span class="text-caption-2 font-caption-2 text-tertiary">{{ t('audit.detail.detailInvalid') }}</span>
+              <pre class="max-h-40 overflow-auto rounded-lg bg-surface-container-low px-2 py-1.5 text-caption-2 font-caption-2 text-on-surface whitespace-pre-wrap break-all">{{ detailParsed.raw }}</pre>
+            </div>
+            <div v-else class="flex flex-col divide-y divide-hairline">
+              <span v-if="detailParsed.data?.truncated" class="px-space-sm py-2 text-caption-2 font-caption-2 text-tertiary">
+                {{ t('audit.detail.truncated') }}
+              </span>
+
+              <template v-if="!detailParsed.data?.truncated">
+              <!-- 本地规则命中 -->
+              <div class="flex flex-col gap-space-xs px-space-sm py-2">
+                <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('audit.detail.localHits') }}</span>
+                <div v-if="detailLocalHits.length" class="flex flex-col gap-space-xs">
+                  <div v-for="(h, i) in detailLocalHits" :key="`${h.rule_id}-${i}`" class="flex flex-col gap-1 p-space-sm rounded-lg bg-surface-container-low">
+                    <div class="flex items-center justify-between gap-space-sm flex-wrap">
+                      <span class="text-caption-1 font-caption-1 text-on-surface">{{ h.rule_name || h.rule_id }}</span>
+                      <div class="flex items-center gap-1.5">
+                        <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-code-badge font-code-badge" :class="actionStyle(h.action).badge">{{ actionStyle(h.action).label }}</span>
+                        <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-code-badge font-code-badge" :class="riskStyle(h.risk_level).badge">{{ riskStyle(h.risk_level).label }}</span>
+                      </div>
+                    </div>
+                    <div class="flex items-center gap-space-sm flex-wrap text-caption-2 font-caption-2 text-outline">
+                      <span v-if="h.rule_id" class="mono">{{ h.rule_id }}</span>
+                      <span v-if="h.category">{{ h.category }}</span>
+                      <span v-if="h.severity">{{ severityLabel(h.severity) }}</span>
+                      <span v-if="h.scope">{{ scopeLabel(h.scope) }}</span>
+                    </div>
+                    <span v-if="h.matched" class="text-caption-2 font-caption-2 text-on-surface-variant break-all">
+                      {{ t('audit.detail.matched') }}：<span class="mono">{{ h.matched }}</span>
+                    </span>
+                    <span v-if="h.context" class="text-caption-2 font-caption-2 text-on-surface-variant break-all whitespace-pre-wrap">
+                      {{ t('audit.detail.context') }}：{{ h.context }}
+                    </span>
+                  </div>
+                </div>
+                <span v-else class="text-caption-2 font-caption-2 text-outline">{{ t('audit.detail.noHits') }}</span>
+              </div>
+
+              <!-- 渠道尝试 -->
+              <div class="flex flex-col gap-space-xs px-space-sm py-2">
+                <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('audit.detail.attempts') }}</span>
+                <div v-if="detailAttempts.length" class="flex flex-col gap-space-xs">
+                  <div v-for="(a, i) in detailAttempts" :key="`${a.channel_id}-${i}`" class="flex flex-col gap-1 p-space-sm rounded-lg bg-surface-container-low">
+                    <div class="flex items-center justify-between gap-space-sm flex-wrap">
+                      <span class="text-caption-1 font-caption-1 text-on-surface">{{ a.channel_name || a.channel_id }}</span>
+                      <span class="inline-flex px-1.5 py-0.5 rounded bg-surface-bright text-caption-2 font-caption-2 text-on-surface-variant mono">{{ a.status }}</span>
+                    </div>
+                    <div class="flex items-center gap-space-sm flex-wrap text-caption-2 font-caption-2 text-outline">
+                      <span v-if="a.provider" class="mono">{{ a.provider }}</span>
+                      <span v-if="a.model" class="mono">{{ a.model }}</span>
+                      <span v-if="a.error_code" class="text-error mono">{{ a.error_code }}</span>
+                      <span v-if="a.http_status">HTTP {{ a.http_status }}</span>
+                      <span v-if="a.latency_ms != null">{{ a.latency_ms }} ms</span>
+                      <span v-if="a.input_clamped" class="text-tertiary">{{ t('audit.detail.inputClamped') }}</span>
+                    </div>
+                  </div>
+                </div>
+                <span v-else class="text-caption-2 font-caption-2 text-outline">{{ t('audit.detail.noAttempts') }}</span>
+              </div>
+
+              <!-- 图片摘要 -->
+              <div class="flex flex-col gap-space-xs px-space-sm py-2">
+                <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('audit.detail.images') }}</span>
+                <div v-if="detailImages" class="flex flex-col gap-1 p-space-sm rounded-lg bg-surface-container-low text-caption-2 font-caption-2">
+                  <div class="flex items-center gap-space-sm flex-wrap">
+                    <span class="text-on-surface-variant">{{ t('audit.detail.imageMode') }}：<span class="mono text-on-surface">{{ detailImages.mode || '-' }}</span></span>
+                    <span class="text-on-surface-variant">{{ t('audit.detail.imageTotal') }}：<span class="mono text-on-surface">{{ detailImages.total }}</span></span>
+                    <span class="text-on-surface-variant">{{ t('audit.detail.imageReviewed') }}：<span class="mono text-on-surface">{{ detailImages.reviewed }}</span></span>
+                    <span class="text-on-surface-variant">{{ t('audit.detail.imageSkipped') }}：<span class="mono text-on-surface">{{ detailImages.skipped }}</span></span>
+                  </div>
+                  <div class="flex items-center gap-space-sm flex-wrap">
+                    <span v-if="detailImages.risk_level" class="text-on-surface-variant">{{ t('audit.detail.imageRisk') }}：<span :class="riskStyle(detailImages.risk_level).text">{{ riskStyle(detailImages.risk_level).label }}</span></span>
+                    <span v-if="detailImages.text_risk" class="text-on-surface-variant">{{ t('audit.detail.imageTextRisk') }}：<span :class="riskStyle(detailImages.text_risk).text">{{ riskStyle(detailImages.text_risk).label }}</span></span>
+                    <span v-if="detailImages.image_risk" class="text-on-surface-variant">{{ t('audit.detail.imageImageRisk') }}：<span :class="riskStyle(detailImages.image_risk).text">{{ riskStyle(detailImages.image_risk).label }}</span></span>
+                  </div>
+                  <span v-if="detailImages.providers?.length" class="text-on-surface-variant">
+                    {{ t('audit.detail.imageProviders') }}：<span class="mono text-on-surface">{{ detailImages.providers.join(', ') }}</span>
+                  </span>
+                  <span v-if="detailImages.skipped_reason" class="text-on-surface-variant">
+                    {{ t('audit.detail.imageSkippedReason') }}：<span class="mono text-on-surface">{{ detailImages.skipped_reason }}</span>
+                  </span>
+                </div>
+                <span v-else class="text-caption-2 font-caption-2 text-outline">{{ t('audit.detail.noImages') }}</span>
+              </div>
+
+              <!-- 送检作用域 -->
+              <div class="flex flex-col gap-space-xs px-space-sm py-2">
+                <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('audit.detail.scopes') }}</span>
+                <div v-if="detailScopes.length" class="flex items-center gap-space-xs flex-wrap">
+                  <span
+                    v-for="s in detailScopes"
+                    :key="s.scope"
+                    class="inline-flex px-2 py-0.5 rounded-full bg-surface-container-low text-caption-2 font-caption-2 text-on-surface-variant"
+                  >
+                    {{ t('audit.detail.scopeChars', { scope: scopeLabel(s.scope), n: s.chars }) }}
+                  </span>
+                </div>
+                <span v-else class="text-caption-2 font-caption-2 text-outline">{{ t('audit.detail.noScopes') }}</span>
+              </div>
+              </template>
+            </div>
+          </div>
+
+          <!-- 未持久化字段 -->
           <div class="shrink-0 flex flex-col gap-space-sm p-space-sm rounded-xl border border-dashed border-outline-variant/60">
             <span class="eyebrow">{{ t('audit.detail.notPersisted') }}</span>
             <div class="flex flex-col gap-space-xs">
@@ -773,7 +1038,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 处置：一键封禁来源 IP，走与「IP 风险分析」页规则池同一个接口 -->
+        <!-- 处置 -->
         <div class="shrink-0 px-space-md py-space-sm border-t border-hairline flex flex-col gap-space-xs">
           <span class="eyebrow">{{ t('audit.action.section') }}</span>
           <button

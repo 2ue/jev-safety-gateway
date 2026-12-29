@@ -14,7 +14,7 @@ import (
 // newLogStore opens a store with a few audit rows covering the fields under test.
 func newLogStore(t *testing.T) *Store {
 	t.Helper()
-	store, err := Open(filepath.Join(t.TempDir(), "jev-safety-gateway.db"))
+	store, err := Open(filepath.Join(t.TempDir(), "safety-gateway.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -188,7 +188,7 @@ func TestLogModelsListsExistingValuesByCount(t *testing.T) {
 
 // 出现次数多的模型排在最前，便于直接选到常用值。
 func TestLogModelsOrdersByCountFirst(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "jev-safety-gateway.db"))
+	store, err := Open(filepath.Join(t.TempDir(), "safety-gateway.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -250,7 +250,7 @@ func TestLogModelsHonoursSinceWindow(t *testing.T) {
 // `ts/1000` 的分桶一旦被改成浮点除法（每个成一行、每行计数 1），或 MAX 被写成
 // SUM，这个数字就会静默地变成别的量——所以这里用 3/1/2 的分布把三者区分开。
 func TestPeakPPSIsBusiestSingleSecond(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "jev-safety-gateway.db"))
+	store, err := Open(filepath.Join(t.TempDir(), "safety-gateway.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -303,7 +303,7 @@ func TestPeakPPSIsBusiestSingleSecond(t *testing.T) {
 // 恰好落在 since 上的那条记录属于本期——若两边都用闭区间，它会同时计入两期，
 // 环比就会出现一个凭空的增量。
 func TestStatsBetweenPreviousWindowIsHalfOpen(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "jev-safety-gateway.db"))
+	store, err := Open(filepath.Join(t.TempDir(), "safety-gateway.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

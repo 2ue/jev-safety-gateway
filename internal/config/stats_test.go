@@ -11,7 +11,7 @@ import (
 // 因此这里不做任何网络或进程级设置。
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(filepath.Join(t.TempDir(), "jev-safety-gateway.db"))
+	s, err := Open(filepath.Join(t.TempDir(), "safety-gateway.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

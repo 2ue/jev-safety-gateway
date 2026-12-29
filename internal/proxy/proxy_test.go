@@ -9,21 +9,14 @@ import (
 	"strings"
 	"testing"
 
-	"jev-safety-gateway/internal/config"
-	"jev-safety-gateway/internal/jev"
+	"safety-gateway/internal/audit"
+	"safety-gateway/internal/config"
+	"safety-gateway/internal/review"
 )
-
-// nopKeys satisfies jev.KeyProvider with an empty pool. Every test here avoids
-// reaching JEV (the gateway is either disabled or the body is un-inspectable),
-// so the pool is never consulted.
-type nopKeys struct{}
-
-func (nopKeys) EnabledKeys() ([]jev.Key, error) { return nil, nil }
-func (nopKeys) MarkKeyResult(int64, bool, string) {}
 
 func newTestHandler(t *testing.T, set config.Settings) *Handler {
 	t.Helper()
-	store, err := config.Open(filepath.Join(t.TempDir(), "jev-safety-gateway.db"))
+	store, err := config.Open(filepath.Join(t.TempDir(), "safety-gateway.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -31,7 +24,7 @@ func newTestHandler(t *testing.T, set config.Settings) *Handler {
 	if err := store.UpdateSettings(set); err != nil {
 		t.Fatalf("update settings: %v", err)
 	}
-	return New(store, jev.New(nopKeys{}))
+	return New(store, review.NewService(store), audit.NewSync(store))
 }
 
 // TestReadBodyBuffersCompleteBody covers the common case: the whole body is held
@@ -41,7 +34,7 @@ func TestReadBodyBuffersCompleteBody(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(payload))
 	r.ContentLength = int64(len(payload))
 
-	body, err := readBody(r)
+	body, err := readBody(r, maxInspectBody)
 	if err != nil {
 		t.Fatalf("readBody: %v", err)
 	}
@@ -71,7 +64,7 @@ func TestReadBodyOversizeIsStreamedNotTruncated(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/v1/files", bytes.NewReader(payload))
 	r.ContentLength = int64(len(payload))
 
-	body, err := readBody(r)
+	body, err := readBody(r, maxInspectBody)
 	if err != nil {
 		t.Fatalf("readBody: %v", err)
 	}
@@ -103,7 +96,7 @@ func TestServeHTTPForwardsByteExactWhenDisabled(t *testing.T) {
 	var gotVerdict, gotPath string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotBody, _ = io.ReadAll(r.Body)
-		gotVerdict = r.Header.Get("X-JEV-Gateway")
+		gotVerdict = r.Header.Get("X-Safety-Gateway")
 		gotPath = r.URL.Path
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = w.Write([]byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n"))
@@ -130,10 +123,19 @@ func TestServeHTTPForwardsByteExactWhenDisabled(t *testing.T) {
 		t.Errorf("upstream path = %q, want /v1/responses", gotPath)
 	}
 	if gotVerdict != "" {
-		t.Errorf("gateway verdict leaked upstream as X-JEV-Gateway: %q", gotVerdict)
+		t.Errorf("gateway verdict leaked upstream as X-Safety-Gateway: %q", gotVerdict)
 	}
-	if v := rec.Header().Get("X-JEV-Gateway"); v != "allow" {
-		t.Errorf("client X-JEV-Gateway = %q, want allow", v)
+	if v := rec.Header().Get("X-Safety-Gateway"); v != "" {
+		t.Errorf("disabled gateway X-Safety-Gateway = %q, want it absent", v)
+	}
+	if rec.Header().Get(review.HeaderRequestID) == "" {
+		t.Error("missing X-Safety-Request-Id on a disabled-gateway response")
+	}
+	if n := len(rec.Header().Values(review.HeaderRequestID)); n != 1 {
+		t.Errorf("X-Safety-Request-Id count = %d, want 1", n)
+	}
+	if n := len(rec.Header().Values(review.HeaderContractVersion)); n != 1 {
+		t.Errorf("X-Safety-Contract-Version count = %d, want 1", n)
 	}
 	if !strings.Contains(rec.Body.String(), "response.output_text.delta") {
 		t.Errorf("SSE body not passed through: %q", rec.Body.String())
@@ -170,8 +172,8 @@ func TestServeHTTPOversizeForwardedByDefault(t *testing.T) {
 	if gotLen != len(payload) {
 		t.Errorf("upstream received %d bytes, want %d", gotLen, len(payload))
 	}
-	if v := rec.Header().Get("X-JEV-Gateway"); v != "allow" {
-		t.Errorf("client X-JEV-Gateway = %q, want allow", v)
+	if v := rec.Header().Get("X-Safety-Gateway"); v != "allow" {
+		t.Errorf("client X-Safety-Gateway = %q, want allow", v)
 	}
 }
 
@@ -203,11 +205,50 @@ func TestServeHTTPOversizeRejectedWhenConfigured(t *testing.T) {
 	if upstreamHit {
 		t.Error("an unchecked body was forwarded despite RejectOversizeBody")
 	}
-	if v := rec.Header().Get("X-JEV-Gateway"); v != "blocked" {
-		t.Errorf("X-JEV-Gateway = %q, want blocked", v)
+	if v := rec.Header().Get("X-Safety-Gateway"); v != "error" {
+		t.Errorf("X-Safety-Gateway = %q, want error", v)
 	}
 	if !strings.Contains(rec.Body.String(), "request_too_large") {
 		t.Errorf("error body = %q, want an OpenAI-shaped error", rec.Body.String())
+	}
+}
+
+// TestServeHTTPOversizeRejectedSmallCapClientGets413 covers a small configured
+// body cap where the client has already sent the whole body: the server must
+// let net/http drain it instead of closing early and resetting the connection
+// before the 413 response reaches the client.
+func TestServeHTTPOversizeRejectedSmallCapClientGets413(t *testing.T) {
+	upstreamHit := false
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	set := config.DefaultSettings()
+	set.UpstreamBaseURL = upstream.URL
+	set.RejectOversizeBody = true
+	set.InspectMaxBodyBytes = 128
+	h := newTestHandler(t, set)
+
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", bytes.NewReader(bytes.Repeat([]byte("x"), 400)))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("client request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", resp.StatusCode)
+	}
+	if upstreamHit {
+		t.Error("an unchecked body was forwarded despite RejectOversizeBody")
 	}
 }
 

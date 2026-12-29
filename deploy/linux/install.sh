@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 #
-# JEV 安全网关 Linux 安装 / 升级脚本。
+# 安全网关 Linux 安装 / 升级脚本。
 #
 # 幂等：重复执行即为升级——停服务、换二进制、再起。
 #
 # 绝不触碰运行态与配置：
-#   /var/lib/jev-safety-gateway/   数据库三件套（.db / -wal / -shm）
-#   /etc/jev-safety-gateway/env    上游地址与密钥
+#   /var/lib/safety-gateway/   数据库三件套（.db / -wal / -shm）
+#   /etc/safety-gateway/env    上游地址与密钥
 # 这两个位置本脚本只创建缺失的部分，从不删除、从不覆盖已有内容。
 # 卸载（--uninstall）同样保留它们，只在末尾提示手工清理命令。
 
 set -euo pipefail
 
-BIN_NAME=jev-safety-gateway
+BIN_NAME=safety-gateway
 BIN_DIR=/usr/local/bin
 UNIT_DIR=/etc/systemd/system
-CONF_DIR=/etc/jev-safety-gateway
+CONF_DIR=/etc/safety-gateway
 DOC_DIR=/usr/local/share/doc/${BIN_NAME}
 STATE_DIR=/var/lib/${BIN_NAME}
 SERVICE_USER=${BIN_NAME}
@@ -46,7 +46,7 @@ if [ "${1:-}" = "--uninstall" ]; then
 
   数据库（全部配置与审计日志）：
     ${STATE_DIR}/
-  初始化配置（含 JEV 密钥与管理员口令）：
+  初始化配置（含管理员口令）：
     ${CONF_DIR}/
 
 数据库是三件套 ${BIN_NAME}.db / ${BIN_NAME}.db-wal / ${BIN_NAME}.db-shm，
@@ -54,7 +54,7 @@ if [ "${1:-}" = "--uninstall" ]; then
 删除前请先备份副本并确认副本可读：
 
     sudo systemctl stop ${BIN_NAME} 2>/dev/null || true
-    sudo tar czf ~/jev-safety-gateway-backup-\$(date +%Y%m%d).tar.gz ${STATE_DIR} ${CONF_DIR}
+    sudo tar czf ~/safety-gateway-backup-\$(date +%Y%m%d).tar.gz ${STATE_DIR} ${CONF_DIR}
 
 服务用户 ${SERVICE_USER} 也保留着，需要时：userdel ${SERVICE_USER}
 EOF
@@ -109,7 +109,7 @@ if [ -f "${CONF_DIR}/env" ]; then
     info "${CONF_DIR}/env 已存在，未覆盖（升级不会重置上游地址与密钥）。"
 elif [ -f "$SRC_ENV" ]; then
     install -m 0600 -o root -g root "$SRC_ENV" "${CONF_DIR}/env"
-    info "已由 env.example 生成 ${CONF_DIR}/env，请填入上游地址与 JEV 密钥。"
+    info "已由 env.example 生成 ${CONF_DIR}/env，请填入上游地址（审核渠道在控制台配置）。"
 else
     info "未找到 env.example，跳过；可在 ${CONF_DIR}/env 自行创建。"
 fi
@@ -138,7 +138,7 @@ cat <<EOF
   管理控制台：127.0.0.1:8081  （只绑本机；远程访问请走 SSH 隧道或内网 nginx）
 
   下一步：
-    1. 编辑 ${CONF_DIR}/env 填上游地址与 JEV 密钥，然后 systemctl restart ${BIN_NAME}
+    1. 编辑 ${CONF_DIR}/env 填上游地址（审核渠道在控制台配置），然后 systemctl restart ${BIN_NAME}
        也可留空，直接在控制台里配置
     2. 浏览器打开 http://127.0.0.1:8081 完成首次设置
        （远程机器用：ssh -L 8081:127.0.0.1:8081 <user>@<host>）

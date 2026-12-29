@@ -67,8 +67,8 @@ func TestClientContextIsNotWhatGetsScored(t *testing.T) {
 	if len(rows) != 1 {
 		t.Fatalf("audit rows = %d, want 1", len(rows))
 	}
-	if rows[0].Snippet != prompt {
-		t.Errorf("scored snippet = %.60q…, want exactly the user's prompt", rows[0].Snippet)
+	if rows[0].Snippet != "[latest_turn] "+prompt {
+		t.Errorf("scored snippet = %.60q…, want the user's prompt tagged with its scope", rows[0].Snippet)
 	}
 	if rows[0].Kind != "anthropic" {
 		t.Errorf("kind = %q, want anthropic", rows[0].Kind)

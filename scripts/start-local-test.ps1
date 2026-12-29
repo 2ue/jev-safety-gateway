@@ -5,23 +5,23 @@
 
 .DESCRIPTION
     先调用同目录的 build-local-test.ps1 完成前端构建、后端构建与打包，
-    再在测试包目录内运行 start-jev-safety-gateway.ps1 启动网关。
+    再在测试包目录内运行 start-safety-gateway.ps1 启动网关。
 
     scripts\template-*.ps1 是打包模板 —— build-local-test.ps1 会把它们复制进测试包，
     真正可运行的是测试包目录里的那一份。本脚本负责这个跳转。
 
     默认行为：
-      * 构建前先停掉测试包里正在运行的网关。Windows 上 jev-safety-gateway.exe 被占用时
+      * 构建前先停掉测试包里正在运行的网关。Windows 上 safety-gateway.exe 被占用时
         go build 无法覆盖它，不先停就会构建失败。
       * 测试包里已有 .env 时保留它，不被仓库根目录的 .env.example 覆盖。
-      * 数据库放在仓库根目录的 data\jev-safety-gateway.db，而不是测试包目录。运行态和源码
+      * 数据库放在仓库根目录的 data\safety-gateway.db，而不是测试包目录。运行态和源码
         在同一棵树里好找好备份，构建脚本的 -Clean 也只会清测试包，碰不到它。
 
 .PARAMETER SkipBuild
-    跳过构建，直接启动已有测试包（要求包内已有 jev-safety-gateway.exe）。
+    跳过构建，直接启动已有测试包（要求包内已有 safety-gateway.exe）。
 
 .PARAMETER OutputDir
-    测试包目录，默认 out\jev-safety-gateway（必须位于仓库目录内），与 build-local-test.ps1 一致。
+    测试包目录，默认 out\safety-gateway（必须位于仓库目录内），与 build-local-test.ps1 一致。
 
 .PARAMETER RefreshEnv
     构建时用仓库根目录的 .env.example 覆盖测试包内的 .env（会重置上游地址与密钥）。
@@ -30,7 +30,7 @@
     测试包里已有网关在运行时不再自动停止，直接报错退出。
 
 .PARAMETER Clean
-    构建前清空测试包目录。注意包内 data\jev-safety-gateway.db 与 .env 会一并删除。
+    构建前清空测试包目录。注意包内 data\safety-gateway.db 与 .env 会一并删除。
 
 .PARAMETER SkipFrontend
     跳过前端构建（前端沿用仓库中已提交的 web\dist）。
@@ -48,7 +48,7 @@
     管理控制台监听地址，默认 127.0.0.1:8081（只绑本机）。
 
 .PARAMETER DbPath
-    数据库路径，默认仓库根目录的 data\jev-safety-gateway.db。相对路径按仓库根目录解析。
+    数据库路径，默认仓库根目录的 data\safety-gateway.db。相对路径按仓库根目录解析。
 
 .PARAMETER NoGeoip
     不启用仓库 data\ 下的 GeoIP 测试库。默认启用（存在哪个用哪个），用于在本地看到
@@ -57,7 +57,7 @@
 .EXAMPLE
     .\scripts\start-local-test.ps1
 
-    构建前端与后端，打包到 out\jev-safety-gateway，然后启动网关。
+    构建前端与后端，打包到 out\safety-gateway，然后启动网关。
 
 .EXAMPLE
     .\scripts\start-local-test.ps1 -SkipFrontend -NoZip
@@ -72,7 +72,7 @@
 [CmdletBinding()]
 param(
     [switch]$SkipBuild,
-    [string]$OutputDir = 'out\jev-safety-gateway',
+    [string]$OutputDir = 'out\safety-gateway',
     [switch]$RefreshEnv,
     [switch]$NoRestart,
     [switch]$Clean,
@@ -101,11 +101,11 @@ function Get-LastExitCode {
     return 0
 }
 
-# 找出测试包内正在运行的网关：优先 jev-safety-gateway.pid，其次按可执行文件路径匹配。
+# 找出测试包内正在运行的网关：优先 safety-gateway.pid，其次按可执行文件路径匹配。
 function Get-PackageGatewayPid {
     param([Parameter(Mandatory)][string]$PackageDir)
 
-    $pidFile = Join-Path $PackageDir 'jev-safety-gateway.pid'
+    $pidFile = Join-Path $PackageDir 'safety-gateway.pid'
     if (Test-Path -LiteralPath $pidFile) {
         $raw = (Get-Content -LiteralPath $pidFile -Raw).Trim()
         if ($raw -match '^\d+$' -and (Get-Process -Id ([int]$raw) -ErrorAction SilentlyContinue)) {
@@ -113,8 +113,8 @@ function Get-PackageGatewayPid {
         }
     }
 
-    $exePath = Join-Path $PackageDir 'jev-safety-gateway.exe'
-    $candidate = Get-Process -Name 'jev-safety-gateway' -ErrorAction SilentlyContinue |
+    $exePath = Join-Path $PackageDir 'safety-gateway.exe'
+    $candidate = Get-Process -Name 'safety-gateway' -ErrorAction SilentlyContinue |
         Where-Object { try { $_.Path -eq $exePath } catch { $false } } |
         Select-Object -First 1
     if ($candidate) { return $candidate.Id }
@@ -138,7 +138,7 @@ if (-not (Test-Path -LiteralPath $buildScript)) {
 $runningPid = Get-PackageGatewayPid -PackageDir $pkgDir
 if ($null -ne $runningPid) {
     if ($NoRestart) {
-        Stop-WithError "测试包里已有网关在运行（PID $runningPid）。请先运行 $pkgDir\stop-jev-safety-gateway.ps1，或去掉 -NoRestart 让本脚本自动重启。"
+        Stop-WithError "测试包里已有网关在运行（PID $runningPid）。请先运行 $pkgDir\stop-safety-gateway.ps1，或去掉 -NoRestart 让本脚本自动重启。"
     }
     Write-Step "停止测试包里正在运行的网关（PID $runningPid）"
     Stop-Process -Id $runningPid -Force -ErrorAction SilentlyContinue
@@ -146,7 +146,7 @@ if ($null -ne $runningPid) {
     while ((Get-Process -Id $runningPid -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 100
     }
-    Remove-Item -LiteralPath (Join-Path $pkgDir 'jev-safety-gateway.pid') -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $pkgDir 'safety-gateway.pid') -Force -ErrorAction SilentlyContinue
     Write-Info '已停止。'
 }
 
@@ -169,37 +169,37 @@ if (-not $SkipBuild) {
 }
 
 # ---------- 启动 ----------
-$exePath = Join-Path $pkgDir 'jev-safety-gateway.exe'
-$startScript = Join-Path $pkgDir 'start-jev-safety-gateway.ps1'
+$exePath = Join-Path $pkgDir 'safety-gateway.exe'
+$startScript = Join-Path $pkgDir 'start-safety-gateway.ps1'
 
 if (-not (Test-Path -LiteralPath $exePath)) {
     if ($SkipBuild) {
-        Stop-WithError "测试包里没有 jev-safety-gateway.exe：$exePath。去掉 -SkipBuild 先构建一次。"
+        Stop-WithError "测试包里没有 safety-gateway.exe：$exePath。去掉 -SkipBuild 先构建一次。"
     }
     Stop-WithError "构建后仍未找到 $exePath。"
 }
 if (-not (Test-Path -LiteralPath $startScript)) {
-    Stop-WithError "测试包里没有 start-jev-safety-gateway.ps1：$startScript。请重新运行 .\scripts\build-local-test.ps1 组装测试包。"
+    Stop-WithError "测试包里没有 start-safety-gateway.ps1：$startScript。请重新运行 .\scripts\build-local-test.ps1 组装测试包。"
 }
 
-# 数据库统一放仓库根目录。这里显式写进 JEV_DB_PATH：包内启动脚本对该环境变量的优先级高于
+# 数据库统一放仓库根目录。这里显式写进 SAFETY_DB_PATH：包内启动脚本对该环境变量的优先级高于
 # 它自己的默认值，不显式设置的话，shell 里残留的旧值会让本次指定静默失效。
-if (-not $DbPath) { $DbPath = Join-Path $repoRoot 'data\jev-safety-gateway.db' }
-$env:JEV_DB_PATH = if ([System.IO.Path]::IsPathRooted($DbPath)) {
+if (-not $DbPath) { $DbPath = Join-Path $repoRoot 'data\safety-gateway.db' }
+$env:SAFETY_DB_PATH = if ([System.IO.Path]::IsPathRooted($DbPath)) {
     [System.IO.Path]::GetFullPath($DbPath)
 } else {
     [System.IO.Path]::GetFullPath((Join-Path $repoRoot $DbPath))
 }
 
-Write-Info "数据库：$env:JEV_DB_PATH"
+Write-Info "数据库：$env:SAFETY_DB_PATH"
 
 # GeoIP：仓库 data\ 下带着两个最小测试库（覆盖 TEST-NET 文档段，见 .gitignore 里 *.mmdb 不入库）。
 # 同样必须在启动前显式写进环境变量——包内 .env 同名键的优先级更高，所以 .env.example 里
 # 这两项默认是注释掉的（docker 侧由 compose 的默认值兜底，不靠本文件）。
 # 只接管库文件确实存在的那个维度；写空串等于关闭该维度，缺哪个哪个面板就照旧「未接入」。
 $geoipDbNames = [ordered]@{
-    JEV_GEOIP_COUNTRY_DB = 'GeoLite2-Country.mmdb'
-    JEV_GEOIP_ASN_DB     = 'GeoLite2-ASN.mmdb'
+    SAFETY_GEOIP_COUNTRY_DB = 'GeoLite2-Country.mmdb'
+    SAFETY_GEOIP_ASN_DB     = 'GeoLite2-ASN.mmdb'
 }
 $geoipUsed = @()
 foreach ($geoipVar in $geoipDbNames.Keys) {

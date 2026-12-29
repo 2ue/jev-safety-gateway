@@ -5,7 +5,7 @@ import { useI18n } from '../../i18n'
 import type { StatBucket } from '../../types'
 
 /**
- * 「流量与安全威胁态势」趋势图。
+ * 「流量与安全风险态势」趋势图。
  *
  * 只渲染后端给出的分桶序列：`series` 已覆盖查询区间的每一个桶、空桶计数为 0，
  * 因此这里不做分桶、不插值、不补点，点位与桶的 `ts` 一一对应。
@@ -28,14 +28,20 @@ const W = 1000
 /** 顶部留白，避免峰值线贴边。 */
 const PAD_TOP = 6
 
-/** 纵轴上界：取三序列最大值，全 0 时退化为 1 以免除零。 */
+type LineKey = 'total' | 'allowed' | 'blocked' | 'risk_suspicious' | 'risk_risky' | 'risk_unavailable'
+
+const LINE_KEYS: LineKey[] = ['total', 'allowed', 'blocked', 'risk_suspicious', 'risk_risky', 'risk_unavailable']
+
+/** 纵轴上界：取全部序列最大值，全 0 时退化为 1 以免除零。 */
 const maxY = computed(() => {
   let m = 0
-  for (const b of props.series) m = Math.max(m, b.total, b.allowed, b.blocked)
+  for (const b of props.series) {
+    for (const k of LINE_KEYS) m = Math.max(m, b[k] || 0)
+  }
   return m > 0 ? m : 1
 })
 
-const hasData = computed(() => props.series.some((b) => b.total > 0 || b.allowed > 0 || b.blocked > 0))
+const hasData = computed(() => props.series.some((b) => LINE_KEYS.some((k) => (b[k] || 0) > 0)))
 
 /** 第 i 个桶的 x 坐标（0–1000）。只有一个桶时置于中间。 */
 function xAt(i: number): number {
@@ -48,23 +54,24 @@ function yAt(v: number): number {
   return PAD_TOP + (1 - v / maxY.value) * (H - PAD_TOP)
 }
 
-function line(key: 'total' | 'allowed' | 'blocked'): string {
-  return props.series.map((b, i) => `${xAt(i)},${yAt(b[key])}`).join(' ')
+function line(key: LineKey): string {
+  return props.series.map((b, i) => `${xAt(i)},${yAt(b[key] || 0)}`).join(' ')
 }
 
-/** 入站总量填充到基线（`total` 恒为三者的上包络）。 */
+/** 入站总量填充到基线（`total` 恒为各序列的上包络）。 */
 function area(): string {
   if (!props.series.length) return ''
-  const pts = props.series.map((b, i) => `${xAt(i)},${yAt(b.total)}`)
+  const pts = props.series.map((b, i) => `${xAt(i)},${yAt(b.total || 0)}`)
   return `0,${H} ${pts.join(' ')} ${W},${H}`
 }
 
 /** 纵轴刻度：0 / 半高 / 峰值。 */
 const yTicks = computed(() => {
   const m = maxY.value
+  const half = m / 2
   return [
     { key: 'max', label: num(m), y: yAt(m) },
-    { key: 'half', label: num(m / 2), y: yAt(m / 2) },
+    { key: 'half', label: Number.isInteger(half) ? num(half) : half.toFixed(1), y: yAt(half) },
     { key: 'zero', label: '0', y: yAt(0) },
   ]
 })
@@ -125,12 +132,12 @@ const hoverLeft = computed(() =>
         <!-- 纵轴刻度 -->
         <div class="relative w-10 shrink-0 mono text-code-badge font-code-badge text-outline">
           <span
-            v-for="t in yTicks"
-            :key="t.key"
+            v-for="tick in yTicks"
+            :key="tick.key"
             class="absolute right-0 -translate-y-1/2 leading-none"
-            :style="{ top: `${(t.y / H) * 100}%` }"
+            :style="{ top: `${(tick.y / H) * 100}%` }"
           >
-            {{ t.label }}
+            {{ tick.label }}
           </span>
         </div>
 
@@ -143,12 +150,12 @@ const hoverLeft = computed(() =>
             :aria-label="t('chart.aria')"
           >
             <line
-              v-for="t in yTicks"
-              :key="'grid-' + t.key"
+              v-for="tick in yTicks"
+              :key="'grid-' + tick.key"
               x1="0"
-              :y1="t.y"
+              :y1="tick.y"
               :x2="W"
-              :y2="t.y"
+              :y2="tick.y"
               class="stroke-surface-container-highest"
               stroke-width="0.5"
               stroke-dasharray="3 3"
@@ -182,6 +189,35 @@ const hoverLeft = computed(() =>
               stroke-linejoin="round"
               vector-effect="non-scaling-stroke"
             />
+            <polyline
+              v-if="series.length"
+              :points="line('risk_suspicious')"
+              class="stroke-tertiary"
+              fill="none"
+              stroke-width="1.5"
+              stroke-linejoin="round"
+              vector-effect="non-scaling-stroke"
+            />
+            <polyline
+              v-if="series.length"
+              :points="line('risk_risky')"
+              class="stroke-error/60"
+              fill="none"
+              stroke-width="1.5"
+              stroke-dasharray="4 3"
+              stroke-linejoin="round"
+              vector-effect="non-scaling-stroke"
+            />
+            <polyline
+              v-if="series.length"
+              :points="line('risk_unavailable')"
+              class="stroke-outline"
+              fill="none"
+              stroke-width="1.5"
+              stroke-dasharray="2 3"
+              stroke-linejoin="round"
+              vector-effect="non-scaling-stroke"
+            />
             <line
               v-if="hovered !== null"
               :x1="xAt(hovered)"
@@ -211,6 +247,9 @@ const hoverLeft = computed(() =>
             <span class="text-caption-2 font-caption-2 text-on-surface mono">{{ t('chart.hoverIn', { n: num(hoverBucket.total) }) }}</span>
             <span class="text-caption-2 font-caption-2 text-secondary mono">{{ t('chart.hoverAllowed', { n: num(hoverBucket.allowed) }) }}</span>
             <span class="text-caption-2 font-caption-2 text-error mono">{{ t('chart.hoverBlocked', { n: num(hoverBucket.blocked) }) }}</span>
+            <span class="text-caption-2 font-caption-2 text-tertiary mono">{{ t('chart.hoverSuspicious', { n: num(hoverBucket.risk_suspicious) }) }}</span>
+            <span class="text-caption-2 font-caption-2 text-error/80 mono">{{ t('chart.hoverRisky', { n: num(hoverBucket.risk_risky) }) }}</span>
+            <span class="text-caption-2 font-caption-2 text-outline mono">{{ t('chart.hoverUnavailable', { n: num(hoverBucket.risk_unavailable) }) }}</span>
           </div>
         </div>
       </div>
@@ -218,12 +257,12 @@ const hoverLeft = computed(() =>
       <!-- 横轴刻度：位置来自真实桶的 ts -->
       <div class="relative h-4 mt-space-xs ml-11">
         <span
-          v-for="t in xTicks"
-          :key="'x-' + t.key"
+          v-for="tick in xTicks"
+          :key="'x-' + tick.key"
           class="absolute -translate-x-1/2 mono text-code-badge font-code-badge text-outline leading-none"
-          :style="{ left: `${t.x}%` }"
+          :style="{ left: `${tick.x}%` }"
         >
-          {{ t.label }}
+          {{ tick.label }}
         </span>
       </div>
     </div>

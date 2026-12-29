@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"jev-safety-gateway/internal/config"
+	"safety-gateway/internal/config"
 )
 
 // strikeSettings turns the gate on together with the opt-in that makes a
@@ -52,8 +52,8 @@ func TestPathGateStrikesUnknownPaths(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests {
 		t.Errorf("status after the ban = %d, want 429", rec.Code)
 	}
-	if v := rec.Header().Get("X-JEV-Gateway"); v != "banned" {
-		t.Errorf("X-JEV-Gateway = %q, want banned once the IP is on the abuse list", v)
+	if v := rec.Header().Get("X-Safety-Gateway"); v != "banned" {
+		t.Errorf("X-Safety-Gateway = %q, want banned once the IP is on the abuse list", v)
 	}
 	if g.hits != 0 {
 		t.Errorf("upstream hits = %d, want 0", g.hits)

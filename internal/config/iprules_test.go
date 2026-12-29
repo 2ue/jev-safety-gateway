@@ -8,7 +8,7 @@ import (
 
 func openRuleStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(filepath.Join(t.TempDir(), "jev-safety-gateway.db"))
+	s, err := Open(filepath.Join(t.TempDir(), "safety-gateway.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -26,8 +26,8 @@ func TestCanonicalizeIPPattern(t *testing.T) {
 		{"1.2.3.4", "1.2.3.4", false, true},
 		{"  1.2.3.4  ", "1.2.3.4", false, true},
 		{"10.0.0.0/8", "10.0.0.0/8", true, true},
-		{"10.1.2.3/8", "10.0.0.0/8", true, true},     // host bits dropped by Masked()
-		{"::ffff:1.2.3.4", "1.2.3.4", false, true},   // v4-in-v6 is unmapped
+		{"10.1.2.3/8", "10.0.0.0/8", true, true},   // host bits dropped by Masked()
+		{"::ffff:1.2.3.4", "1.2.3.4", false, true}, // v4-in-v6 is unmapped
 		{"2001:db8::/32", "2001:db8::/32", true, true},
 		{"", "", false, false},
 		{"not-an-ip", "", false, false},
@@ -108,10 +108,10 @@ func TestMatchIPRules(t *testing.T) {
 	}
 	past := now.Add(-time.Minute)
 	future := now.Add(time.Hour)
-	mustAdd("1.2.3.4", IPRuleBlock, nil)              // permanent single-IP block
-	mustAdd("10.0.0.0/8", IPRuleBlock, &past)         // expired temporary CIDR block
-	mustAdd("192.168.0.0/16", IPRuleBlock, &future)   // active temporary CIDR block
-	mustAdd("192.168.1.1", IPRuleAllow, nil)          // allowlist inside the active block
+	mustAdd("1.2.3.4", IPRuleBlock, nil)            // permanent single-IP block
+	mustAdd("10.0.0.0/8", IPRuleBlock, &past)       // expired temporary CIDR block
+	mustAdd("192.168.0.0/16", IPRuleBlock, &future) // active temporary CIDR block
+	mustAdd("192.168.1.1", IPRuleAllow, nil)        // allowlist inside the active block
 
 	t.Run("permanent single ip", func(t *testing.T) {
 		allow, block, _, perm := s.MatchIPRules("1.2.3.4", now)

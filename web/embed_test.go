@@ -24,6 +24,20 @@ func TestEmbedHasIndexHTML(t *testing.T) {
 	}
 }
 
+// 接入文档页提供完整 Markdown 下载，构建产物必须包含对应静态文件。
+func TestEmbedHasIntegrationDocs(t *testing.T) {
+	for _, name := range []string{"docs/integration-guide.md", "docs/status-codes.md"} {
+		info, err := fs.Stat(FS(), name)
+		if err != nil {
+			t.Errorf("embedded %s missing: %v", name, err)
+			continue
+		}
+		if info.Size() == 0 {
+			t.Errorf("embedded %s is empty", name)
+		}
+	}
+}
+
 // index.html 引用的 /assets/* 必须在嵌入文件里真实存在，防止只提交了 dist 的一半。
 func TestEmbedAssetsReferencedByIndexExist(t *testing.T) {
 	body, err := fs.ReadFile(FS(), "index.html")

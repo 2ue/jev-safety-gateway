@@ -13,7 +13,7 @@ import type { Settings, StateResponse } from './types'
  * 控制台根组件：鉴权闸门 + 路由出口。
  *
  * 只使用既有接口：`GET /api/setup-status` 决定登录视图还是初始配置视图，
- * `GET /api/state` 一次性取回配置、密钥池与 24h 统计，再分发给当前路由界面。
+ * `GET /api/state` 一次性取回配置、审核渠道、本地规则计数与 24h 统计，再分发给当前路由界面。
  *
  * 三个业务界面是独立的路由页面（见 `modules/`），由 `router-view` 渲染，
  * 壳层不参与界面选择；认证入口不占路由，因此未登录时 URL 仍是用户要访问的界面，
@@ -21,6 +21,7 @@ import type { Settings, StateResponse } from './types'
  */
 const booted = ref(false)
 const needsSetup = ref(false)
+const setupTokenRequired = ref(false)
 const authed = ref(false)
 const bootError = ref('')
 const state = ref<StateResponse | null>(null)
@@ -40,6 +41,7 @@ async function boot(): Promise<void> {
   try {
     const s = await api.setupStatus()
     needsSetup.value = s.needs_setup
+    setupTokenRequired.value = s.setup_token_required === true
   } catch (e) {
     booted.value = true
     bootError.value = e instanceof Error ? e.message : String(e)
@@ -80,16 +82,23 @@ async function onLogout(): Promise<void> {
   authed.value = false
   state.value = null
   needsSetup.value = false
+  setupTokenRequired.value = false
   await router.push({ name: 'dashboard' })
-  void api.setupStatus().then((s) => (needsSetup.value = s.needs_setup)).catch(() => undefined)
+  void api
+    .setupStatus()
+    .then((s) => {
+      needsSetup.value = s.needs_setup
+      setupTokenRequired.value = s.setup_token_required === true
+    })
+    .catch(() => undefined)
 }
 
-/** 顶部状态条的总开关：直接写回 `enabled` 字段。 */
+/** 顶部状态条的总开关：只提交 `enabled` 字段（PUT /api/settings 为部分合并）。 */
 async function onToggleEnabled(next: boolean): Promise<void> {
   if (!state.value || busy.value) return
   busy.value = true
   try {
-    const updated = await api.saveSettings({ ...state.value.settings, enabled: next })
+    const updated = await api.saveSettings({ enabled: next })
     state.value.settings = updated
     await refresh()
   } catch {
@@ -130,8 +139,10 @@ watch([authed, needsSetup, locale], syncTitle, { immediate: true })
  */
 provideConsole({
   settings: computed(() => state.value!.settings),
-  keys: computed(() => state.value!.keys),
+  channels: computed(() => state.value!.channels),
+  localRulesCount: computed(() => state.value!.local_rules_count),
   stats24h: computed(() => state.value!.stats24h),
+  reviewHealth: computed(() => state.value!.review_health),
   refresh,
   applySettings: onSettingsSaved,
 })
@@ -150,6 +161,7 @@ provideConsole({
   <LoginView
     v-else-if="!authed"
     :needs-setup="needsSetup"
+    :setup-token-required="setupTokenRequired"
     :initial-error="bootError"
     @authenticated="onAuthenticated"
   />
@@ -157,9 +169,11 @@ provideConsole({
   <AppShell
     v-else-if="state"
     :enabled="state.settings.enabled"
-    :jev-model="state.settings.jev_model"
-    :keys-enabled="state.keys.filter((k) => k.enabled).length"
-    :keys-total="state.keys.length"
+    :llm-review-enabled="state.settings.llm_review_enabled"
+    :local-rules-enabled="state.settings.local_rules_enabled"
+    :channels-enabled="state.channels.filter((c) => c.enabled).length"
+    :channels-total="state.channels.length"
+    :local-rules-count="state.local_rules_count"
     :busy="busy"
     @logout="onLogout"
     @toggle-enabled="onToggleEnabled"

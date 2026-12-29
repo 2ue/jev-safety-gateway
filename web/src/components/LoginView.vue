@@ -7,7 +7,7 @@ import * as api from '../api'
 import { useI18n } from '../i18n'
 
 /**
- * 登录 / 初始配置视图（原型 `jev_3`）。
+ * 登录 / 初始配置视图。
  *
  * 结构按原型还原：居中 440px 玻璃认证卡与背景环境光晕、App 图标与渐变光环、
  * 居中标题与副标题、状态胶囊、口令输入行（左置图标 + 右置可见性切换 + 右侧元信息）、
@@ -31,13 +31,14 @@ import { useI18n } from '../i18n'
  * 初始设置校验口令长度与两次输入一致性、`POST /api/setup` / `POST /api/login`
  * 返回 token。另一模式在本界面中呈禁用态，避免提交到与后端状态不符的接口。
  */
-const props = defineProps<{ needsSetup: boolean; initialError?: string }>()
+const props = defineProps<{ needsSetup: boolean; setupTokenRequired?: boolean; initialError?: string }>()
 const emit = defineEmits<{ (e: 'authenticated'): void }>()
 
 const { t } = useI18n()
 
 const pw = ref('')
 const pw2 = ref('')
+const setupToken = ref('')
 const busy = ref(false)
 const showPw = ref(false)
 const showPw2 = ref(false)
@@ -110,9 +111,12 @@ async function submit(): Promise<void> {
   busy.value = true
   try {
     if (setupMode.value) {
-      if (password.length < 6) throw new Error(t('login.err.pwShort'))
+      if (password.length < 8) throw new Error(t('login.err.pwShort'))
       if (password !== pw2.value) throw new Error(t('login.err.pwMismatch'))
-      await api.setup(password)
+      if (props.setupTokenRequired && !setupToken.value.trim()) {
+        throw new Error(t('login.err.setupTokenRequired'))
+      }
+      await api.setup(password, setupToken.value.trim())
       showToast(t('login.ok.setup'), true)
     } else {
       await api.login(password)
@@ -120,6 +124,7 @@ async function submit(): Promise<void> {
     }
     pw.value = ''
     pw2.value = ''
+    setupToken.value = ''
     emit('authenticated')
   } catch (e) {
     showToast(e instanceof Error ? e.message : String(e), false)
@@ -242,7 +247,7 @@ async function onPwEnter(): Promise<void> {
                 ref="pwInput"
                 v-model="pw"
                 :type="showPw ? 'text' : 'password'"
-                autocomplete="current-password"
+                :autocomplete="setupMode ? 'new-password' : 'current-password'"
                 class="w-full bg-transparent pl-10 pr-10 py-2.5 font-body text-body text-on-surface placeholder:text-outline-variant/60 focus:outline-none"
                 placeholder="••••••••"
                 required
@@ -293,6 +298,29 @@ async function onPwEnter(): Promise<void> {
               >
                 <Icon :name="showPw2 ? 'eye' : 'eye-off'" class="text-[18px]" />
               </button>
+            </div>
+          </div>
+
+          <!-- 初始化令牌：仅当服务端设置 SAFETY_SETUP_TOKEN 时显示 -->
+          <div v-if="setupMode && setupTokenRequired" class="flex flex-col gap-1.5">
+            <div class="flex justify-between items-center px-1">
+              <label class="font-caption-1 text-caption-1 text-on-surface-variant font-medium" for="setupToken">
+                {{ t('login.setupToken') }}
+              </label>
+            </div>
+            <div
+              class="relative flex items-center bg-surface-container-high rounded-lg transition-all focus-within:bg-surface-container-highest shadow-inner"
+            >
+              <Icon name="key" class="text-outline absolute left-3 text-[19px] pointer-events-none" />
+              <input
+                id="setupToken"
+                v-model="setupToken"
+                type="password"
+                autocomplete="off"
+                class="w-full bg-transparent pl-10 pr-3 py-2.5 font-body text-body text-on-surface placeholder:text-outline-variant/60 focus:outline-none"
+                :placeholder="t('login.setupTokenPlaceholder')"
+                @keydown.enter.prevent="submit"
+              />
             </div>
           </div>
 

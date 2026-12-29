@@ -6,33 +6,40 @@ import HintTip from '../../components/HintTip.vue'
 import NotConnected from '../../components/NotConnected.vue'
 import * as api from '../../api'
 import { useConsole } from '../../console'
-import { deltaPctText, num, pctText } from '../../format'
+import { deltaPctText, num, pctText, providerBadge, providerLabel, sourceLabel } from '../../format'
 import { useI18n } from '../../i18n'
 import type { MessageKey } from '../../i18n/zh'
-import type { Stats, StatsResponse } from '../../types'
+import type { ChannelUsage, RuleUsage, SourceCount, Stats, StatsResponse } from '../../types'
 import TrendChart from './TrendChart.vue'
 import ScoreDistribution from './ScoreDistribution.vue'
 
 /**
  * 运行概览（驾驶舱）。
  *
- * 真实数据来源：`GET /api/stats?hours=`（区间总量 + 分桶序列 + 分值直方图）、
- * `GET /api/stats/latency?hours=`（单请求总耗时的分位数）与 `GET /api/state`
- * 的 `stats24h`（首屏快照）。
- *
- * 两张图都只渲染后端给出的数字：趋势图按响应的 `bucket_seconds`/`series` 画线，
- * 分桶与空桶补零都在后端完成；分值分布直接用 `score_buckets`/`unscored`。
- * 前端不自行分桶、不插值、不估算占比。
- *
- * 环比与峰值都由 `/api/stats` 一起给出：`previous` 是紧邻本区间之前的等长区间，
- * `peak_pps` 是区间内最繁忙的单个自然秒。两者都由后端算好，前端只做差与渲染。
+ * 真实数据来源：`GET /api/stats?hours=`（区间总量、分桶序列、风险/分值分布、来源分布、
+ * 渠道使用情况、本地规则命中排行）、`GET /api/stats/latency?hours=`（单请求总耗时分位数）
+ * 与 `GET /api/state` 的 `stats24h`（首屏快照）。
  */
-
-const { settings, keys, stats24h } = useConsole()
+const { settings, channels, localRulesCount, stats24h } = useConsole()
 const router = useRouter()
 const { t } = useI18n()
 
-/** 时间范围分段控件：与 `/api/stats?hours=` 的 `hours` 参数一一对应。 */
+function emptyStats(): Stats {
+  return {
+    total: 0,
+    allowed: 0,
+    blocked: 0,
+    skipped: 0,
+    errors: 0,
+    risk_none: 0,
+    risk_suspicious: 0,
+    risk_risky: 0,
+    risk_unavailable: 0,
+    local_blocked: 0,
+    model_blocked: 0,
+  }
+}
+
 const RANGES: { label: string; hours: number; labelKey: MessageKey }[] = [
   { label: '1h', hours: 1, labelKey: 'range.1h' },
   { label: '6h', hours: 6, labelKey: 'range.6h' },
@@ -42,28 +49,19 @@ const RANGES: { label: string; hours: number; labelKey: MessageKey }[] = [
 
 const rangeIdx = ref(2)
 const range = computed(() => RANGES[rangeIdx.value])
-/** 当前范围的界面语言名称；分段控件本身显示 `1h/6h/24h/7d` 这种机器刻度，保持可对照。 */
 const rangeText = computed(() => t(range.value.labelKey))
 
-/** 首屏用 `/api/state` 已带回的 24h 快照，避免白屏；切换范围后由 `/api/stats` 更新。 */
-const stats = ref<Stats>({ ...stats24h.value })
-/** 图表数据；在首次 `/api/stats` 返回前为空，图表显示等待态而非伪造曲线。 */
+const stats = ref<Stats>({ ...emptyStats(), ...stats24h.value })
 const series = ref<StatsResponse['series']>([])
 const scoreBuckets = ref<number[]>([])
 const unscored = ref(0)
 const bucketSeconds = ref(0)
-/** 区间内最繁忙单秒的请求数；`/api/stats` 返回前为 0，此时不显示数值。 */
 const peakPPS = ref(0)
-/** 紧邻本区间之前的等长区间，用于环比；未取到数据时为 null。 */
 const previous = ref<Stats | null>(null)
-/** 延迟分位数；取不到时为 null，卡片回退降级态。 */
+const sources = ref<SourceCount[]>([])
+const channelsUsage = ref<ChannelUsage[]>([])
+const rulesUsage = ref<RuleUsage[]>([])
 const latency = ref<api.LatencyStats | null>(null)
-/**
- * 延迟接口的错误原文。**必须与「区间内没有记录」分开**：两者都让 `latency`
- * 为 null，但一个是「确实没有请求可统计」，另一个是接口失败（token 过期、
- * 500、网络中断）。早先的 `catch { latency.value = null }` 把后者静默伪装成
- * 前者——接口挂了看起来和没流量一模一样，而这恰恰是最需要立刻看见的情况。
- */
 const latencyError = ref('')
 const loading = ref(false)
 const loaded = ref(false)
@@ -73,17 +71,31 @@ const refreshedAt = ref<Date | null>(null)
 async function loadStats(): Promise<void> {
   loading.value = true
   loadError.value = ''
-  // 延迟独立取：它失败只该让那一张卡片降级，不该把整个看板拖成错误态。
   void loadLatency()
   try {
     const r = await api.getStats(range.value.hours)
-    stats.value = r
+    stats.value = {
+      total: r.total ?? 0,
+      allowed: r.allowed ?? 0,
+      blocked: r.blocked ?? 0,
+      skipped: r.skipped ?? 0,
+      errors: r.errors ?? 0,
+      risk_none: r.risk_none ?? 0,
+      risk_suspicious: r.risk_suspicious ?? 0,
+      risk_risky: r.risk_risky ?? 0,
+      risk_unavailable: r.risk_unavailable ?? 0,
+      local_blocked: r.local_blocked ?? 0,
+      model_blocked: r.model_blocked ?? 0,
+    }
     series.value = r.series ?? []
     scoreBuckets.value = r.score_buckets ?? []
     unscored.value = r.unscored ?? 0
     bucketSeconds.value = r.bucket_seconds ?? 0
     peakPPS.value = r.peak_pps ?? 0
     previous.value = r.previous ?? null
+    sources.value = r.sources ?? []
+    channelsUsage.value = r.channels ?? []
+    rulesUsage.value = r.rules ?? []
     loaded.value = true
     refreshedAt.value = new Date()
   } catch (e) {
@@ -103,7 +115,6 @@ async function loadLatency(): Promise<void> {
   }
 }
 
-/** 分桶粒度的说明，来自后端回传的 `bucket_seconds`。 */
 const bucketLabel = computed(() => {
   const s = bucketSeconds.value
   if (!s) return ''
@@ -119,15 +130,9 @@ function selectRange(i: number): void {
   void loadStats()
 }
 
-/**
- * 「刷新周期 5s」：原型标注的实时遥测节奏，这里落地为真实的 5 秒轮询
- * `/api/stats`（仅查询，不改任何配置）。
- */
 let timer: number | undefined
 onMounted(() => {
-  if (stats24h.value) stats.value = { ...stats24h.value }
-  // 首屏立即取一次：`stats24h` 快照里没有分桶序列与延迟分位，若等到第一次轮询
-  // （5 秒后）才取，图表和 P99 卡片会先空置一拍。
+  if (stats24h.value) stats.value = { ...emptyStats(), ...stats24h.value }
   void loadStats()
   timer = window.setInterval(() => void loadStats(), 5000)
 })
@@ -135,39 +140,38 @@ onBeforeUnmount(() => {
   if (timer !== undefined) window.clearInterval(timer)
 })
 
-const keysEnabled = computed(() => keys.value.filter((k) => k.enabled).length)
+const channelsEnabled = computed(() => channels.value.filter((c) => c.enabled).length)
 
 const allowedRate = computed(() => pctText(stats.value.allowed, stats.value.total))
 const blockedShare = computed(() => pctText(stats.value.blocked, stats.value.total))
 const skippedShare = computed(() => pctText(stats.value.skipped, stats.value.total))
 const errorShare = computed(() => pctText(stats.value.errors, stats.value.total))
 
+const risk = computed(() => ({
+  none: stats.value.risk_none,
+  suspicious: stats.value.risk_suspicious,
+  risky: stats.value.risk_risky,
+  unavailable: stats.value.risk_unavailable,
+}))
+
+const sourcesMax = computed(() => Math.max(1, ...sources.value.map((s) => s.count)))
+const rulesMax = computed(() => Math.max(1, ...rulesUsage.value.map((r) => r.hits)))
+
 const adminHost = computed(() => (typeof location !== 'undefined' ? location.host : ''))
 
-/**
- * 总请求量的环比。`null` 表示不可比：首屏快照阶段还没拿到 `previous`，或上期
- * 本就没有记录（此时「涨幅」没有分母，硬算出来的百分比只会是噪声）。
- */
 const totalDelta = computed(() => {
   const prev = previous.value
   if (!prev) return null
   return deltaPctText(stats.value.total, prev.total)
 })
-
 const totalDeltaUp = computed(() => (totalDelta.value ?? '').startsWith('+'))
 
-/** P99 卡片副信息：给出中位数与样本量，让 P99 有个参照。 */
 const latencyDetail = computed(() => {
   const l = latency.value
   if (!l || l.count === 0) return ''
   return t('dash.latencyDetail', { p50: l.p50, p95: l.p95, count: num(l.count) })
 })
 
-/**
- * 卡片底注。三种取不到数的情形各说各的：接口失败、区间内没有记录、取样近似。
- * 旧文案对前两种统一说「延迟分布未接入」——那是后端还没有这个接口时的措辞，
- * 接口早已存在，再用它就把「没流量」和「接口挂了」混成了一句话。
- */
 const latencyCaption = computed(() => {
   if (latencyError.value) return t('dash.latencyFailedCaption')
   const l = latency.value
@@ -198,8 +202,11 @@ const latencyCaption = computed(() => {
           <div class="flex flex-col">
             <div class="flex items-center gap-space-xs flex-wrap">
               <h1 class="text-title-1 font-title-1 text-on-surface tracking-tight">{{ t('dash.title') }}</h1>
-              <span class="inline-flex items-center px-2 py-0.5 rounded-full text-code-badge font-code-badge bg-secondary/15 text-secondary">
-                {{ t('dash.engineChip', { model: settings.jev_model || t('shell.notSet') }) }}
+              <span class="inline-flex items-center px-2 py-0.5 rounded-full text-code-badge font-code-badge" :class="settings.llm_review_enabled ? 'bg-secondary/15 text-secondary' : 'bg-surface-bright text-on-surface-variant'">
+                {{ t('dash.llmChip', { state: settings.llm_review_enabled ? t('common.on') : t('common.off') }) }}
+              </span>
+              <span class="inline-flex items-center px-2 py-0.5 rounded-full text-code-badge font-code-badge" :class="settings.local_rules_enabled ? 'bg-secondary/15 text-secondary' : 'bg-surface-bright text-on-surface-variant'">
+                {{ t('dash.localChip', { state: settings.local_rules_enabled ? t('common.on') : t('common.off') }) }}
               </span>
               <span class="inline-flex items-center px-2 py-0.5 rounded-full text-caption-2 font-caption-2 bg-surface-bright text-on-surface-variant">
                 {{ t('dash.adminHost', { host: adminHost }) }}
@@ -208,8 +215,6 @@ const latencyCaption = computed(() => {
           </div>
         </div>
 
-        <!-- 实时指标带。原型的第四格是「集群实例」，本网关按设计单进程单实例，
-             没有节点名册可显示，因此整格移除而不是留一个永久降级态。 -->
         <div class="grid grid-cols-2 sm:grid-cols-3 gap-space-sm bg-surface-container-high/60 p-space-sm rounded-xl">
           <div class="flex flex-col px-space-xs gap-0.5">
             <span class="eyebrow">{{ t('dash.forwarded', { range: rangeText }) }}</span>
@@ -217,8 +222,6 @@ const latencyCaption = computed(() => {
           </div>
           <div class="flex flex-col px-space-xs gap-0.5">
             <span class="eyebrow">{{ t('dash.peakPps') }}</span>
-            <!-- `peak_pps` 是区间内最繁忙的单个自然秒的请求数，与「转送量」的区间
-                 总量是两个量纲：前者是瞬时并发能力，后者是累计。 -->
             <span v-if="loaded" class="text-headline font-headline text-on-surface mono">
               {{ num(peakPPS) }}<span class="text-caption-2 font-caption-2 text-on-surface-variant ml-1">req/s</span>
             </span>
@@ -250,8 +253,6 @@ const latencyCaption = computed(() => {
         </div>
         <div class="my-space-sm">
           <div class="text-title-2 font-title-2 text-on-surface tracking-tight mono">{{ num(stats.total) }}</div>
-          <!-- 环比：与紧邻的上一等长区间比。上期没有记录时不显示百分比——
-               「从 0 增长到 N」没有可解释的涨幅，显示「—」比显示 100% 诚实。 -->
           <div v-if="totalDelta" class="mt-0.5 flex items-center gap-1 text-caption-2 font-caption-2 text-on-surface-variant">
             <Icon :name="totalDeltaUp ? 'trending-up' : 'trending-down'" class="text-[14px]" />
             <span class="mono">{{ t('dash.card.totalDelta', { delta: totalDelta }) }}</span>
@@ -290,7 +291,8 @@ const latencyCaption = computed(() => {
           <div class="text-caption-2 font-caption-2 text-error/80 mt-0.5">
             {{ t('dash.card.blockedCaption', {
               share: blockedShare,
-              rule: settings.block_if_below ? t('dash.ruleBelow') : t('dash.ruleAbove'),
+              local: num(stats.local_blocked),
+              model: num(stats.model_blocked),
             }) }}
           </div>
         </div>
@@ -332,15 +334,10 @@ const latencyCaption = computed(() => {
 
       <div class="flex flex-col justify-between p-space-md rounded-2xl bg-surface-container shadow-md border border-hairline">
         <div class="flex items-center justify-between">
-          <!-- 口径是整条请求的总耗时（检定阶段 + 转发阶段），与审计页「总耗时」一致。
-               阶段已拆分到每条记录上（审计抽屉里可见），但这张卡片回答的是「端到端
-               有多慢」，所以仍取总数而不是其中一段。 -->
           <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('dash.card.latency') }}</span>
           <Icon name="gauge" class="text-primary text-[18px]" />
         </div>
         <div class="my-space-sm">
-          <!-- 三种状态互斥：接口失败 → 失败态（可重试）；有记录 → 数值；否则「无记录」。
-               失败态与「无记录」必须长成两个样子，否则接口挂了会被读成没流量。 -->
           <div v-if="latencyError" class="flex items-center gap-1.5 text-caption-1 font-caption-1 text-error">
             <Icon name="alert-circle" class="text-[16px] shrink-0" />
             <span class="break-all">{{ t('dash.latencyFailed') }}</span>
@@ -368,7 +365,7 @@ const latencyCaption = computed(() => {
       </div>
     </section>
 
-    <!-- 3. 趋势与威胁分类 -->
+    <!-- 3. 趋势与风险分布 -->
     <section class="grid grid-cols-1 xl:grid-cols-12 gap-space-lg">
       <div class="xl:col-span-7 flex flex-col p-space-lg rounded-2xl bg-surface-container shadow-lg border border-hairline">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-space-sm mb-space-md">
@@ -406,19 +403,22 @@ const latencyCaption = computed(() => {
             <span class="w-2.5 h-2.5 rounded-full bg-error"></span>
             <span class="text-on-surface-variant">{{ t('dash.legend.blocked') }}</span>
           </div>
+          <div class="flex items-center gap-1.5">
+            <span class="w-2.5 h-2.5 rounded-full bg-tertiary"></span>
+            <span class="text-on-surface-variant">{{ t('dash.legend.suspicious') }}</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <span class="w-2.5 h-2.5 rounded-full bg-error/60"></span>
+            <span class="text-on-surface-variant">{{ t('dash.legend.risky') }}</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <span class="w-2.5 h-2.5 rounded-full bg-outline"></span>
+            <span class="text-on-surface-variant">{{ t('dash.legend.unavailable') }}</span>
+          </div>
         </div>
 
         <TrendChart :series="series" :bucket-seconds="bucketSeconds" :loaded="loaded" />
 
-        <!-- 底注行：左侧是区间小结、右侧是接口字面量，实测这一行在常见窗口宽度下**已经排满**
-             （可用宽度只比内容多几十像素）。因此刷新指示不能是「按需插入的文字」：临时多出一个
-             「（刷新中…）」会把小结挤到第二行——卡片瞬时撑高 18px，整个 grid 行与下方内容
-             下沉再弹回，就是那下「抽搐」（间隔 5s，正是轮询周期）。
-
-             这里换成**常驻占位**的小转圈：它一直在版面上（空闲时只是 `invisible`），宽度与
-             是否在刷新无关，所以刷新前后这一行的折行点、行高完全一致；说明文字留给读屏
-             （`sr-only` 脱离文档流，不占版面）。不采用「宁可折行也不省略」的截断方案——
-             那会在英文字符更长、窗口较窄时把「拦截 N 次」截掉。 -->
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-space-xs pt-space-md text-caption-1 font-caption-1 text-on-surface-variant">
           <div class="flex items-center gap-1.5" :class="loadError ? 'text-error' : ''">
             <Icon :name="loadError ? 'alert-circle' : 'check-circle'" class="text-[16px]" :class="loadError ? 'text-error' : 'text-secondary'" />
@@ -443,13 +443,11 @@ const latencyCaption = computed(() => {
         <div class="flex items-center justify-between mb-space-sm">
           <div class="flex flex-col">
             <span class="text-title-3 font-title-3 text-on-surface">{{ t('dash.scoreTitle') }}</span>
-            <span class="text-caption-1 font-caption-1 text-outline">
-              {{ t('dash.scoreSub', { range: rangeText }) }}
-            </span>
+            <span class="text-caption-1 font-caption-1 text-outline">{{ t('dash.scoreSub', { range: rangeText }) }}</span>
           </div>
           <Icon name="donut" class="text-outline text-[20px]" />
         </div>
-        <ScoreDistribution :counts="scoreBuckets" :unscored="unscored" :loaded="loaded" />
+        <ScoreDistribution :risk="risk" :counts="scoreBuckets" :unscored="unscored" :loaded="loaded" />
         <div class="flex items-center justify-end pt-space-xs">
           <button
             type="button"
@@ -463,7 +461,112 @@ const latencyCaption = computed(() => {
       </div>
     </section>
 
-    <!-- 4. 运行实例与拓扑 -->
+    <!-- 4. 来源分布与本地规则命中 Top -->
+    <section class="grid grid-cols-1 xl:grid-cols-2 gap-space-lg">
+      <div class="flex flex-col p-space-lg rounded-2xl bg-surface-container shadow-lg border border-hairline">
+        <div class="flex items-center justify-between mb-space-md">
+          <div class="flex flex-col">
+            <span class="text-title-3 font-title-3 text-on-surface">{{ t('dash.sourcesTitle') }}</span>
+            <span class="text-caption-1 font-caption-1 text-outline">{{ t('dash.sourcesSub', { range: rangeText }) }}</span>
+          </div>
+          <Icon name="layers" class="text-outline text-[20px]" />
+        </div>
+        <div v-if="sources.length" class="flex flex-col gap-space-sm">
+          <div v-for="s in sources" :key="s.source" class="flex flex-col gap-1">
+            <div class="flex items-center justify-between text-caption-2 font-caption-2">
+              <span class="text-on-surface">{{ sourceLabel(s.source) }}</span>
+              <div class="flex items-center gap-2 shrink-0">
+                <span class="mono text-on-surface">{{ num(s.count) }}</span>
+                <span class="mono text-outline w-14 text-right">{{ pctText(s.count, stats.total) }}</span>
+              </div>
+            </div>
+            <div class="w-full bg-surface-container-highest rounded-full h-2 overflow-hidden">
+              <div class="h-2 rounded-full bg-primary/70 transition-all" :style="{ width: `${(s.count / sourcesMax) * 100}%` }"></div>
+            </div>
+          </div>
+        </div>
+        <div v-else class="flex-1 flex items-center justify-center py-space-lg">
+          <span class="text-caption-1 font-caption-1 text-outline">{{ t('dash.sourcesEmpty') }}</span>
+        </div>
+      </div>
+
+      <div class="flex flex-col p-space-lg rounded-2xl bg-surface-container shadow-lg border border-hairline">
+        <div class="flex items-center justify-between mb-space-md">
+          <div class="flex flex-col">
+            <span class="text-title-3 font-title-3 text-on-surface">{{ t('dash.rulesTitle') }}</span>
+            <span class="text-caption-1 font-caption-1 text-outline">{{ t('dash.rulesSub', { range: rangeText }) }}</span>
+          </div>
+          <Icon name="rule" class="text-outline text-[20px]" />
+        </div>
+        <div v-if="rulesUsage.length" class="flex flex-col gap-space-sm">
+          <div v-for="r in rulesUsage" :key="r.rule_id" class="flex flex-col gap-1">
+            <div class="flex items-center justify-between gap-space-sm text-caption-2 font-caption-2">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="text-on-surface truncate">{{ r.rule_name || r.rule_id }}</span>
+                <span v-if="r.category" class="text-outline shrink-0">{{ r.category }}</span>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <span class="mono text-on-surface">{{ t('dash.rulesHits', { n: num(r.hits) }) }}</span>
+                <span class="mono text-error">{{ t('dash.rulesBlocked', { n: num(r.blocked) }) }}</span>
+              </div>
+            </div>
+            <div class="w-full bg-surface-container-highest rounded-full h-2 overflow-hidden">
+              <div class="h-2 rounded-full bg-tertiary transition-all" :style="{ width: `${(r.hits / rulesMax) * 100}%` }"></div>
+            </div>
+          </div>
+        </div>
+        <div v-else class="flex-1 flex items-center justify-center py-space-lg">
+          <span class="text-caption-1 font-caption-1 text-outline">{{ t('dash.rulesEmpty') }}</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 审核渠道使用情况 -->
+    <section class="flex flex-col rounded-2xl bg-surface-container shadow-lg border border-hairline overflow-hidden">
+      <div class="px-space-lg py-space-md border-b border-hairline flex items-center justify-between gap-space-sm flex-wrap">
+        <div class="flex flex-col">
+          <span class="text-title-3 font-title-3 text-on-surface">{{ t('dash.channelsTitle') }}</span>
+          <span class="text-caption-1 font-caption-1 text-outline">{{ t('dash.channelsSub', { range: rangeText }) }}</span>
+        </div>
+        <Icon name="hub" class="text-outline text-[20px]" />
+      </div>
+      <div v-if="channelsUsage.length" class="overflow-auto">
+        <table class="w-full min-w-[44rem] text-left border-collapse">
+          <thead class="bg-surface-container-high">
+            <tr class="text-caption-2 font-caption-2 text-on-surface-variant">
+              <th class="px-space-md py-2.5 font-medium">{{ t('dash.channelsCol.name') }}</th>
+              <th class="px-space-md py-2.5 font-medium">{{ t('dash.channelsCol.provider') }}</th>
+              <th class="px-space-md py-2.5 font-medium text-right">{{ t('dash.channelsCol.total') }}</th>
+              <th class="px-space-md py-2.5 font-medium text-right">{{ t('dash.channelsCol.blocked') }}</th>
+              <th class="px-space-md py-2.5 font-medium text-right">{{ t('dash.channelsCol.errors') }}</th>
+              <th class="px-space-md py-2.5 font-medium text-right">{{ t('dash.channelsCol.latency') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="c in channelsUsage" :key="c.channel_id" class="border-t border-hairline">
+              <td class="px-space-md py-2.5">
+                <span class="text-subheadline font-subheadline text-on-surface">{{ c.channel_name || c.channel_id }}</span>
+                <span class="block text-caption-2 font-caption-2 text-outline mono">{{ c.channel_id }}</span>
+              </td>
+              <td class="px-space-md py-2.5">
+                <span class="inline-flex items-center px-2 py-0.5 rounded-full text-code-badge font-code-badge" :class="providerBadge(c.provider)">
+                  {{ c.provider ? providerLabel(c.provider) : '-' }}
+                </span>
+              </td>
+              <td class="px-space-md py-2.5 text-right font-code-body text-code-body text-on-surface mono">{{ num(c.total) }}</td>
+              <td class="px-space-md py-2.5 text-right font-code-body text-code-body mono" :class="c.blocked ? 'text-error' : 'text-on-surface-variant'">{{ num(c.blocked) }}</td>
+              <td class="px-space-md py-2.5 text-right font-code-body text-code-body mono" :class="c.errors ? 'text-tertiary' : 'text-on-surface-variant'">{{ num(c.errors) }}</td>
+              <td class="px-space-md py-2.5 text-right font-code-body text-code-body text-on-surface-variant mono">{{ Math.round(c.avg_latency_ms) }} ms</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="flex items-center justify-center py-space-lg">
+        <span class="text-caption-1 font-caption-1 text-outline">{{ t('dash.channelsEmpty') }}</span>
+      </div>
+    </section>
+
+    <!-- 6. 运行实例与拓扑 -->
     <section class="flex flex-col gap-space-md">
       <div class="flex items-center justify-between flex-wrap gap-space-xs">
         <div class="flex items-center gap-2">
@@ -475,8 +578,6 @@ const latencyCaption = computed(() => {
         <span class="text-caption-2 font-caption-2 text-outline">{{ t('dash.storage') }}</span>
       </div>
 
-      <!-- 单节点卡片占满整行：原型这里并排「节点 + 集群拓扑」，而集群拓扑在本
-           网关没有后端来源（单进程单实例），留着就是一格永久降级占位。 -->
       <div class="flex flex-col justify-between p-space-md rounded-2xl bg-surface-container shadow-md border border-hairline">
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-2">
@@ -490,24 +591,30 @@ const latencyCaption = computed(() => {
             {{ settings.enabled ? t('dash.tag.healthy') : t('dash.tag.disabled') }}
           </span>
         </div>
-        <div class="grid grid-cols-2 sm:grid-cols-3 gap-space-sm my-space-md bg-surface-container-low/70 p-space-sm rounded-xl">
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-space-sm my-space-md bg-surface-container-low/70 p-space-sm rounded-xl">
           <div class="flex flex-col">
             <span class="eyebrow">{{ t('dash.nodeSwitch') }}</span>
             <span class="text-headline font-headline text-on-surface">{{ settings.enabled ? t('dash.nodeOn') : t('dash.nodeOff') }}</span>
           </div>
           <div class="flex flex-col">
-            <span class="eyebrow">{{ t('shell.keyPool') }}</span>
-            <span class="text-headline font-headline text-on-surface mono">{{ keysEnabled }} / {{ keys.length }}</span>
-            <span class="text-caption-2 font-caption-2 text-outline">{{ t('dash.nodeKeysSub') }}</span>
+            <span class="eyebrow">{{ t('dash.nodeChannels') }}</span>
+            <span class="text-headline font-headline text-on-surface mono">{{ channelsEnabled }} / {{ channels.length }}</span>
+            <span class="text-caption-2 font-caption-2 text-outline">{{ t('dash.nodeChannelsSub') }}</span>
           </div>
           <div class="flex flex-col">
-            <span class="eyebrow">{{ t('shell.jevModel') }}</span>
-            <span class="text-headline font-headline text-on-surface mono truncate">{{ settings.jev_model || t('shell.notSet') }}</span>
+            <span class="eyebrow">{{ t('dash.nodeRules') }}</span>
+            <span class="text-headline font-headline text-on-surface mono">{{ localRulesCount }}</span>
+            <span class="text-caption-2 font-caption-2 text-outline">{{ t('dash.nodeRulesSub') }}</span>
+          </div>
+          <div class="flex flex-col">
+            <span class="eyebrow">{{ t('dash.nodeLlm') }}</span>
+            <span class="text-headline font-headline text-on-surface">{{ settings.llm_review_enabled ? t('common.on') : t('common.off') }}</span>
+            <span class="text-caption-2 font-caption-2 text-outline">{{ settings.local_rules_enabled ? t('dash.localChip', { state: t('common.on') }) : t('dash.localChip', { state: t('common.off') }) }}</span>
           </div>
         </div>
       </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-space-md mt-space-xs">
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-space-md mt-space-xs">
         <button
           type="button"
           class="flex items-center justify-between p-space-md rounded-2xl bg-surface-container hover:bg-surface-container-high transition-all group shadow-sm border border-hairline text-left"
@@ -523,6 +630,25 @@ const latencyCaption = computed(() => {
           </div>
           <div class="flex items-center gap-1 text-on-surface-variant group-hover:text-primary transition-colors">
             <span class="text-caption-1 font-caption-1 font-medium">{{ t('dash.ctaSettingsGo') }}</span>
+            <Icon name="chevron-right" class="text-[18px]" />
+          </div>
+        </button>
+
+        <button
+          type="button"
+          class="flex items-center justify-between p-space-md rounded-2xl bg-surface-container hover:bg-surface-container-high transition-all group shadow-sm border border-hairline text-left"
+          @click="router.push({ name: 'local-rules' })"
+        >
+          <div class="flex items-center gap-space-md">
+            <div class="w-10 h-10 rounded-xl bg-tertiary/10 flex items-center justify-center text-tertiary group-hover:bg-tertiary group-hover:text-on-tertiary transition-all">
+              <Icon name="rule" class="text-[22px]" />
+            </div>
+            <div class="flex flex-col">
+              <span class="text-headline font-headline text-on-surface">{{ t('dash.ctaRules') }}</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-1 text-on-surface-variant group-hover:text-tertiary transition-colors">
+            <span class="text-caption-1 font-caption-1 font-medium">{{ t('dash.ctaRulesGo') }}</span>
             <Icon name="chevron-right" class="text-[18px]" />
           </div>
         </button>

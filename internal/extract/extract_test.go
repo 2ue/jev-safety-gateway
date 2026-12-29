@@ -313,10 +313,10 @@ func TestOutput(t *testing.T) {
 			check:    true,
 		},
 		{
-			name:     "empty SSE stream is not checkable",
-			ct:       "text/event-stream",
-			body:     "data: [DONE]\n",
-			check:    false,
+			name:  "empty SSE stream is not checkable",
+			ct:    "text/event-stream",
+			body:  "data: [DONE]\n",
+			check: false,
 		},
 	}
 
@@ -336,8 +336,11 @@ func TestOutput(t *testing.T) {
 func TestClampIsRuneSafe(t *testing.T) {
 	s := strings.Repeat("安", 10) // 3 bytes per rune
 	got := Clamp(s, 10)
-	if len(got) > 10 {
-		t.Errorf("Clamp returned %d bytes, want <= 10", len(got))
+	if n := len([]rune(got)); n > 10 {
+		t.Errorf("Clamp returned %d runes, want <= 10", n)
+	}
+	if len(got) != 30 {
+		t.Errorf("Clamp returned %d bytes, want 30 (10 three-byte runes)", len(got))
 	}
 	if strings.ContainsRune(got, '�') {
 		t.Error("Clamp split a multi-byte rune")

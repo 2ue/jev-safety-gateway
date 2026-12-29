@@ -26,7 +26,7 @@ import type { ASNBucket, BanEntry, GeoBucket, IPRule, IPStat, IpStatsResponse } 
  *
  * 封禁规则池（手动 / CIDR / 永久封禁 + 白名单）来自 GET/POST/DELETE /api/ip-rules，
  * 与实时 abuse 封禁互补、持久化于 SQLite；白名单优先于封禁但不豁免内容检定。
- * 地理 / 区域分布与 ASN 映射为可选的 GeoIP 归属：配置了本地数据库（JEV_GEOIP_*_DB）时
+ * 地理 / 区域分布与 ASN 映射为可选的 GeoIP 归属：配置了本地数据库（SAFETY_GEOIP_*_DB）时
  * 出排行榜与行内国旗，未配置则保持 NotConnected 占位。全部在管理口查询期离线聚合，
  * 不触及代理热路径。本页只呈现有来源的数字。
  */
@@ -127,7 +127,7 @@ const asnEnabled = computed(() => summary.value?.asn_enabled ?? false)
 const geoBuckets = computed<GeoBucket[]>(() => summary.value?.geo ?? [])
 const asnBuckets = computed<ASNBucket[]>(() => summary.value?.asn ?? [])
 /**
- * 本网关部署坐标（运维声明的 JEV_GATEWAY_LAT / JEV_GATEWAY_LON）；未声明时为 undefined，
+ * 本网关部署坐标（运维声明的 SAFETY_GATEWAY_LAT / SAFETY_GATEWAY_LON）；未声明时为 undefined，
  * 来源图据此不出中心节点与弧线。该字段与 geo_enabled 独立：它描述「服务在哪跑」，
  * 而不是「客户端来自哪」。
  */
@@ -220,12 +220,14 @@ function csvCell(v: string | number): string {
 }
 function exportCsv(): void {
   if (!items.value.length) return
-  const header = ['ip', 'level', 'danger', 'total', 'allowed', 'blocked', 'skipped', 'errors', 'scored', 'avg_score', 'min_score', 'first_seen', 'last_seen', 'last_reason']
+  const header = ['ip', 'level', 'danger', 'total', 'allowed', 'blocked', 'skipped', 'errors', 'risk_suspicious', 'risk_risky', 'risk_unavailable', 'local_blocked', 'model_blocked', 'scored', 'avg_score', 'min_score', 'first_seen', 'last_seen', 'last_reason']
   const lines = [header.join(',')]
   for (const it of items.value) {
     lines.push([
       it.ip, it.level, it.danger.toFixed(4),
-      it.total, it.allowed, it.blocked, it.skipped, it.errors, it.scored,
+      it.total, it.allowed, it.blocked, it.skipped, it.errors,
+      it.risk_suspicious, it.risk_risky, it.risk_unavailable, it.local_blocked, it.model_blocked,
+      it.scored,
       it.avg_score ?? '', it.min_score ?? '',
       new Date(it.first_seen).toISOString(), new Date(it.last_seen).toISOString(),
       (it.last_reason || '').replace(/[\r\n]+/g, ' '),
@@ -466,7 +468,7 @@ function ruleExpiryMs(rule: IPRule): number | null {
         </div>
 
         <div class="overflow-auto">
-          <table class="w-full min-w-[48rem] text-left border-collapse">
+          <table class="w-full min-w-[56rem] text-left border-collapse">
             <thead class="sticky top-0 z-10 bg-surface-container-high">
               <tr class="text-caption-2 font-caption-2 text-on-surface-variant">
                 <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('ipa.col.ip') }}</th>
@@ -497,6 +499,12 @@ function ruleExpiryMs(rule: IPRule): number | null {
                 <td class="px-space-sm py-2.5 whitespace-nowrap">
                   <span class="text-headline font-headline text-on-surface mono">{{ num(it.total) }}</span>
                   <span class="block text-caption-2 font-caption-2 text-outline">{{ t('ipa.freqSub', { scored: num(it.scored), blocked: num(it.blocked) }) }}</span>
+                  <span class="block text-caption-2 font-caption-2 text-on-surface-variant">
+                    {{ t('ipa.riskBreakdown', { suspicious: num(it.risk_suspicious), risky: num(it.risk_risky), unavailable: num(it.risk_unavailable) }) }}
+                  </span>
+                  <span class="block text-caption-2 font-caption-2 text-on-surface-variant">
+                    {{ t('ipa.blockBreakdown', { local: num(it.local_blocked), model: num(it.model_blocked) }) }}
+                  </span>
                 </td>
                 <td class="px-space-sm py-2.5">
                   <span class="text-caption-1 font-caption-1 text-on-surface-variant line-clamp-2 break-all">{{ it.last_reason || '-' }}</span>

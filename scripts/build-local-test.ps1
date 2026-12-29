@@ -5,10 +5,10 @@
 
 .DESCRIPTION
     一条命令完成：环境预检 → 前端构建（npm） → 后端构建（go） → 组装测试包 → 压缩 zip。
-    默认输出到 out\jev-safety-gateway\，并生成带日期与短提交号的 zip。
+    默认输出到 out\safety-gateway\，并生成带日期与短提交号的 zip。
 
 .PARAMETER OutputDir
-    测试包输出目录，默认 out\jev-safety-gateway（必须位于仓库目录内）。
+    测试包输出目录，默认 out\safety-gateway（必须位于仓库目录内）。
 
 .PARAMETER SkipFrontend
     跳过前端构建，只构建后端。
@@ -31,7 +31,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$OutputDir = 'out\jev-safety-gateway',
+    [string]$OutputDir = 'out\safety-gateway',
     [switch]$SkipFrontend,
     [switch]$SkipBackend,
     [switch]$Offline,
@@ -53,7 +53,7 @@ function Stop-WithError { param([string]$Message) Write-Host "错误：$Message"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $webDir = Join-Path $repoRoot 'web'
-$exeName = 'jev-safety-gateway.exe'
+$exeName = 'safety-gateway.exe'
 
 $repoRootFull = [System.IO.Path]::GetFullPath($repoRoot)
 $pkgDir = if ([System.IO.Path]::IsPathRooted($OutputDir)) {
@@ -164,7 +164,7 @@ if (-not $SkipBackend) {
     try {
         # -s -w 去掉符号表；-X 注入上面的构建标识。
         $ldflags = "-s -w -X main.version=$version -X main.commit=$buildCommit -X main.buildTime=$buildTimeISO"
-        $goArgs = @('build', '-trimpath', "-ldflags=$ldflags", '-o', $exePath, './cmd/jev-safety-gateway')
+        $goArgs = @('build', '-trimpath', "-ldflags=$ldflags", '-o', $exePath, './cmd/safety-gateway')
         & go @goArgs
         if ($LASTEXITCODE -ne 0) {
             Stop-WithError "go build 失败（退出码 $LASTEXITCODE）。依赖未就绪时可先执行 go mod tidy。"
@@ -201,19 +201,17 @@ if ($KeepEnv -and $envExists) {
 } else {
     Set-Content -LiteralPath $envTarget -Encoding UTF8 -Value @(
         '# 首次启动的一次性初始化变量',
-        'JEV_UPSTREAM_URL=',
-        'JEV_BASE_URL=',
-        'JEV_API_KEY=',
-        'JEV_ADMIN_PASSWORD='
+        'SAFETY_UPSTREAM_URL=',
+        'SAFETY_ADMIN_PASSWORD='
     )
     Write-Notice '未找到 .env.example，已生成空白 .env 模板。'
 }
 
 # template-*.ps1 / template-README.txt 是测试包内脚本的模板：复制进测试包并去掉 template- 前缀。
-# 它们必须和 jev-safety-gateway.exe 同目录才能运行，在仓库里直接跑没有意义。
+# 它们必须和 safety-gateway.exe 同目录才能运行，在仓库里直接跑没有意义。
 $packageTemplates = @(
-    @{ Source = (Join-Path $PSScriptRoot 'template-start-jev-safety-gateway.ps1'); Target = 'start-jev-safety-gateway.ps1' }
-    @{ Source = (Join-Path $PSScriptRoot 'template-stop-jev-safety-gateway.ps1'); Target = 'stop-jev-safety-gateway.ps1' }
+    @{ Source = (Join-Path $PSScriptRoot 'template-start-safety-gateway.ps1'); Target = 'start-safety-gateway.ps1' }
+    @{ Source = (Join-Path $PSScriptRoot 'template-stop-safety-gateway.ps1'); Target = 'stop-safety-gateway.ps1' }
     @{ Source = (Join-Path $PSScriptRoot 'template-README.txt'); Target = 'README.txt' }
 )
 foreach ($template in $packageTemplates) {
@@ -247,7 +245,7 @@ Set-Content -LiteralPath (Join-Path $pkgDir 'README.txt') -Value $readmeText -En
 $zipPath = $null
 if (-not $NoZip) {
     $dateTag = Get-Date -Format 'yyyyMMdd'
-    $zipPath = Join-Path $outRoot "jev-safety-gateway-$dateTag-$commit.zip"
+    $zipPath = Join-Path $outRoot "safety-gateway-$dateTag-$commit.zip"
     if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
     Write-Step "压缩测试包：$zipPath"
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -259,9 +257,9 @@ Write-Host '打包完成。' -ForegroundColor Green
 Write-Host "  测试包目录：$pkgDir"
 if ($zipPath) { Write-Host "  压缩包：    $zipPath" }
 Write-Host ''
-Write-Host '本机启动（脚本必须和 jev-safety-gateway.exe 同目录，即测试包目录）：'
-Write-Host "  $pkgDir\start-jev-safety-gateway.ps1"
+Write-Host '本机启动（脚本必须和 safety-gateway.exe 同目录，即测试包目录）：'
+Write-Host "  $pkgDir\start-safety-gateway.ps1"
 Write-Host '构建并直接启动（会自动停掉包内旧进程，并保留已有 .env）：'
 Write-Host '  .\scripts\start-local-test.ps1'
-Write-Host '在测试机上：解压 → 填写 .env → 运行 .\start-jev-safety-gateway.ps1，浏览器打开 http://127.0.0.1:8081'
+Write-Host '在测试机上：解压 → 填写 .env → 运行 .\start-safety-gateway.ps1，浏览器打开 http://127.0.0.1:8081'
 exit 0

@@ -79,23 +79,23 @@ jobs:
           set -eux
           CGO_ENABLED=0 go build -trimpath \
             -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildTime=${BUILD_TIME}" \
-            -o "dist/jev-safety-gateway${{ matrix.ext }}" ./cmd/jev-safety-gateway
+            -o "dist/safety-gateway${{ matrix.ext }}" ./cmd/safety-gateway
 
       - name: Package
         env:
           VERSION: ${{ needs.identity.outputs.version }}
         run: |
           set -eux
-          pkg="jev-safety-gateway-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}"
+          pkg="safety-gateway-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}"
           mkdir -p "dist/${pkg}"
-          mv "dist/jev-safety-gateway${{ matrix.ext }}" "dist/${pkg}/"
+          mv "dist/safety-gateway${{ matrix.ext }}" "dist/${pkg}/"
 
           # Ship the deployment doc inside the archive so the upgrade and backup notes
           # travel with the binary instead of having to be looked up in the repo.
           cp docs/deployment.md "dist/${pkg}/" 2>/dev/null || true
 
           if [ "${{ matrix.goos }}" = linux ]; then
-            cp deploy/systemd/jev-safety-gateway.service "dist/${pkg}/"
+            cp deploy/systemd/safety-gateway.service "dist/${pkg}/"
             cp deploy/systemd/env.example "dist/${pkg}/"
             cp deploy/linux/install.sh "dist/${pkg}/"
             chmod +x "dist/${pkg}/install.sh"

@@ -2,7 +2,7 @@ package config
 
 // Persisted IP access rules: manual bans (temporary or permanent), CIDR blocks,
 // and allowlist entries. This is the durable counterpart to the in-memory abuse
-// tracker (internal/abuse). The proxy consults both before calling JEV; an allow
+// tracker (internal/abuse). The proxy consults both before calling review; an allow
 // rule wins over every ban (persisted or automatic). Matching runs on the hot
 // request path, so parsed rules are cached in memory (guarded by Store.mu, like
 // the settings cache) and refreshed on every mutation.
@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	// IPRuleBlock rejects matching requests with 429 before any JEV call.
+	// IPRuleBlock rejects matching requests with 429 before any review call.
 	IPRuleBlock = "block"
 	// IPRuleAllow exempts matching IPs from all IP-based bans (persisted and
 	// abuse) and from abuse strike accrual — but not from content filtering.

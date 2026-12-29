@@ -1,31 +1,36 @@
 // Package admin serves the configuration API and the embedded web UI.
-// Everything under /api/ requires a bearer token obtained from POST /api/login.
+// Everything under /api/ requires a bearer token obtained from POST /api/login,
+// except the login/setup/version endpoints.
 package admin
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
+	"os"
 	"path"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"jev-safety-gateway/internal/config"
-	"jev-safety-gateway/internal/logx"
+	"safety-gateway/internal/config"
+	"safety-gateway/internal/extract"
+	"safety-gateway/internal/localrules"
+	"safety-gateway/internal/logx"
+	"safety-gateway/internal/review"
 )
 
 // Info is the console's self-description, served by GET /api/version.
-//
-// The addresses are filled in by internal/server once the listeners are
-// actually bound, which is why this is handed around as a pointer: the console
-// should report the endpoints that came up, not the strings that were
-// configured.
 type Info struct {
 	Version string
 	Commit  string
@@ -36,69 +41,113 @@ type Info struct {
 	AdminAddr string
 }
 
-// BanSnapshot is the read-only view of the live temporary-ban state the IP
-// analytics page needs. *abuse.Tracker satisfies it, so admin can report current
-// bans without importing (or coupling to) the abuse package. A nil BanSnapshot
-// (as in tests, or if wiring is ever omitted) simply yields no bans.
+// BanSnapshot is the read-only view of the live temporary-ban state.
 type BanSnapshot interface {
 	Snapshot(now time.Time) map[string]time.Time
 }
 
 // Handler is the admin HTTP handler (API + static UI).
 type Handler struct {
-	store *config.Store
-	sess  *sessions
-	ui    http.Handler
-	mux   *http.ServeMux
-	info  *Info
-	bans  BanSnapshot
-	geo   config.GeoResolver
+	store        *config.Store
+	sess         *sessions
+	exportTokens *exportTokens
+	limiter      *loginLimiter
+	ui           http.Handler
+	mux          *http.ServeMux
+	info         *Info
+	bans         BanSnapshot
+	geo          config.GeoResolver
+	reviewer     *review.Service
+	auditStats   func() (dropped int64, queueLen, queueCap int)
+	csp          string
 }
 
-// New builds the admin handler. webFS should contain index.html at its root.
-// info may be nil, in which case /api/version reports the running Go version
-// and zero addresses rather than failing. bans may be nil (no live bans shown).
-// geo may be nil (no GeoIP configured), in which case the IP analytics geo/ASN
-// panels report themselves as not connected.
-func New(store *config.Store, webFS fs.FS, info *Info, bans BanSnapshot, geo config.GeoResolver) *Handler {
+// SetAuditStats wires the async audit queue snapshot provider.
+func (h *Handler) SetAuditStats(fn func() (dropped int64, queueLen, queueCap int)) {
+	h.auditStats = fn
+}
+
+// New builds the admin handler. reviewer may be nil in tests; channel health
+// and test endpoints then report unavailable.
+func New(store *config.Store, webFS fs.FS, info *Info, bans BanSnapshot, geo config.GeoResolver, reviewer *review.Service) *Handler {
 	h := &Handler{
-		store: store,
-		sess:  newSessions(12 * time.Hour),
-		ui:    spaFileServer(webFS),
-		info:  info,
-		bans:  bans,
-		geo:   geo,
+		store:        store,
+		sess:         newSessions(sessionTTL),
+		exportTokens: newExportTokens(),
+		limiter:      newLoginLimiter(),
+		ui:           spaFileServer(webFS),
+		info:         info,
+		bans:         bans,
+		geo:          geo,
+		reviewer:     reviewer,
+		csp:          cspFor(webFS),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/login", h.login)
 	mux.HandleFunc("/api/logout", h.auth(h.logout))
 	mux.HandleFunc("/api/state", h.auth(h.getState))
 	mux.HandleFunc("/api/settings", h.auth(h.settings))
-	mux.HandleFunc("/api/keys", h.auth(h.keys))
-	mux.HandleFunc("/api/keys/", h.auth(h.keyItem))
+	mux.HandleFunc("/api/review-channels", h.auth(h.reviewChannels))
+	mux.HandleFunc("/api/review-channels/", h.auth(h.reviewChannelItem))
+	mux.HandleFunc("/api/local-rules", h.auth(h.localRules))
+	mux.HandleFunc("/api/local-rules/templates", h.auth(h.localRulesTemplates))
+	mux.HandleFunc("/api/local-rules/preview", h.auth(h.localRulesPreview))
+	mux.HandleFunc("/api/local-rules/import", h.auth(h.localRulesImport))
+	mux.HandleFunc("/api/local-rules/export", h.auth(h.localRulesExport))
+	mux.HandleFunc("/api/local-rules/batch-create", h.auth(h.localRulesBatchCreate))
+	mux.HandleFunc("/api/local-rules/batch-update", h.auth(h.localRulesBatchUpdate))
+	mux.HandleFunc("/api/local-rules/batch-delete", h.auth(h.localRulesBatchDelete))
+	mux.HandleFunc("/api/local-rules/", h.auth(h.localRuleItem))
 	mux.HandleFunc("/api/ip-rules", h.auth(h.ipRules))
 	mux.HandleFunc("/api/ip-rules/", h.auth(h.ipRuleItem))
 	mux.HandleFunc("/api/logs", h.auth(h.logs))
 	mux.HandleFunc("/api/logs/models", h.auth(h.logModels))
-	// Exact pattern, and /api/logs/models is registered above it; net/http's
-	// ServeMux prefers the longer literal match, so neither shadows the other.
-	mux.HandleFunc("/api/logs/export", h.authQuery(h.logsExport))
+	mux.HandleFunc("/api/logs/facets", h.auth(h.logFacets))
+	mux.HandleFunc("/api/logs/export-token", h.auth(h.logsExportToken))
+	mux.HandleFunc("/api/logs/export", h.authExport(h.logsExport))
 	mux.HandleFunc("/api/stats", h.auth(h.stats))
 	mux.HandleFunc("/api/stats/latency", h.auth(h.latency))
 	mux.HandleFunc("/api/stats/ip", h.auth(h.ipStats))
 	mux.HandleFunc("/api/setup-status", h.setupStatus)
 	mux.HandleFunc("/api/setup", h.setup)
-	// Deliberately not wrapped in h.auth: the login screen renders the build
-	// identity and the daemon address before any token exists. Nothing here is
-	// derived from the audit log — keep it that way, and keep latency (which is)
-	// behind auth under /api/stats/latency.
 	mux.HandleFunc("/api/version", h.version)
 	mux.Handle("/", h.ui)
 	h.mux = mux
 	return h
 }
 
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.ServeHTTP(w, r) }
+var inlineScriptRe = regexp.MustCompile(`(?is)<script([^>]*)>([\s\S]*?)</script>`)
+
+// cspFor builds the admin CSP. Inline scripts in the SPA shell (the first-paint
+// theme/locale bootstrap) are allowed by exact SHA-256 hash rather than
+// "unsafe-inline".
+func cspFor(webFS fs.FS) string {
+	scriptSrc := "'self'"
+	if webFS != nil {
+		if body, err := fs.ReadFile(webFS, "index.html"); err == nil {
+			for _, m := range inlineScriptRe.FindAllSubmatch(body, -1) {
+				if strings.Contains(strings.ToLower(string(m[1])), "src=") {
+					continue
+				}
+				sum := sha256.Sum256(m[2])
+				scriptSrc += " 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+			}
+		}
+	}
+	return "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src " + scriptSrc + "; connect-src 'self'"
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", h.csp)
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	}
+	h.mux.ServeHTTP(w, r)
+}
 
 // --- middleware ---
 
@@ -112,24 +161,22 @@ func (h *Handler) auth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// authQuery is auth with the export's query-token fallback (see bearerQuery).
-func (h *Handler) authQuery(next http.HandlerFunc) http.HandlerFunc {
+func (h *Handler) authExport(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !h.sess.valid(bearerQuery(r)) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		if h.sess.valid(bearer(r)) {
+			next(w, r)
 			return
 		}
-		next(w, r)
+		if h.exportTokens.consume(r.URL.Query().Get("token"), time.Now()) {
+			next(w, r)
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 	}
 }
 
 // --- version (public) ---
 
-// version reports the build identity and the bound listen addresses. It is the
-// one /api/ route that answers without a token, because the login screen shows
-// the build badge and the daemon address before anyone has logged in. The
-// payload is limited to facts the caller can already observe; anything derived
-// from the audit log stays behind auth.
 func (h *Handler) version(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
@@ -151,24 +198,43 @@ func (h *Handler) version(w http.ResponseWriter, r *http.Request) {
 
 // --- setup / login ---
 
-// setupStatus reports whether an admin password has been set yet.
 func (h *Handler) setupStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]bool{"needs_setup": h.store.AdminHash() == ""})
+	writeJSON(w, http.StatusOK, map[string]bool{
+		"needs_setup":          h.store.AdminHash() == "",
+		"setup_token_required": os.Getenv("SAFETY_SETUP_TOKEN") != "",
+	})
 }
 
-// setup sets the initial admin password (only allowed when none exists).
 func (h *Handler) setup(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
 		return
 	}
-	if h.store.AdminHash() != "" {
-		writeJSON(w, http.StatusConflict, errBody("already initialized"))
+	ip := remoteHost(r)
+	now := time.Now()
+	if ok, wait := h.limiter.allow(ip, now); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		writeJSON(w, http.StatusTooManyRequests, errBody("too many attempts"))
 		return
 	}
-	var in struct{ Password string `json:"password"` }
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || len(in.Password) < 6 {
-		writeJSON(w, http.StatusBadRequest, errBody("password must be at least 6 characters"))
+	var in struct {
+		Password   string `json:"password"`
+		SetupToken string `json:"setup_token"`
+	}
+	if !decodeJSON(w, r, &in) {
+		h.limiter.fail(ip, now)
+		return
+	}
+	if want := os.Getenv("SAFETY_SETUP_TOKEN"); want != "" {
+		if in.SetupToken != want && r.Header.Get("X-Setup-Token") != want {
+			h.limiter.fail(ip, now)
+			writeJSON(w, http.StatusForbidden, errBody("invalid setup token"))
+			return
+		}
+	}
+	if len(in.Password) < 8 {
+		h.limiter.fail(ip, now)
+		writeJSON(w, http.StatusBadRequest, errBody("password must be at least 8 characters"))
 		return
 	}
 	hash, err := hashPassword(in.Password)
@@ -176,10 +242,16 @@ func (h *Handler) setup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, errBody("hash failed"))
 		return
 	}
-	if err := h.store.SetAdminHash(hash); err != nil {
+	ok, err := h.store.SetAdminHashIfEmpty(hash)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, errBody("save failed"))
 		return
 	}
+	if !ok {
+		writeJSON(w, http.StatusConflict, errBody("already initialized"))
+		return
+	}
+	h.limiter.success(ip)
 	writeJSON(w, http.StatusOK, map[string]string{"token": h.sess.create()})
 }
 
@@ -188,9 +260,18 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
 		return
 	}
-	var in struct{ Password string `json:"password"` }
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, errBody("bad request"))
+	ip := remoteHost(r)
+	now := time.Now()
+	if ok, wait := h.limiter.allow(ip, now); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		writeJSON(w, http.StatusTooManyRequests, errBody("too many attempts"))
+		return
+	}
+	var in struct {
+		Password string `json:"password"`
+	}
+	if !decodeJSON(w, r, &in) {
+		h.limiter.fail(ip, now)
 		return
 	}
 	hash := h.store.AdminHash()
@@ -199,9 +280,11 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !checkPassword(hash, in.Password) {
+		h.limiter.fail(ip, now)
 		writeJSON(w, http.StatusUnauthorized, errBody("invalid password"))
 		return
 	}
+	h.limiter.success(ip)
 	writeJSON(w, http.StatusOK, map[string]string{"token": h.sess.create()})
 }
 
@@ -210,19 +293,55 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// --- state (settings + keys + stats snapshot) ---
+// --- state ---
+
+type channelView struct {
+	config.ReviewChannel
+	Health *review.ChannelHealth `json:"health,omitempty"`
+}
+
+func (h *Handler) channelViews() []channelView {
+	chs := h.store.ReviewChannels()
+	health := map[string]review.ChannelHealth{}
+	if h.reviewer != nil {
+		for _, hh := range h.reviewer.Health() {
+			health[hh.ChannelID] = hh
+		}
+	}
+	out := make([]channelView, 0, len(chs))
+	for _, ch := range chs {
+		v := channelView{ReviewChannel: ch.Masked()}
+		if hh, ok := health[ch.ID]; ok {
+			copy := hh
+			v.Health = &copy
+		}
+		out = append(out, v)
+	}
+	return out
+}
 
 func (h *Handler) getState(w http.ResponseWriter, r *http.Request) {
-	keys, err := h.store.ListKeys(false)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, errBody(err.Error()))
-		return
-	}
 	st, _ := h.store.StatsSince(time.Now().Add(-24 * time.Hour))
+	health := []review.ChannelHealth{}
+	if h.reviewer != nil {
+		health = h.reviewer.Health()
+	}
+	var dropped int64
+	var queueLen, queueCap int
+	if h.auditStats != nil {
+		dropped, queueLen, queueCap = h.auditStats()
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"settings": h.store.Settings(),
-		"keys":     keys,
-		"stats24h": st,
+		"settings":          h.store.Settings(),
+		"channels":          h.channelViews(),
+		"local_rules_count": len(h.store.LocalRules()),
+		"stats24h":          st,
+		"review_health":     health,
+		"audit": map[string]interface{}{
+			"dropped":   dropped,
+			"queue_len": queueLen,
+			"queue_cap": queueCap,
+		},
 	})
 }
 
@@ -233,95 +352,621 @@ func (h *Handler) settings(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, h.store.Settings())
 	case http.MethodPut, http.MethodPost:
-		var in config.Settings
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			writeJSON(w, http.StatusBadRequest, errBody("bad request"))
+		var patch map[string]json.RawMessage
+		if !decodeJSON(w, r, &patch) {
 			return
 		}
-		if err := h.store.UpdateSettings(in); err != nil {
+		next, err := h.store.PatchSettings(patch)
+		if err != nil {
 			writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
 			return
 		}
-		writeJSON(w, http.StatusOK, h.store.Settings())
+		writeJSON(w, http.StatusOK, next)
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
 	}
 }
 
-// --- keys ---
+// --- review channels ---
 
-func (h *Handler) keys(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) reviewChannels(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		keys, err := h.store.ListKeys(false)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, errBody(err.Error()))
-			return
-		}
-		writeJSON(w, http.StatusOK, keys)
+		writeJSON(w, http.StatusOK, map[string]interface{}{"items": h.channelViews()})
 	case http.MethodPost:
-		var in struct {
-			Label string `json:"label"`
-			Key   string `json:"key"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			writeJSON(w, http.StatusBadRequest, errBody("bad request"))
+		ch, ok := decodeChannelInput(w, r)
+		if !ok {
 			return
 		}
-		id, err := h.store.AddKey(strings.TrimSpace(in.Label), strings.TrimSpace(in.Key))
+		if err := review.ValidateChannelWithMaxKeys(ch, h.store.Settings().ReviewChannelMaxAPIKeys); err != nil {
+			writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
+			return
+		}
+		saved, err := h.store.UpsertReviewChannel(ch)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]int64{"id": id})
+		writeJSON(w, http.StatusOK, h.channelView(saved))
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
 	}
 }
 
-// keyItem handles /api/keys/{id} and /api/keys/{id}/enable|disable.
-func (h *Handler) keyItem(w http.ResponseWriter, r *http.Request) {
-	rest := strings.TrimPrefix(r.URL.Path, "/api/keys/")
+func (h *Handler) channelView(ch config.ReviewChannel) channelView {
+	v := channelView{ReviewChannel: ch.Masked()}
+	if h.reviewer != nil {
+		if hh, ok := h.reviewer.ChannelHealthFor(ch.ID); ok {
+			v.Health = &hh
+		}
+	}
+	return v
+}
+
+func (h *Handler) reviewChannelItem(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/review-channels/")
 	parts := strings.Split(rest, "/")
-	id, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil {
+	id := parts[0]
+	if id == "" {
 		writeJSON(w, http.StatusBadRequest, errBody("invalid id"))
 		return
 	}
-
-	// Action sub-path: enable / disable.
-	if len(parts) == 2 {
-		switch parts[1] {
-		case "enable":
-			_ = h.store.SetKeyEnabled(id, true)
-		case "disable":
-			_ = h.store.SetKeyEnabled(id, false)
-		default:
-			writeJSON(w, http.StatusNotFound, errBody("unknown action"))
+	if len(parts) == 2 && parts[1] == "test" {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		ch, ok := h.store.GetReviewChannel(id)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, errBody("channel not found"))
+			return
+		}
+		if h.reviewer == nil {
+			writeJSON(w, http.StatusServiceUnavailable, errBody("review service unavailable"))
+			return
+		}
+		res, err := h.reviewer.TestChannel(r.Context(), ch)
+		resp := map[string]interface{}{
+			"ok":         err == nil,
+			"status":     200,
+			"risk_level": string(res.RiskLevel),
+			"latency_ms": res.LatencyMS,
+			"error_code": "",
+			"message":    "ok",
+		}
+		if err != nil {
+			resp["ok"] = false
+			resp["status"] = review.ErrorHTTPStatus(err)
+			resp["error_code"] = review.ErrorCode(err)
+			if pe, ok := review.AsProviderError(err); ok {
+				resp["message"] = pe.Error()
+			} else {
+				resp["message"] = "channel test failed"
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-
-	if r.Method == http.MethodDelete {
-		if err := h.store.DeleteKey(id); err != nil {
+	if len(parts) != 1 {
+		writeJSON(w, http.StatusNotFound, errBody("not found"))
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		ch, ok := h.store.GetReviewChannel(id)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, errBody("channel not found"))
+			return
+		}
+		writeJSON(w, http.StatusOK, h.channelView(ch))
+	case http.MethodPut:
+		ch, ok := decodeChannelInput(w, r)
+		if !ok {
+			return
+		}
+		ch.ID = id
+		if err := review.ValidateChannelWithMaxKeys(ch, h.store.Settings().ReviewChannelMaxAPIKeys); err != nil {
+			writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
+			return
+		}
+		saved, err := h.store.UpsertReviewChannel(ch)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
+			return
+		}
+		writeJSON(w, http.StatusOK, h.channelView(saved))
+	case http.MethodDelete:
+		if err := h.store.DeleteReviewChannel(id); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeJSON(w, http.StatusNotFound, errBody("channel not found"))
+				return
+			}
 			writeJSON(w, http.StatusInternalServerError, errBody(err.Error()))
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-		return
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
 	}
-	writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
 }
 
-// --- ip rules (persisted bans / allowlist) ---
+func decodeChannelInput(w http.ResponseWriter, r *http.Request) (config.ReviewChannel, bool) {
+	var raw map[string]json.RawMessage
+	if !decodeJSON(w, r, &raw) {
+		return config.ReviewChannel{}, false
+	}
+	b, _ := json.Marshal(raw)
+	var ch config.ReviewChannel
+	if err := json.Unmarshal(b, &ch); err != nil {
+		writeJSON(w, http.StatusBadRequest, errBody("bad request"))
+		return config.ReviewChannel{}, false
+	}
+	if _, ok := raw["enabled"]; !ok {
+		ch.Enabled = true
+	}
+	return ch, true
+}
 
-// ipRules lists persisted IP access rules (GET) and creates one (POST). These
-// are the durable counterpart to the automatic abuse bans that /api/stats/ip
-// reports; the proxy consults both before calling JEV, and an allow rule wins
-// over any ban. Mutations are audit-logged via logx — the console has a single
-// admin identity, so the actor is implicit. Loopback+bearer already gate it.
+// --- local rules ---
+
+func (h *Handler) localRules(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]interface{}{"items": h.store.LocalRules()})
+	case http.MethodPost:
+		in, ok := decodeLocalRuleInput(w, r)
+		if !ok {
+			return
+		}
+		if err := h.validateLocalRule(in); err != nil {
+			writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
+			return
+		}
+		saved, err := h.store.UpsertLocalRule(in)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
+			return
+		}
+		writeJSON(w, http.StatusOK, saved)
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
+	}
+}
+
+func (h *Handler) localRuleItem(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/api/local-rules/")
+	if id == "" || strings.Contains(id, "/") {
+		writeJSON(w, http.StatusNotFound, errBody("not found"))
+		return
+	}
+	switch r.Method {
+	case http.MethodPut:
+		in, ok := decodeLocalRuleInput(w, r)
+		if !ok {
+			return
+		}
+		in.ID = id
+		if err := h.validateLocalRule(in); err != nil {
+			writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
+			return
+		}
+		saved, err := h.store.UpsertLocalRule(in)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
+			return
+		}
+		writeJSON(w, http.StatusOK, saved)
+	case http.MethodDelete:
+		if err := h.store.DeleteLocalRule(id); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeJSON(w, http.StatusNotFound, errBody("rule not found"))
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, errBody(err.Error()))
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
+	}
+}
+
+func (h *Handler) validateLocalRule(rule config.LocalRule) error {
+	return localrules.ValidateRuleWithLimits(rule, h.store.Settings().LocalRuleLimits())
+}
+
+func decodeLocalRuleInput(w http.ResponseWriter, r *http.Request) (config.LocalRule, bool) {
+	var raw json.RawMessage
+	if !decodeJSON(w, r, &raw) {
+		return config.LocalRule{}, false
+	}
+	rule, err := decodeLocalRuleRaw(raw)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errBody("bad request"))
+		return config.LocalRule{}, false
+	}
+	return rule, true
+}
+
+func decodeLocalRuleRaw(raw json.RawMessage) (config.LocalRule, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return config.LocalRule{}, err
+	}
+	b, _ := json.Marshal(fields)
+	var rule config.LocalRule
+	if err := json.Unmarshal(b, &rule); err != nil {
+		return config.LocalRule{}, err
+	}
+	if _, ok := fields["ignore_quoted"]; !ok {
+		rule.IgnoreQuoted = true
+	}
+	if _, ok := fields["ignore_negated"]; !ok {
+		rule.IgnoreNegated = true
+	}
+	if _, ok := fields["ignore_discussion"]; !ok {
+		rule.IgnoreDiscussion = true
+	}
+	return rule, nil
+}
+
+func (h *Handler) localRulesTemplates(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"items": localrules.Templates()})
+}
+
+func (h *Handler) localRulesPreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
+		return
+	}
+	var in struct {
+		Text   string   `json:"text"`
+		Body   string   `json:"body"`
+		Path   string   `json:"path"`
+		Scopes []string `json:"scopes"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if strings.TrimSpace(in.Text) == "" && strings.TrimSpace(in.Body) == "" {
+		writeJSON(w, http.StatusBadRequest, errBody("text or body is required"))
+		return
+	}
+	scopes := make([]review.Scope, 0, len(in.Scopes))
+	for _, s := range in.Scopes {
+		sc := review.Scope(s)
+		if review.ValidScope(sc) {
+			scopes = append(scopes, sc)
+		}
+	}
+	if len(scopes) == 0 {
+		scopes = []review.Scope{review.ScopeCurrentUser}
+	}
+	path := in.Path
+	if path == "" {
+		path = "/v1/chat/completions"
+	}
+	texts := map[review.Scope]string{}
+	set := h.store.Settings()
+	if strings.TrimSpace(in.Text) != "" {
+		for _, sc := range scopes {
+			texts[sc] = in.Text
+		}
+	} else {
+		ext := extract.ExtractScopesWithOptions(path, "application/json", []byte(in.Body), set.ExpandBase64, scopes, extract.ScopeOptions{
+			MaxFormFieldBytes:  set.MultipartMaxFieldKB << 10,
+			MaxExtractChars:    set.ExtractMaxChars,
+			ImageMaxCount:      set.ImageMaxCount,
+			ImageMaxBytes:      set.ImageMaxBytes,
+			ImageMaxTotalBytes: set.ImageMaxTotalBytes,
+		})
+		for _, sc := range scopes {
+			if t := ext.Raw[sc]; t != "" {
+				texts[sc] = t
+			}
+		}
+	}
+	rules, key := h.store.LocalRulesSnapshot()
+	engine := localrules.NewEngineWithKey(key, rules)
+	hits := engine.EvaluateWithOptions(texts, path, localrules.EvalOptions{
+		MaxScanChars:    set.LocalRulesMaxScanChars,
+		MaxHits:         set.LocalRulesMaxHits,
+		MaxContextChars: set.LocalRulesMaxContextChars,
+		MaxEvents:       set.LocalRulesMaxEvents,
+	})
+	blocked := false
+	risk := review.RiskNone
+	for _, hit := range hits {
+		if hit.Action == review.ActionBlock {
+			blocked = true
+		}
+		risk = review.MaxRisk(risk, hit.Risk)
+	}
+	truncated := len(hits) >= set.LocalRulesMaxHits
+	if hits == nil {
+		hits = []review.LocalRuleHit{}
+	}
+	note := ""
+	if len(hits) == 0 {
+		note = "no rule matched"
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"hits": hits, "blocked": blocked, "risk_level": string(risk), "truncated": truncated, "note": note,
+	})
+}
+
+func (h *Handler) localRulesImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
+		return
+	}
+	var raw json.RawMessage
+	if !decodeJSON(w, r, &raw) {
+		return
+	}
+	var rawRules []json.RawMessage
+	if err := json.Unmarshal(raw, &rawRules); err != nil {
+		var wrap struct {
+			Rules []json.RawMessage `json:"rules"`
+			Items []json.RawMessage `json:"items"`
+		}
+		if err2 := json.Unmarshal(raw, &wrap); err2 != nil || (wrap.Rules == nil && wrap.Items == nil) {
+			writeJSON(w, http.StatusBadRequest, errBody("expected an array of rules or {rules: [...]}"))
+			return
+		}
+		rawRules = wrap.Rules
+		if rawRules == nil {
+			rawRules = wrap.Items
+		}
+	}
+	rules := make([]config.LocalRule, 0, len(rawRules))
+	for _, rawRule := range rawRules {
+		rule, err := decodeLocalRuleRaw(rawRule)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errBody("bad rule: "+err.Error()))
+			return
+		}
+		if err := h.validateLocalRule(rule); err != nil {
+			writeJSON(w, http.StatusBadRequest, errBody("rule "+rule.ID+": "+err.Error()))
+			return
+		}
+		rules = append(rules, rule)
+	}
+	saved, err := h.store.ImportLocalRules(rules)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"items": saved})
+}
+
+func decodeRuleList(raw json.RawMessage) ([]json.RawMessage, error) {
+	var rawRules []json.RawMessage
+	if err := json.Unmarshal(raw, &rawRules); err == nil {
+		return rawRules, nil
+	}
+	var wrap struct {
+		Rules []json.RawMessage `json:"rules"`
+		Items []json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &wrap); err != nil || (wrap.Rules == nil && wrap.Items == nil) {
+		return nil, errors.New("expected an array of rules or {rules: [...]}")
+	}
+	if wrap.Rules != nil {
+		return wrap.Rules, nil
+	}
+	return wrap.Items, nil
+}
+
+func uniqueRuleIDs(ids []string, max int) ([]string, error) {
+	out := make([]string, 0, len(ids))
+	seen := map[string]bool{}
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return nil, errors.New("ids must not contain empty values")
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("ids is required")
+	}
+	if max <= 0 {
+		max = config.DefaultLocalRulesBatchMax
+	}
+	if len(out) > max {
+		return nil, fmt.Errorf("at most %d ids are allowed per batch", max)
+	}
+	return out, nil
+}
+
+func (h *Handler) localRulesBatchCreate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
+		return
+	}
+	var raw json.RawMessage
+	if !decodeJSON(w, r, &raw) {
+		return
+	}
+	rawRules, err := decodeRuleList(raw)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
+		return
+	}
+	if len(rawRules) == 0 {
+		writeJSON(w, http.StatusBadRequest, errBody("rules is required"))
+		return
+	}
+	batchMax := h.store.Settings().LocalRulesBatchMax
+	if len(rawRules) > batchMax {
+		writeJSON(w, http.StatusBadRequest, errBody(fmt.Sprintf("at most %d rules are allowed per batch", batchMax)))
+		return
+	}
+	existing := map[string]bool{}
+	for _, rule := range h.store.LocalRules() {
+		existing[rule.ID] = true
+	}
+	seen := map[string]bool{}
+	rules := make([]config.LocalRule, 0, len(rawRules))
+	for _, rawRule := range rawRules {
+		rule, err := decodeLocalRuleRaw(rawRule)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errBody("bad rule: "+err.Error()))
+			return
+		}
+		if err := h.validateLocalRule(rule); err != nil {
+			writeJSON(w, http.StatusBadRequest, errBody("rule "+rule.ID+": "+err.Error()))
+			return
+		}
+		if seen[rule.ID] {
+			writeJSON(w, http.StatusBadRequest, errBody("duplicate rule id in batch: "+rule.ID))
+			return
+		}
+		if existing[rule.ID] {
+			writeJSON(w, http.StatusConflict, errBody("rule "+rule.ID+" already exists"))
+			return
+		}
+		seen[rule.ID] = true
+		rules = append(rules, rule)
+	}
+	saved, err := h.store.BatchUpsertLocalRules(rules)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"items": saved})
+}
+
+var localRulePatchFields = map[string]bool{
+	"name": true, "category": true, "severity": true, "action": true, "risk_level": true,
+	"match_type": true, "scopes": true, "keyword_groups": true, "patterns": true,
+	"exclusions": true, "routes": true, "ignore_quoted": true, "ignore_negated": true,
+	"ignore_discussion": true, "window_chars": true, "min_chars": true, "min_matches": true,
+	"sort_order": true,
+}
+
+func (h *Handler) localRulesBatchUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
+		return
+	}
+	var in struct {
+		IDs   []string                   `json:"ids"`
+		Patch map[string]json.RawMessage `json:"patch"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	ids, err := uniqueRuleIDs(in.IDs, h.store.Settings().LocalRulesBatchMax)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
+		return
+	}
+	if len(in.Patch) == 0 {
+		writeJSON(w, http.StatusBadRequest, errBody("patch is required"))
+		return
+	}
+	for key := range in.Patch {
+		if key == "id" {
+			writeJSON(w, http.StatusBadRequest, errBody("id cannot be changed in batch update"))
+			return
+		}
+		if !localRulePatchFields[key] {
+			writeJSON(w, http.StatusBadRequest, errBody("unknown patch field: "+key))
+			return
+		}
+	}
+	rules := make([]config.LocalRule, 0, len(ids))
+	for _, id := range ids {
+		existing, ok := h.store.GetLocalRule(id)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, errBody("rule not found: "+id))
+			return
+		}
+		raw, err := json.Marshal(existing)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, errBody("encode rule failed"))
+			return
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			writeJSON(w, http.StatusInternalServerError, errBody("decode rule failed"))
+			return
+		}
+		for key, value := range in.Patch {
+			fields[key] = value
+		}
+		merged, err := json.Marshal(fields)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errBody("invalid patch"))
+			return
+		}
+		rule, err := decodeLocalRuleRaw(merged)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errBody("rule "+id+": "+err.Error()))
+			return
+		}
+		rule.ID = id
+		if err := h.validateLocalRule(rule); err != nil {
+			writeJSON(w, http.StatusBadRequest, errBody("rule "+id+": "+err.Error()))
+			return
+		}
+		rules = append(rules, rule)
+	}
+	saved, err := h.store.BatchUpsertLocalRules(rules)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"items": saved})
+}
+
+func (h *Handler) localRulesBatchDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
+		return
+	}
+	var in struct {
+		IDs []string `json:"ids"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	ids, err := uniqueRuleIDs(in.IDs, h.store.Settings().LocalRulesBatchMax)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
+		return
+	}
+	deleted, missing, err := h.store.BatchDeleteLocalRules(ids)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errBody(err.Error()))
+		return
+	}
+	if missing == nil {
+		missing = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"deleted": deleted, "missing": missing})
+}
+
+func (h *Handler) localRulesExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"items": h.store.LocalRules()})
+}
+
+// --- ip rules ---
+
 func (h *Handler) ipRules(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -342,12 +987,13 @@ func (h *Handler) ipRules(w http.ResponseWriter, r *http.Request) {
 			Permanent   bool   `json:"permanent"`
 			DurationSec int    `json:"duration_sec"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			writeJSON(w, http.StatusBadRequest, errBody("bad request"))
+		if !decodeJSON(w, r, &in) {
 			return
 		}
-		// A temporary block needs a positive duration; a permanent block and any
-		// allow rule carry no expiry.
+		if len([]rune(in.Reason)) > 500 {
+			writeJSON(w, http.StatusBadRequest, errBody("reason must be at most 500 characters"))
+			return
+		}
 		var expiresAt *time.Time
 		if in.Kind == config.IPRuleBlock && !in.Permanent {
 			if in.DurationSec <= 0 {
@@ -373,7 +1019,6 @@ func (h *Handler) ipRules(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// ipRuleItem handles DELETE /api/ip-rules/{id} (unban / remove allowlist entry).
 func (h *Handler) ipRuleItem(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
 		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
@@ -394,23 +1039,25 @@ func (h *Handler) ipRuleItem(w http.ResponseWriter, r *http.Request) {
 
 // --- logs & stats ---
 
-// logFilterFrom reads the audit filter set out of the query string. Shared by
-// the paged list, the model dropdown's scope is separate, and the CSV export so
-// all three agree on what a given set of query parameters means.
 func logFilterFrom(r *http.Request) config.LogFilter {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	since, _ := strconv.ParseInt(q.Get("since"), 10, 64)
 	return config.LogFilter{
-		Limit:    limit,
-		Offset:   offset,
-		Decision: q.Get("decision"),
-		Model:    strings.TrimSpace(q.Get("model")),
-		Path:     strings.TrimSpace(q.Get("path")),
-		IP:       strings.TrimSpace(q.Get("ip")),
-		Query:    strings.TrimSpace(q.Get("q")),
-		Since:    since,
+		Limit:     limit,
+		Offset:    offset,
+		Decision:  q.Get("decision"),
+		Source:    strings.TrimSpace(q.Get("source")),
+		ChannelID: strings.TrimSpace(q.Get("channel_id")),
+		RuleID:    strings.TrimSpace(q.Get("rule_id")),
+		RiskLevel: strings.TrimSpace(q.Get("risk_level")),
+		Category:  strings.TrimSpace(q.Get("category")),
+		Model:     strings.TrimSpace(q.Get("model")),
+		Path:      strings.TrimSpace(q.Get("path")),
+		IP:        strings.TrimSpace(q.Get("ip")),
+		Query:     strings.TrimSpace(q.Get("q")),
+		Since:     since,
 	}
 }
 
@@ -423,40 +1070,45 @@ func (h *Handler) logs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"items": entries, "total": total})
 }
 
-// exportMaxRows bounds one CSV export. The console's own window selector goes
-// up to 30 days; at a busy gateway that is far more rows than a spreadsheet can
-// open, so the export stops at the cap and says so in the file itself rather
-// than silently handing back a different period than the filters asked for.
+func (h *Handler) logFacets(w http.ResponseWriter, r *http.Request) {
+	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+	facets, err := h.store.LogFacets(since)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errBody(err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusOK, facets)
+}
+
+func (h *Handler) logsExportToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"token": h.exportTokens.create()})
+}
+
 const exportMaxRows = 200000
 
-// logsExport streams the audit log as CSV using the same filters as /api/logs.
-//
-// The response is written incrementally as rows come out of SQLite, so a large
-// export does not have to be materialised in memory. A UTF-8 BOM is emitted
-// first: without it Excel mis-detects the encoding and mangles the Chinese
-// reasons and snippets the log is mostly made of.
-//
-// `since` defaults to the last 24 hours when the caller gives none, so an
-// absent filter cannot pull the entire history in one request.
 func (h *Handler) logsExport(w http.ResponseWriter, r *http.Request) {
 	f := logFilterFrom(r)
 	if f.Since == 0 {
 		f.Since = time.Now().Add(-24 * time.Hour).UnixMilli()
 	}
-
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition",
-		`attachment; filename="jev-audit-`+time.Now().Format("20060102-150405")+`.csv"`)
+		`attachment; filename="safety-audit-`+time.Now().Format("20060102-150405")+`.csv"`)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 
 	bw := bufio.NewWriterSize(w, 32*1024)
-	_, _ = bw.WriteString("\xef\xbb\xbf") // UTF-8 BOM
+	_, _ = bw.WriteString("\xef\xbb\xbf")
 	cw := csv.NewWriter(bw)
-	cw.UseCRLF = true // RFC 4180 line endings; what Excel expects
+	cw.UseCRLF = true
 
-	header := []string{"时间", "请求ID", "方法", "路径", "类型", "判定", "分数", "模型",
-		"检定耗时(ms)", "转发耗时(ms)", "总耗时(ms)", "来源IP", "原因", "内容摘要"}
+	header := []string{"时间", "请求ID", "方法", "路径", "类型", "判定", "来源", "渠道ID", "渠道名称",
+		"规则ID", "规则名称", "风险等级", "分类", "分数", "模型", "检定耗时(ms)", "转发耗时(ms)",
+		"总耗时(ms)", "来源IP", "原因", "内容摘要", "详情"}
 	_ = cw.Write(header)
 
 	n := 0
@@ -468,26 +1120,16 @@ func (h *Handler) logsExport(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = cw.Write([]string{
 			e.TS.Format("2006-01-02 15:04:05.000"),
-			e.TraceID,
-			e.Method,
-			e.Path,
-			e.Kind,
-			e.Decision,
-			scoreCell(e.Score),
-			e.Model,
-			msCell(e.InspectMS),
-			msCell(e.UpstreamMS),
-			strconv.FormatInt(e.LatencyMS, 10),
-			e.IP,
-			e.Reason,
-			e.Snippet,
+			csvCell(e.TraceID), csvCell(e.Method), csvCell(e.Path), csvCell(e.Kind), csvCell(e.Decision),
+			csvCell(e.Source), csvCell(e.ChannelID), csvCell(e.ChannelName), csvCell(e.RuleID),
+			csvCell(e.RuleName), csvCell(e.RiskLevel), csvCell(e.Categories), scoreCell(e.Score),
+			csvCell(e.Model), msCell(e.InspectMS), msCell(e.UpstreamMS), strconv.FormatInt(e.LatencyMS, 10),
+			csvCell(e.IP), csvCell(e.Reason), csvCell(e.Snippet), csvCell(e.Detail),
 		})
 		n++
 		return nil
 	})
 	if err != nil && err != errStopExport {
-		// Headers are already out, so the only honest signal left is a final row
-		// the spreadsheet will show, plus a log line for the operator.
 		logx.Debugf("audit export failed after %d rows: %v", n, err)
 		_ = cw.Write([]string{"# export failed", err.Error()})
 	} else if truncated {
@@ -496,17 +1138,12 @@ func (h *Handler) logsExport(w http.ResponseWriter, r *http.Request) {
 	}
 	cw.Flush()
 	_ = bw.Flush()
-	// An export is a read of the whole audit trail by a logged-in operator, but
-	// it is also the one action that copies the log off the box — worth a line.
-	logx.Debugf("audit export: %d rows, since=%s, decision=%q model=%q ip=%q q=%q truncated=%v",
-		n, time.UnixMilli(f.Since).Format(time.RFC3339), f.Decision, f.Model, f.IP, f.Query, truncated)
+	logx.Debugf("audit export: %d rows, since=%s, decision=%q source=%q channel=%q rule=%q risk=%q ip=%q q=%q truncated=%v",
+		n, time.UnixMilli(f.Since).Format(time.RFC3339), f.Decision, f.Source, f.ChannelID, f.RuleID, f.RiskLevel, f.IP, f.Query, truncated)
 }
 
-// errStopExport unwinds StreamLogs once the row cap is reached.
 var errStopExport = errors.New("export row limit reached")
 
-// scoreCell renders a nullable score for the CSV. An unscored row (skip, error)
-// gets an empty cell so it is distinguishable from a genuine 0.
 func scoreCell(s *float64) string {
 	if s == nil {
 		return ""
@@ -514,9 +1151,6 @@ func scoreCell(s *float64) string {
 	return strconv.FormatFloat(*s, 'f', -1, 64)
 }
 
-// msCell renders a nullable millisecond phase, empty when the phase never ran
-// (a request rejected by an IP rule has no forward leg, and no forward leg means
-// no first-byte time to report).
 func msCell(v *int64) string {
 	if v == nil {
 		return ""
@@ -524,10 +1158,18 @@ func msCell(v *int64) string {
 	return strconv.FormatInt(*v, 10)
 }
 
-// logModels serves the model choices for the audit filter dropdown: the model
-// values that actually occur in the log, with counts, most frequent first. Only
-// the `since` window scopes the list — see config.Store.LogModels for why the
-// other filters deliberately do not.
+// csvCell neutralizes spreadsheet formula injection for string cells.
+func csvCell(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	return s
+}
+
 func (h *Handler) logModels(w http.ResponseWriter, r *http.Request) {
 	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
 	models, err := h.store.LogModels(since)
@@ -558,28 +1200,26 @@ func (h *Handler) stats(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, errBody(err.Error()))
 		return
 	}
-	// Peak requests per second over the window: the busiest single wall-clock
-	// second of the whole period, from the same rows the series is built on but
-	// aggregated in SQL instead of by scanning every row into buckets.
 	peakPPS, err := h.store.PeakPPS(since, now)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, errBody(err.Error()))
 		return
 	}
-	// The equally long window immediately before this one, for the period-over-
-	// period deltas. Its own error is tolerated: a comparison is a nicety, and
-	// reporting the current window is better than failing the whole page.
 	previous, _ := h.store.StatsBetween(since.Add(-time.Duration(hours)*time.Hour), since)
-	// The existing aggregate fields keep their names and meaning; everything
-	// below is additive, so older clients of this endpoint are unaffected.
+	sources, _ := h.store.SourceUsage(since)
+	channels, _ := h.store.ChannelUsage(since)
+	rules, _ := h.store.RuleUsage(since)
 	writeJSON(w, http.StatusOK, struct {
 		config.Stats
-		BucketSeconds int                 `json:"bucket_seconds"`
-		Series        []config.StatBucket `json:"series"`
-		ScoreBuckets  []int64             `json:"score_buckets"`
-		Unscored      int64               `json:"unscored"`
-		PeakPPS       int64               `json:"peak_pps"`
-		Previous      config.Stats        `json:"previous"`
+		BucketSeconds int                   `json:"bucket_seconds"`
+		Series        []config.StatBucket   `json:"series"`
+		ScoreBuckets  []int64               `json:"score_buckets"`
+		Unscored      int64                 `json:"unscored"`
+		PeakPPS       int64                 `json:"peak_pps"`
+		Previous      config.Stats          `json:"previous"`
+		Sources       []config.SourceCount  `json:"sources"`
+		Channels      []config.ChannelUsage `json:"channels"`
+		Rules         []config.RuleUsage    `json:"rules"`
 	}{
 		Stats:         st,
 		BucketSeconds: bucketSeconds,
@@ -588,12 +1228,12 @@ func (h *Handler) stats(w http.ResponseWriter, r *http.Request) {
 		Unscored:      hist.Unscored,
 		PeakPPS:       peakPPS,
 		Previous:      previous,
+		Sources:       sources,
+		Channels:      channels,
+		Rules:         rules,
 	})
 }
 
-// latency reports the latency distribution of the window from the audit log.
-// Unlike /api/version this one needs a token: percentiles over the request log
-// leak traffic volume and timing to anyone who can reach the admin port.
 func (h *Handler) latency(w http.ResponseWriter, r *http.Request) {
 	st, err := h.store.LatencySince(time.Now().Add(-time.Duration(hoursParam(r)) * time.Hour))
 	if err != nil {
@@ -603,19 +1243,10 @@ func (h *Handler) latency(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
-// ipStats serves the IP risk analytics page: the per-IP aggregate of the window
-// (most dangerous first), a window-wide summary, and the current live temporary
-// bans read straight from the abuse tracker. Like /api/stats/latency it needs a
-// token — it exposes per-client traffic volume and block history.
-//
-// The live bans come from the in-memory tracker, so they reflect this process
-// only (single-instance by design) and reset on restart. When no tracker was
-// wired (nil bans), the ban list is simply empty rather than an error.
 func (h *Handler) ipStats(w http.ResponseWriter, r *http.Request) {
 	hours := hoursParam(r)
 	now := time.Now()
 	since := now.Add(-time.Duration(hours) * time.Hour)
-
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	items, summary, geoBuckets, asnBuckets, err := h.store.IPStats(since, limit, h.geo)
 	if err != nil {
@@ -623,25 +1254,14 @@ func (h *Handler) ipStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bans := h.bannedList(now)
-
-	// GeoEnabled/ASNEnabled tell the console which panels have a database behind
-	// them; the buckets are omitted (nil → absent) when their dimension is off, so
-	// the page shows "not connected" rather than an empty ranking.
 	geoEnabled := h.geo != nil && h.geo.CountryEnabled()
 	asnEnabled := h.geo != nil && h.geo.ASNEnabled()
-
-	// The declared deployment coordinate is reported separately from the buckets
-	// and omitted when unset, so the console can tell "no hub configured" from
-	// "hub at 0,0" (a real place in the Gulf of Guinea). The nil check is on the
-	// interface: a nil GeoResolver means no GeoIP at all, and calling through it
-	// would panic rather than report "unset".
 	var gateway *gatewayLocation
 	if h.geo != nil {
 		if lat, lon, ok := h.geo.GatewayLocation(); ok {
 			gateway = &gatewayLocation{Lat: lat, Lon: lon}
 		}
 	}
-
 	writeJSON(w, http.StatusOK, struct {
 		config.IPStatsSummary
 		Hours      int                `json:"hours"`
@@ -667,23 +1287,17 @@ func (h *Handler) ipStats(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// gatewayLocation is the operator-declared coordinate where this gateway runs,
-// in decimal degrees, for the origin map's central node.
 type gatewayLocation struct {
 	Lat float64 `json:"lat"`
 	Lon float64 `json:"lon"`
 }
 
-// banEntry is one live temporary ban as reported to the console.
 type banEntry struct {
 	IP        string `json:"ip"`
-	Until     int64  `json:"until"`      // unix ms the ban expires
-	RemainSec int64  `json:"remain_sec"` // seconds left, floored at 0
+	Until     int64  `json:"until"`
+	RemainSec int64  `json:"remain_sec"`
 }
 
-// bannedList renders the tracker's live bans, soonest-to-expire last, as of now.
-// It always returns a non-nil slice so the JSON is [] rather than null, and a nil
-// tracker yields an empty list rather than panicking.
 func (h *Handler) bannedList(now time.Time) []banEntry {
 	out := []banEntry{}
 	if h.bans == nil {
@@ -694,11 +1308,7 @@ func (h *Handler) bannedList(now time.Time) []banEntry {
 		if remain < 0 {
 			remain = 0
 		}
-		out = append(out, banEntry{
-			IP:        ip,
-			Until:     until.UnixMilli(),
-			RemainSec: int64(remain.Seconds()),
-		})
+		out = append(out, banEntry{IP: ip, Until: until.UnixMilli(), RemainSec: int64(remain.Seconds())})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Until != out[j].Until {
@@ -711,13 +1321,8 @@ func (h *Handler) bannedList(now time.Time) []banEntry {
 
 // --- helpers ---
 
-// maxWindowHours caps the window any stats endpoint will honour. A caller asking
-// for a decade of history should not be able to turn one request into a scan of
-// the whole log table.
-const maxWindowHours = 720 // 30 days
+const maxWindowHours = 720
 
-// hoursParam reads the `hours` window selector shared by /api/stats and
-// /api/stats/latency: default 24, clamped to [1, maxWindowHours].
 func hoursParam(r *http.Request) int {
 	hours, _ := strconv.Atoi(r.URL.Query().Get("hours"))
 	if hours <= 0 {
@@ -729,14 +1334,20 @@ func hoursParam(r *http.Request) int {
 	return hours
 }
 
-// spaFileServer serves the embedded console and falls back to index.html for
-// GET/HEAD paths that name no real file. The console is a vue-router
-// history-mode SPA, so deep links such as /audit or /settings must reach the app
-// rather than a 404 from a plain file server.
-//
-// The fallback deliberately excludes /api/: an unknown API path is a real 404,
-// not a page (the mux routes every registered /api/ handler before this one, so
-// only unregistered ones get here).
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, errBody("request body too large"))
+			return false
+		}
+		writeJSON(w, http.StatusBadRequest, errBody("bad request"))
+		return false
+	}
+	return true
+}
+
 func spaFileServer(webFS fs.FS) http.Handler {
 	files := http.FileServer(http.FS(webFS))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

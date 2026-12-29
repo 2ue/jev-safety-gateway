@@ -15,8 +15,8 @@ import (
 
 	maxminddb "github.com/oschwald/maxminddb-golang"
 
-	"jev-safety-gateway/internal/config"
-	"jev-safety-gateway/internal/logx"
+	"safety-gateway/internal/config"
+	"safety-gateway/internal/logx"
 )
 
 // Resolver holds the open readers. Either may be nil (that dimension disabled).

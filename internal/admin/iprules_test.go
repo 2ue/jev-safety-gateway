@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"testing"
 
-	"jev-safety-gateway/internal/config"
+	"safety-gateway/internal/config"
 )
 
 // bodyWithToken issues a request carrying a JSON body and (optionally) a bearer

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"jev-safety-gateway/internal/config"
+	"safety-gateway/internal/config"
 )
 
 // Telemetry endpoints: /api/version (public, build identity + listen addresses)
@@ -20,7 +20,7 @@ import (
 // 与审计数据无关，所以这里直接注入。
 func newVersionHandler(t *testing.T, info *Info) (*Handler, *config.Store) {
 	t.Helper()
-	store, err := config.Open(filepath.Join(t.TempDir(), "jev-safety-gateway.db"))
+	store, err := config.Open(filepath.Join(t.TempDir(), "safety-gateway.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -28,7 +28,7 @@ func newVersionHandler(t *testing.T, info *Info) (*Handler, *config.Store) {
 	if err := store.SetAdminPasswordPlain("secret123"); err != nil {
 		t.Fatalf("set admin password: %v", err)
 	}
-	return New(store, testFS(), info, nil, nil), store
+	return New(store, testFS(), info, nil, nil, nil), store
 }
 
 // 版本端点是唯一免鉴权的 /api/ 路由：登录页要在拿到 token 之前显示构建信息与

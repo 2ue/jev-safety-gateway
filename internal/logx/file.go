@@ -9,11 +9,11 @@ import (
 	"sync"
 )
 
-// Rotation defaults for the file named by JEV_LOG_FILE. A Windows service is
+// Rotation defaults for the file named by SAFETY_LOG_FILE. A Windows service is
 // the reason this exists: the SCM gives the process no console, so stdout and
 // stderr are discarded and the file is the only record. It must therefore not
 // grow without bound. On Linux (journald) and in Docker (json-file driver,
-// capped in docker-compose.yml) JEV_LOG_FILE is normally left unset.
+// capped in docker-compose.yml) SAFETY_LOG_FILE is normally left unset.
 const (
 	logMaxBytes = 10 << 20 // 10 MiB
 	logKeep     = 3        // gateway.log.1 .. gateway.log.3
@@ -21,7 +21,7 @@ const (
 
 // InitFile sends the standard logger's output to path as well as to stderr,
 // rotating at logMaxBytes. An empty path is a no-op, so callers can pass
-// os.Getenv("JEV_LOG_FILE") unconditionally.
+// os.Getenv("SAFETY_LOG_FILE") unconditionally.
 //
 // The returned closer is for tests; a process normally leaves the file open for
 // its whole lifetime.
@@ -101,10 +101,11 @@ func (w *rotatingWriter) Close() error {
 }
 
 func (w *rotatingWriter) open() error {
-	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("open log file: %w", err)
 	}
+	_ = os.Chmod(w.path, 0o600)
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()

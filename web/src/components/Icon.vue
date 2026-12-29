@@ -204,6 +204,20 @@ const ICONS: Record<string, string> = {
     <circle cx="12" cy="12" r="8.8"/>
     <path d="M3.4 12h17.2"/>
     <path d="M12 3.2c2.2 2.3 3.4 5.4 3.4 8.8s-1.2 6.5-3.4 8.8c-2.2-2.3-3.4-5.4-3.4-8.8s1.2-6.5 3.4-8.8z"/>`,
+  book: `
+    <path d="M4.5 5.2A2.2 2.2 0 0 1 6.7 3H20v15.8H6.7a2.2 2.2 0 0 0-2.2 2.2z"/>
+    <path d="M4.5 5.2V21"/>
+    <path d="M8.5 7.5h7M8.5 11h7"/>`,
+  copy: `
+    <rect x="8.5" y="8.5" width="11" height="11" rx="2"/>
+    <path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>`,
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  terminal: `
+    <rect x="3" y="4.5" width="18" height="15" rx="2"/>
+    <path d="M7 9l3 3-3 3M12.5 15H17"/>`,
+  'file-text': `
+    <path d="M6 3h8l4 4v14H6z"/>
+    <path d="M14 3v4h4M9 12h6M9 16h6"/>`,
 }
 
 defineProps<{ name: string }>()

@@ -54,6 +54,11 @@ func (s *Store) IPStats(since time.Time, limit int, geo GeoResolver) ([]IPStat, 
 			SUM(CASE WHEN decision='block' THEN 1 ELSE 0 END),
 			SUM(CASE WHEN decision='skip'  THEN 1 ELSE 0 END),
 			SUM(CASE WHEN decision='error' THEN 1 ELSE 0 END),
+			SUM(CASE WHEN risk_level='suspicious' THEN 1 ELSE 0 END),
+			SUM(CASE WHEN risk_level='risky' THEN 1 ELSE 0 END),
+			SUM(CASE WHEN risk_level='unavailable' THEN 1 ELSE 0 END),
+			SUM(CASE WHEN decision='block' AND source='local_rule' THEN 1 ELSE 0 END),
+			SUM(CASE WHEN decision='block' AND source IN ('typesafe','openai','aliyun','qwenguard','bailian') THEN 1 ELSE 0 END),
 			COUNT(score), AVG(score), MIN(score),
 			MIN(ts), MAX(ts)
 		 FROM logs WHERE ts>=? AND ip<>'' GROUP BY ip`, sinceMS)
@@ -78,7 +83,8 @@ func (s *Store) IPStats(since time.Time, limit int, geo GeoResolver) ([]IPStat, 
 			avgScore, minScore sql.NullFloat64
 		)
 		if err := rows.Scan(&st.IP, &st.Total, &st.Allowed, &st.Blocked,
-			&st.Skipped, &st.Errors, &st.Scored, &avgScore, &minScore,
+			&st.Skipped, &st.Errors, &st.RiskSuspicious, &st.RiskRisky, &st.RiskUnavailable,
+			&st.LocalBlocked, &st.ModelBlocked, &st.Scored, &avgScore, &minScore,
 			&st.FirstSeen, &st.LastSeen); err != nil {
 			return nil, IPStatsSummary{}, nil, nil, err
 		}
@@ -231,17 +237,27 @@ func topASNBuckets(agg map[uint]*ASNBucket, geo GeoResolver) []ASNBucket {
 // blockRate is taken over SCORED rows, not total, on purpose: benign skips
 // (non-POST, disabled gateway, un-inspectable bodies) must not dilute the rate
 // of an IP that gets blocked every time it is actually judged. An IP with no
-// scored rows has no evidence of intent and rates 0. Note avgScore is JEV's
+// scored rows has no evidence of intent and rates 0. Note avgScore is the review channel's
 // "higher = safer" probability, so 1-avgScore is the unsafety.
 func ipDanger(st IPStat) float64 {
-	if st.Scored == 0 || st.AvgScore == nil {
-		return 0
+	var unsafety, blockRate float64
+	if st.Scored > 0 && st.AvgScore != nil {
+		unsafety = 1 - *st.AvgScore
+		blockRate = float64(st.Blocked) / float64(st.Scored)
+	} else {
+		judged := st.Total - st.Skipped - st.Errors
+		if judged <= 0 {
+			return 0
+		}
+		unsafety = (float64(st.RiskRisky) + 0.5*float64(st.RiskSuspicious)) / float64(judged)
+		blockRate = (float64(st.Blocked) + 0.5*float64(st.RiskSuspicious)) / float64(judged)
 	}
-	unsafety := 1 - *st.AvgScore
 	if unsafety < 0 {
 		unsafety = 0
 	}
-	blockRate := float64(st.Blocked) / float64(st.Scored)
+	if blockRate > 1 {
+		blockRate = 1
+	}
 	freqWeight := float64(st.Total) / ipDangerFullVolume
 	if freqWeight > 1 {
 		freqWeight = 1

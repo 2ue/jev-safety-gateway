@@ -1,8 +1,8 @@
 {
-  "name": "jev-safety-gateway-console",
+  "name": "safety-gateway-console",
   "private": true,
   "version": "1.0.1",
-  "description": "JEV 安全网关管理控制台（Vue 3 + Vite + TypeScript + Tailwind）",
+  "description": "Safety Gateway 管理控制台（Vue 3 + Vite + TypeScript + Tailwind）",
   "type": "module",
   "scripts": {
     "dev": "vite",

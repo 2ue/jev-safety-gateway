@@ -1,5 +1,5 @@
-// Package server wires the config store, JEV client, filtering proxy and admin
-// UI into two HTTP listeners: the proxy (public) and the admin (private).
+// Package server wires the config store, review service, filtering proxy and
+// admin UI into two HTTP listeners: the proxy (public) and the admin (private).
 package server
 
 import (
@@ -10,48 +10,34 @@ import (
 	"net/http"
 	"time"
 
-	"jev-safety-gateway/internal/admin"
-	"jev-safety-gateway/internal/config"
-	"jev-safety-gateway/internal/jev"
-	"jev-safety-gateway/internal/proxy"
+	"safety-gateway/internal/admin"
+	"safety-gateway/internal/audit"
+	"safety-gateway/internal/config"
+	"safety-gateway/internal/proxy"
+	"safety-gateway/internal/review"
+	_ "safety-gateway/internal/review/aliyun"
+	_ "safety-gateway/internal/review/openai"
+	_ "safety-gateway/internal/review/qwenguard"
+	_ "safety-gateway/internal/review/typesafe"
 )
-
-// keyAdapter bridges *config.Store to jev.KeyProvider.
-type keyAdapter struct{ s *config.Store }
-
-func (a keyAdapter) EnabledKeys() ([]jev.Key, error) {
-	ks, err := a.s.EnabledKeys()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]jev.Key, 0, len(ks))
-	for _, k := range ks {
-		out = append(out, jev.Key{ID: k.ID, Key: k.Key})
-	}
-	return out, nil
-}
-
-func (a keyAdapter) MarkKeyResult(id int64, ok bool, errMsg string) {
-	a.s.MarkKeyResult(id, ok, errMsg)
-}
 
 // Server holds the two listeners.
 type Server struct {
+	store    *config.Store
 	proxySrv *http.Server
 	adminSrv *http.Server
-	// info is handed to the admin handler, which serves it from /api/version.
-	// Run fills in the addresses once the listeners are bound.
-	info *admin.Info
+	proxy    *proxy.Handler
+	info     *admin.Info
 }
 
 // New constructs both HTTP servers. info may be nil; when it is not, Run
 // populates its addresses with the endpoints that actually came up. geo may be
-// nil (no GeoIP configured); it is handed to the admin handler for the IP
-// analytics geo/ASN enrichment and is never consulted on the proxy hot path.
+// nil (no GeoIP configured).
 func New(store *config.Store, webFS fs.FS, proxyAddr, adminAddr string, info *admin.Info, geo config.GeoResolver) *Server {
-	client := jev.New(keyAdapter{store})
+	reviewer := review.NewService(store)
+	sink := audit.NewAsync(store)
+	proxyHandler := proxy.New(store, reviewer, sink)
 
-	proxyHandler := proxy.New(store, client)
 	proxyMux := http.NewServeMux()
 	proxyMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -59,29 +45,34 @@ func New(store *config.Store, webFS fs.FS, proxyAddr, adminAddr string, info *ad
 	})
 	proxyMux.Handle("/", proxyHandler)
 
-	adminHandler := admin.New(store, webFS, info, proxyHandler.Abuse(), geo)
+	adminHandler := admin.New(store, webFS, info, proxyHandler.Abuse(), geo, reviewer)
+	adminHandler.SetAuditStats(proxyHandler.AuditStats)
 
 	return &Server{
-		info: info,
+		store: store,
+		proxy: proxyHandler,
+		info:  info,
 		proxySrv: &http.Server{
 			Addr:              proxyAddr,
 			Handler:           proxyMux,
 			ReadHeaderTimeout: 15 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			MaxHeaderBytes:    64 << 10,
 		},
 		adminSrv: &http.Server{
 			Addr:              adminAddr,
 			Handler:           adminHandler,
 			ReadHeaderTimeout: 15 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      5 * time.Minute,
+			IdleTimeout:       120 * time.Second,
+			MaxHeaderBytes:    64 << 10,
 		},
 	}
 }
 
 // Run starts both listeners and blocks until ctx is cancelled.
 func (s *Server) Run(ctx context.Context) error {
-	// Bind explicitly rather than via ListenAndServe so the console can be told
-	// the endpoints that actually came up: a configured ":8080" resolves to
-	// whatever the kernel picked, and a port clash is then reported before
-	// either server claims to be running.
 	proxyLn, err := net.Listen("tcp", s.proxySrv.Addr)
 	if err != nil {
 		return err
@@ -95,6 +86,8 @@ func (s *Server) Run(ctx context.Context) error {
 		s.info.ProxyAddr = displayAddr(proxyLn.Addr())
 		s.info.AdminAddr = displayAddr(adminLn.Addr())
 	}
+
+	go s.retentionLoop(ctx)
 
 	errc := make(chan error, 2)
 	go func() {
@@ -120,13 +113,31 @@ func (s *Server) Run(ctx context.Context) error {
 	defer cancel()
 	_ = s.proxySrv.Shutdown(shutCtx)
 	_ = s.adminSrv.Shutdown(shutCtx)
+	s.proxy.Close()
 	return nil
 }
 
-// displayAddr renders a bound listener address for the console. A wildcard bind
-// is reported as ":8080" rather than the "[::]:8080" the kernel hands back: the
-// console is answering "which port is this daemon on", and the wildcard spelling
-// is noise there.
+func (s *Server) retentionLoop(ctx context.Context) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		set := s.store.Settings()
+		if set.LogRetentionDays > 0 {
+			if n, err := s.store.PruneLogs(set.LogRetentionDays); err != nil {
+				log.Printf("audit retention prune failed: %v", err)
+			} else if n > 0 {
+				log.Printf("pruned %d audit rows older than %d days", n, set.LogRetentionDays)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// displayAddr renders a bound listener address for the console.
 func displayAddr(a net.Addr) string {
 	host, port, err := net.SplitHostPort(a.String())
 	if err != nil {

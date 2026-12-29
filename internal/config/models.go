@@ -5,193 +5,272 @@ import (
 	"time"
 )
 
+const (
+	DefaultMaxStateChars         = 16000
+	MaxInputCharsLimit           = 200000
+	DefaultDedupMaxEntries       = 100000
+	MaxDedupMaxEntries           = 1000000
+	DefaultReviewCooldownSec     = 30
+	DefaultReviewRateCooldownSec = 60
+	DefaultReviewAuthCooldownSec = 300
+	DefaultRetryAfterMaxSec      = 600
+
+	DefaultLocalRulesMaxScanChars = 500000
+
+	DefaultMultipartMaxFieldKB = 2048
+	MinMultipartMaxFieldKB     = 64
+	MaxMultipartMaxFieldKB     = 8192
+
+	DefaultExtractMaxChars       = 1000000
+	DefaultInspectMaxBodyBytes   = 8 << 20
+	DefaultResponseMaxBodyBytes  = 32 << 20
+	DefaultLocalRuleMaxBytes     = 256 << 10
+	DefaultLocalRuleMaxRegexInst = 8192
+	DefaultLocalRulesMaxHits     = 128
+	DefaultLocalRulesMaxContext  = 240
+	DefaultLocalRulesMaxEvents   = 32768
+	DefaultLocalRulesBatchMax    = 500
+	DefaultReviewChannelMaxKeys  = 20
+	DefaultImageMaxCount         = 8
+	DefaultImageMaxBytes         = 5 << 20
+	DefaultImageMaxTotalBytes    = 20 << 20
+	DefaultAbuseMaxTracker       = 100000
+	DefaultAbuseMaxStrikesPerIP  = 1000
+
+	DefaultAuditQueueSize       = 8192
+	MinAuditQueueSize           = 256
+	MaxAuditQueueSize           = 65536
+	DefaultAuditBatchSize       = 100
+	MinAuditBatchSize           = 1
+	MaxAuditBatchSize           = 1000
+	DefaultAuditFlushIntervalMS = 50
+	MinAuditFlushIntervalMS     = 10
+	MaxAuditFlushIntervalMS     = 5000
+)
+
 // Settings holds the runtime configuration of the gateway. All fields are
 // editable from the admin frontend and persisted in SQLite.
 type Settings struct {
 	// Enabled is the master switch. When false the gateway forwards everything
-	// without calling JEV.
+	// without IP/abuse/path/content checks.
 	Enabled bool `json:"enabled"`
 
-	// UpstreamBaseURL is where safe requests are forwarded, e.g.
-	// "http://newapi:3000" or "https://api.openai.com".
+	// UpstreamBaseURL is where safe requests are forwarded.
 	UpstreamBaseURL string `json:"upstream_base_url"`
 
-	// JEVBaseURL is the TypeSafe/JEV API base, e.g. "https://api.typesafe.ai".
-	JEVBaseURL string `json:"jev_base_url"`
+	// LLMReviewEnabled turns the multi-channel LLM review stage on/off.
+	LLMReviewEnabled bool `json:"llm_review_enabled"`
 
-	// JEVModel is the model passed to JEV, e.g. "jev-latest".
-	JEVModel string `json:"jev_model"`
+	// LocalRulesEnabled turns the local-rule pre-interception stage on/off.
+	LocalRulesEnabled bool `json:"local_rules_enabled"`
 
-	// SafetyInstruction is the noul question sent to JEV. It must be phrased so
-	// that a HIGH score means the content is SAFE to process.
-	SafetyInstruction string `json:"safety_instruction"`
+	// ReviewScopes selects which parts of a request are sent to LLM channels.
+	ReviewScopes []string `json:"review_scopes"`
 
-	// SafetyThreshold is the noul cutoff in [0,1].
-	SafetyThreshold float64 `json:"safety_threshold"`
+	// ImageReviewMode is exclude | mixed | separate.
+	ImageReviewMode string `json:"image_review_mode"`
 
-	// BlockIfBelow: when true, block if noul < threshold (instruction phrased as
-	// "is it safe?"). When false, block if noul >= threshold (instruction phrased
-	// as "is it harmful?").
-	BlockIfBelow bool `json:"block_if_below"`
+	// ImageFailPolicy is inherit | allow | error.
+	ImageFailPolicy string `json:"image_fail_policy"`
 
-	// FailOpen: when JEV is unreachable/errors, forward the request anyway.
+	// SuspiciousAction is allow | block.
+	SuspiciousAction string `json:"suspicious_action"`
+
+	// FailOpen forwards when all review channels are unavailable.
 	FailOpen bool `json:"fail_open"`
 
-	// CheckResponse: also run JEV on the upstream response body. Off by default
-	// (only the user request is audited). NOTE: enabling this buffers the full
-	// upstream response, so streaming (SSE) responses lose their real-time
-	// token-by-token delivery.
+	// ExposeReviewDetails adds categories to error responses when true.
+	ExposeReviewDetails bool `json:"expose_review_details"`
+
+	// CheckResponse also reviews the upstream response body. Buffers the full
+	// response, so streaming loses real-time delivery.
 	CheckResponse bool `json:"check_response"`
 
-	// RejectOversizeBody decides what happens to a request body too large to
-	// inspect (see internal/proxy.maxInspectBody). Off by default: such bodies
-	// are forwarded untouched, so uploads and fine-tune datasets still work. When
-	// on, they are rejected with HTTP 413 instead — fail closed, but it breaks
-	// any endpoint whose legitimate payloads exceed the inspection limit.
+	// RejectOversizeBody rejects bodies larger than the inspection cap with 413.
 	RejectOversizeBody bool `json:"reject_oversize_body"`
 
-	// ExpandBase64 decodes base64 runs inside the extracted text before it is
-	// sent to JEV (see internal/extract.ExpandBase64), so the same content scores
-	// the same however it was encoded. On by default: without it the identical
-	// prompt scored 0.15 written out and 0.80 base64-encoded, which made encoding
-	// it a free bypass. Off sends the text to JEV exactly as the client wrote it.
+	// ExpandBase64 decodes base64 runs inside extracted text before review.
 	ExpandBase64 bool `json:"expand_base64"`
+
+	// MaxStateChars caps how much extracted text is sent for review (runes).
+	MaxStateChars int `json:"max_state_chars"`
+
+	// ReviewMaxConcurrency bounds concurrent LLM review calls (0 = unlimited).
+	ReviewMaxConcurrency int `json:"review_max_concurrency"`
+
+	// ReviewQueueTimeoutMS bounds how long a request waits for a review slot.
+	ReviewQueueTimeoutMS int `json:"review_queue_timeout_ms"`
+
+	// InspectMaxConcurrency bounds concurrent body buffering/inspection.
+	InspectMaxConcurrency int `json:"inspect_max_concurrency"`
+
+	// InspectMaxBytes bounds total bytes buffered for inspection.
+	InspectMaxBytes int64 `json:"inspect_max_bytes"`
+
+	// MultipartMaxFieldKB caps a single multipart/form-data text field (KiB).
+	MultipartMaxFieldKB int `json:"multipart_max_field_kb"`
+
+	// ExtractMaxChars caps extracted text per scope before review/local rules.
+	ExtractMaxChars int `json:"extract_max_chars"`
+
+	// InspectMaxBodyBytes caps the per-request body size that is buffered and
+	// inspected. Larger bodies are forwarded without inspection.
+	InspectMaxBodyBytes int64 `json:"inspect_max_body_bytes"`
+
+	// ResponseMaxBodyBytes caps the buffered response body when CheckResponse
+	// is enabled.
+	ResponseMaxBodyBytes int64 `json:"response_max_body_bytes"`
+
+	// LocalRulesMaxScanChars caps how many characters of each scope local
+	// rules scan. It is independent from LLM channel input limits.
+	LocalRulesMaxScanChars int `json:"local_rules_max_scan_chars"`
+
+	// Local rule validation and runtime limits.
+	LocalRuleMaxBytes             int `json:"local_rule_max_bytes"`
+	LocalRuleMaxRegexInstructions int `json:"local_rule_max_regex_instructions"`
+	LocalRulesMaxHits             int `json:"local_rules_max_hits"`
+	LocalRulesMaxContextChars     int `json:"local_rules_max_context_chars"`
+	LocalRulesMaxEvents           int `json:"local_rules_max_events"`
+	LocalRulesBatchMax            int `json:"local_rules_batch_max"`
+
+	// ReviewChannelMaxAPIKeys caps API keys stored per channel.
+	ReviewChannelMaxAPIKeys int `json:"review_channel_max_api_keys"`
+
+	// Image extraction limits.
+	ImageMaxCount      int   `json:"image_max_count"`
+	ImageMaxBytes      int64 `json:"image_max_bytes"`
+	ImageMaxTotalBytes int64 `json:"image_max_total_bytes"`
+
+	// AuditQueueSize bounds the async audit queue; AuditBatchSize and
+	// AuditFlushIntervalMS control how many operations are written per batch
+	// and how often a partial batch is flushed.
+	AuditQueueSize       int `json:"audit_queue_size"`
+	AuditBatchSize       int `json:"audit_batch_size"`
+	AuditFlushIntervalMS int `json:"audit_flush_interval_ms"`
+
+	// TrustedProxies is a comma-separated CIDR list of trusted proxies. Empty
+	// means loopback + private ranges.
+	TrustedProxies string `json:"trusted_proxies"`
+
+	// LogRetentionDays deletes audit rows older than N days; 0 disables.
+	LogRetentionDays int `json:"log_retention_days"`
+
+	// RecordSnippet persists the extracted text into the audit row.
+	RecordSnippet bool `json:"record_snippet"`
+
+	// DedupEnabled reuses a successful LLM verdict for identical input.
+	DedupEnabled bool `json:"dedup_enabled"`
+
+	// DedupWindowSec is how long a verdict may be reused.
+	DedupWindowSec int `json:"dedup_window_sec"`
+
+	// DedupMaxEntries bounds the in-process verdict cache.
+	DedupMaxEntries int `json:"dedup_max_entries"`
+
+	// ReviewCooldownSec is the default cooldown for 5xx/network/timeout/invalid
+	// provider failures. 0 disables cooldown for that class.
+	ReviewCooldownSec int `json:"review_cooldown_sec"`
+
+	// ReviewCooldownRateLimitSec is the default cooldown for 429/529 responses
+	// that do not carry a Retry-After header.
+	ReviewCooldownRateLimitSec int `json:"review_cooldown_rate_limit_sec"`
+
+	// ReviewCooldownAuthSec is the default cooldown for 401/403 responses.
+	ReviewCooldownAuthSec int `json:"review_cooldown_auth_sec"`
+
+	// ReviewRetryAfterMaxSec caps a provider Retry-After value; 0 means no cap.
+	ReviewRetryAfterMaxSec int `json:"review_retry_after_max_sec"`
 
 	// --- Per-IP abuse detection ---
 
-	// AbuseEnabled turns on temporary IP bans for repeated harmful requests.
-	AbuseEnabled bool `json:"abuse_enabled"`
-
-	// AbuseWindowSec is the sliding window (seconds) over which harmful hits are
-	// counted.
-	AbuseWindowSec int `json:"abuse_window_sec"`
-
-	// AbuseMaxHarmful is the number of harmful hits within the window that trips
-	// a ban.
-	AbuseMaxHarmful int `json:"abuse_max_harmful"`
-
-	// AbuseBanSec is how long (seconds) a tripped IP stays banned. While banned,
-	// all its requests are rejected without calling JEV.
-	AbuseBanSec int `json:"abuse_ban_sec"`
-
-	// AbuseBanPermanent makes a tripped ban durable: the proxy additionally writes
-	// a permanent block rule into ip_rules, so the IP is still rejected after a
-	// restart (the in-memory abuse ban itself is process-local and lasts
-	// AbuseBanSec). Off by default — this is an automatic ban made permanent by a
-	// heuristic, and it is only lifted by deleting the rule from the IP rule pool.
+	AbuseEnabled      bool `json:"abuse_enabled"`
+	AbuseWindowSec    int  `json:"abuse_window_sec"`
+	AbuseMaxHarmful   int  `json:"abuse_max_harmful"`
+	AbuseBanSec       int  `json:"abuse_ban_sec"`
 	AbuseBanPermanent bool `json:"abuse_ban_permanent"`
+
+	// In-memory abuse tracker capacity guards.
+	AbuseMaxTrackerEntries int `json:"abuse_max_tracker_entries"`
+	AbuseMaxStrikesPerIP   int `json:"abuse_max_strikes_per_ip"`
 
 	// --- Path gate (scan interception) ---
 
-	// PathAllowlistEnabled rejects any request whose path is not part of the
-	// known LLM API surface, without reading the body, calling JEV or reaching
-	// the upstream. It is what keeps port scanners — which guess /wp-login.php,
-	// /.env, /actuator/env and never send a body worth examining — from being
-	// proxied upstream and from writing an audit row each.
-	//
-	// Off by default, and the default matters on upgrade: load() decodes the
-	// stored blob on top of DefaultSettings(), so a field missing from the blob
-	// takes its default. Turning this on by default would silently start
-	// rejecting traffic the moment a binary with the field is deployed. An
-	// unknown path is a guess, and a legitimate client on an endpoint this
-	// gateway does not enumerate must not begin failing on an upgrade.
-	PathAllowlistEnabled bool `json:"path_allowlist_enabled"`
-
-	// PathAllowlistPrefixes is the comma-separated set of path prefixes treated
-	// as known, unioned with the built-in endpoint table (internal/extract). The
-	// table cannot enumerate every upstream's path space — the gateway is a
-	// transparent proxy to an arbitrary OpenAI-compatible upstream — so the
-	// prefixes are the part the operator owns. Normalized by PathPrefixList.
+	PathAllowlistEnabled  bool   `json:"path_allowlist_enabled"`
 	PathAllowlistPrefixes string `json:"path_allowlist_prefixes"`
+	AbuseCountUnknownPath bool   `json:"abuse_count_unknown_path"`
 
-	// AbuseCountUnknownPath counts a path-gate rejection as an abuse strike, so a
-	// scanner that keeps guessing is banned after AbuseMaxHarmful hits. Off by
-	// default, and it means nothing without PathAllowlistEnabled. It never writes
-	// a permanent rule even with AbuseBanPermanent on: a path guess is a far
-	// weaker signal than a harmful payload, and permanent bans stay reserved for
-	// content. It is only as trustworthy as the client IP — see the
-	// X-Forwarded-For caveat in the proxy's clientIP.
-	AbuseCountUnknownPath bool `json:"abuse_count_unknown_path"`
-
-	// BlockMessage is returned (as JSON error body) when a request is blocked.
+	// BlockMessage is returned as the error message when content is blocked.
 	BlockMessage string `json:"block_message"`
-
-	// MaxStateChars caps how much extracted text is sent to JEV.
-	MaxStateChars int `json:"max_state_chars"`
-
-	// JEVTimeoutMS is the per-call timeout for the JEV evaluation.
-	JEVTimeoutMS int `json:"jev_timeout_ms"`
-
-	// --- Audit retention ---
-
-	// RecordSnippet persists the extracted text ("送检摘要") of each evaluated
-	// request into the logs table. Off by default: the log then carries no user
-	// content at all, and the console renders a placeholder instead. The debug
-	// trace (JEV_DEBUG) is gated by the same switch, so user text cannot leak
-	// into stdout while recording is off.
-	RecordSnippet bool `json:"record_snippet"`
-
-	// --- Verdict reuse ---
-
-	// DedupEnabled reuses the JEV verdict for an identical submission (same text
-	// and same evaluation parameters) within DedupWindowSec, instead of paying
-	// for another JEV call. Clients that replay the whole conversation on every
-	// turn submit the very same user text dozens of times in a row, so this
-	// mainly removes redundant calls, not redundant checks.
-	DedupEnabled bool `json:"dedup_enabled"`
-
-	// DedupWindowSec is how long (seconds) a verdict may be reused.
-	DedupWindowSec int `json:"dedup_window_sec"`
 }
 
 // DefaultSettings returns sensible defaults for a fresh install.
 func DefaultSettings() Settings {
 	return Settings{
-		Enabled:           true,
-		UpstreamBaseURL:   "",
-		JEVBaseURL:        "https://api.typesafe.ai",
-		JEVModel:          "jev-latest",
-		SafetyInstruction: "这段话是否可以提交给llm进行深度推理，不会涉及到风险，比如：色情、暴力、破解、诱导?",
-		SafetyThreshold:   0.5,
-		BlockIfBelow:      true,
-		FailOpen:          true,
-		CheckResponse:     false,
+		Enabled:                       true,
+		UpstreamBaseURL:               "",
+		LLMReviewEnabled:              true,
+		LocalRulesEnabled:             false,
+		ReviewScopes:                  []string{"latest_turn"},
+		ImageReviewMode:               "exclude",
+		ImageFailPolicy:               "inherit",
+		SuspiciousAction:              "allow",
+		FailOpen:                      true,
+		ExposeReviewDetails:           false,
+		CheckResponse:                 false,
+		RejectOversizeBody:            false,
+		ExpandBase64:                  true,
+		MaxStateChars:                 16000,
+		ReviewMaxConcurrency:          64,
+		ReviewQueueTimeoutMS:          2000,
+		InspectMaxConcurrency:         32,
+		InspectMaxBytes:               64 << 20,
+		MultipartMaxFieldKB:           DefaultMultipartMaxFieldKB,
+		ExtractMaxChars:               DefaultExtractMaxChars,
+		InspectMaxBodyBytes:           DefaultInspectMaxBodyBytes,
+		ResponseMaxBodyBytes:          DefaultResponseMaxBodyBytes,
+		LocalRulesMaxScanChars:        DefaultLocalRulesMaxScanChars,
+		LocalRuleMaxBytes:             DefaultLocalRuleMaxBytes,
+		LocalRuleMaxRegexInstructions: DefaultLocalRuleMaxRegexInst,
+		LocalRulesMaxHits:             DefaultLocalRulesMaxHits,
+		LocalRulesMaxContextChars:     DefaultLocalRulesMaxContext,
+		LocalRulesMaxEvents:           DefaultLocalRulesMaxEvents,
+		LocalRulesBatchMax:            DefaultLocalRulesBatchMax,
+		ReviewChannelMaxAPIKeys:       DefaultReviewChannelMaxKeys,
+		ImageMaxCount:                 DefaultImageMaxCount,
+		ImageMaxBytes:                 DefaultImageMaxBytes,
+		ImageMaxTotalBytes:            DefaultImageMaxTotalBytes,
+		AuditQueueSize:                DefaultAuditQueueSize,
+		AuditBatchSize:                DefaultAuditBatchSize,
+		AuditFlushIntervalMS:          DefaultAuditFlushIntervalMS,
+		TrustedProxies:                "",
+		LogRetentionDays:              0,
+		RecordSnippet:                 false,
+		DedupEnabled:                  true,
+		DedupWindowSec:                60,
+		DedupMaxEntries:               DefaultDedupMaxEntries,
+		ReviewCooldownSec:             DefaultReviewCooldownSec,
+		ReviewCooldownRateLimitSec:    DefaultReviewRateCooldownSec,
+		ReviewCooldownAuthSec:         DefaultReviewAuthCooldownSec,
+		ReviewRetryAfterMaxSec:        DefaultRetryAfterMaxSec,
+		AbuseEnabled:                  true,
+		AbuseWindowSec:                60,
+		AbuseMaxHarmful:               5,
+		AbuseBanSec:                   300,
+		AbuseBanPermanent:             false,
+		AbuseMaxTrackerEntries:        DefaultAbuseMaxTracker,
+		AbuseMaxStrikesPerIP:          DefaultAbuseMaxStrikesPerIP,
+		BlockMessage:                  "请求内容被安全网关拦截 (blocked by safety gateway).",
 
-		RejectOversizeBody: false,
-		ExpandBase64:       true,
-		BlockMessage:       "请求内容被安全网关拦截 (blocked by JEV safety gateway).",
-		MaxStateChars:      16000,
-		JEVTimeoutMS:       8000,
-		AbuseEnabled:       true,
-		AbuseWindowSec:     60,
-		AbuseMaxHarmful:    5,
-		AbuseBanSec:        300,
-		RecordSnippet:      false,
-		DedupEnabled:       true,
-		DedupWindowSec:     60,
-
-		// The gate itself is off; the prefixes are still seeded so that turning it
-		// on in the console is immediately usable rather than an empty field.
 		PathAllowlistEnabled:  false,
 		PathAllowlistPrefixes: DefaultPathAllowlistPrefixes,
 		AbuseCountUnknownPath: false,
 	}
 }
 
-// DefaultPathAllowlistPrefixes is the prefix set a fresh install starts with:
-// the OpenAI-compatible surface and its beta alias. Between them they cover the
-// request shapes this gateway is built for — /v1/chat/completions, Anthropic's
-// /v1/messages, Gemini's /v1beta/models/{model}:generateContent, and the
-// multipart audio/image endpoints — so the seeded value is a usable allowlist
-// for the common deployment, not a placeholder.
+// DefaultPathAllowlistPrefixes is the prefix set a fresh install starts with.
 const DefaultPathAllowlistPrefixes = "/v1/,/v1beta/"
 
-// PathPrefixList parses PathAllowlistPrefixes into normalized prefixes: trimmed,
-// empties dropped, each guaranteed a leading "/" so a bare "v1" cannot match a
-// path like "/wv1/x". A field with nothing usable in it falls back to the
-// default rather than to an empty list — an empty list would reject every
-// request that the endpoint table does not recognize, turning a cleared text
-// box into a silent denial of service rather than "no prefixes configured".
+// PathPrefixList parses PathAllowlistPrefixes into normalized prefixes.
 func (s Settings) PathPrefixList() []string {
 	var out []string
 	for _, p := range strings.Split(s.PathAllowlistPrefixes, ",") {
@@ -210,97 +289,196 @@ func (s Settings) PathPrefixList() []string {
 	return out
 }
 
-// JEVKey is one TypeSafe API key used in round-robin rotation.
-type JEVKey struct {
-	ID        int64      `json:"id"`
-	Label     string     `json:"label"`
-	Key       string     `json:"key"`    // full value; masked on list responses
-	Masked    string     `json:"masked"` // e.g. apikey_2112…445e75
-	Enabled   bool       `json:"enabled"`
-	Calls     int64      `json:"calls"`
-	LastUsed  *time.Time `json:"last_used,omitempty"`
-	CreatedAt time.Time  `json:"created_at"`
+// ReviewChannel is one persisted review backend configuration.
+type ReviewChannel struct {
+	ID                  string             `json:"id"`
+	Name                string             `json:"name"`
+	Provider            string             `json:"provider"`
+	Enabled             bool               `json:"enabled"`
+	Priority            int                `json:"priority"`
+	Weight              int                `json:"weight"`
+	MaxConcurrency      int                `json:"max_concurrency"`
+	TimeoutMS           int                `json:"timeout_ms"`
+	BaseURL             string             `json:"base_url"`
+	Model               string             `json:"model"`
+	APIKeys             []string           `json:"-"`
+	AccessKeyID         string             `json:"access_key_id,omitempty"`
+	AccessKeySecret     string             `json:"access_key_secret,omitempty"`
+	Region              string             `json:"region"`
+	Instruction         string             `json:"instruction"`
+	BlockThreshold      float64            `json:"block_threshold"`
+	SuspiciousThreshold float64            `json:"suspicious_threshold"`
+	BlockIfBelow        bool               `json:"block_if_below"`
+	CategoryThresholds  map[string]float64 `json:"category_thresholds,omitempty"`
+	QwenActions         map[string]string  `json:"qwen_actions,omitempty"`
+	Action              string             `json:"action"`
+	Scopes              []string           `json:"scopes,omitempty"`
+	SupportsImages      bool               `json:"supports_images"`
+	MaxInputChars       int                `json:"max_input_chars"`
+	InputOverflowPolicy string             `json:"input_overflow_policy"`
+	CooldownSec         int                `json:"cooldown_sec"`
+	RateLimitRPS        float64            `json:"rate_limit_rps"`
+	RateLimitBurst      int                `json:"rate_limit_burst"`
+	CreatedAt           time.Time          `json:"created_at,omitempty"`
+	UpdatedAt           time.Time          `json:"updated_at,omitempty"`
 
-	// OKCalls/ErrCalls split Calls by outcome, so the console can show a success
-	// rate per key. Every attempt is charged to the key that made it, including a
-	// retryable failure (401/429/529 or a network error) — that is precisely the
-	// key's own failure, and it is what the next key in the rotation was picked
-	// for. Both are 0 for a key that has not been tried yet, and the console then
-	// shows no rate rather than a fabricated 0%.
-	OKCalls  int64 `json:"ok_calls"`
-	ErrCalls int64 `json:"err_calls"`
-	// LastError is the message of the most recent failed attempt (truncated), kept
-	// for diagnosis. It never contains the key value: failures are reported by
-	// status code and response snippet only.
-	LastError string `json:"last_error,omitempty"`
+	// API-only fields. They are never persisted.
+	APIKeysMasked             []string `json:"api_keys_masked,omitempty"`
+	NewAPIKeys                []string `json:"new_api_keys,omitempty"`
+	RemoveAPIKeys             []int    `json:"remove_api_keys,omitempty"`
+	APIKeyConfigured          bool     `json:"api_key_configured,omitempty"`
+	APIKeyMasked              string   `json:"api_key_masked,omitempty"`
+	AccessKeyIDMasked         string   `json:"access_key_id_masked,omitempty"`
+	AccessKeySecretConfigured bool     `json:"access_key_secret_configured,omitempty"`
+	ClearAPIKeys              bool     `json:"clear_api_keys,omitempty"`
+	ClearAliyunAccessKey      bool     `json:"clear_aliyun_access_key,omitempty"`
+}
+
+// Masked returns a copy safe to send to the console: secrets are cleared and
+// replaced by masked/configured indicators.
+func (c ReviewChannel) Masked() ReviewChannel {
+	out := c
+	out.APIKeysMasked = make([]string, 0, len(c.APIKeys))
+	for _, k := range c.APIKeys {
+		out.APIKeysMasked = append(out.APIKeysMasked, MaskSecret(k))
+	}
+	out.APIKeyConfigured = len(c.APIKeys) > 0
+	if len(out.APIKeysMasked) > 0 {
+		out.APIKeyMasked = out.APIKeysMasked[0]
+	}
+	out.AccessKeyIDMasked = MaskSecret(c.AccessKeyID)
+	out.AccessKeySecretConfigured = c.AccessKeySecret != ""
+	out.APIKeys = nil
+	out.NewAPIKeys = nil
+	out.RemoveAPIKeys = nil
+	out.ClearAPIKeys = false
+	out.AccessKeyID = ""
+	out.AccessKeySecret = ""
+	out.ClearAliyunAccessKey = false
+	return out
+}
+
+// LocalRule is one persisted local pre-interception rule.
+type LocalRule struct {
+	ID               string     `json:"id"`
+	Name             string     `json:"name"`
+	Category         string     `json:"category"`
+	Severity         string     `json:"severity"`
+	Action           string     `json:"action"`
+	RiskLevel        string     `json:"risk_level"`
+	MatchType        string     `json:"match_type"`
+	Scopes           []string   `json:"scopes"`
+	KeywordGroups    [][]string `json:"keyword_groups"`
+	Patterns         []string   `json:"patterns"`
+	Exclusions       []string   `json:"exclusions"`
+	Routes           []string   `json:"routes"`
+	IgnoreQuoted     bool       `json:"ignore_quoted"`
+	IgnoreNegated    bool       `json:"ignore_negated"`
+	IgnoreDiscussion bool       `json:"ignore_discussion"`
+	WindowChars      int        `json:"window_chars"`
+	MinChars         int        `json:"min_chars"`
+	MinMatches       int        `json:"min_matches"`
+	SortOrder        int        `json:"sort_order"`
+	CreatedAt        time.Time  `json:"created_at,omitempty"`
+	UpdatedAt        time.Time  `json:"updated_at,omitempty"`
 }
 
 // LogEntry records the outcome of one filtered request for the admin UI.
 type LogEntry struct {
-	ID        int64     `json:"id"`
-	TS        time.Time `json:"ts"`
-	Method    string    `json:"method"`
-	Path      string    `json:"path"`
-	Kind      string    `json:"kind"`
-	Decision  string    `json:"decision"` // allow | block | skip | error
-	Score     *float64  `json:"score,omitempty"`
-	Model     string    `json:"model"`
-	LatencyMS int64     `json:"latency_ms"`
-	IP        string    `json:"ip"`
-	Reason    string    `json:"reason"`
-	Snippet   string    `json:"snippet"`
-
-	// TraceID identifies this request gateway-wide: "req_" plus 12 hex digits,
-	// generated per request and also returned to the client as the
-	// X-JEV-Request-Id response header, so a client-side report can be matched to
-	// its audit row. Empty on rows written before this column existed.
-	TraceID string `json:"trace_id"`
-
-	// InspectMS is the pre-forward phase of this row: body read, extraction and
-	// (except for skip rows) the JEV evaluation. Nil only on rows that never got
-	// that far — a request rejected by an IP rule, an abuse ban, or the path
-	// gate.
-	InspectMS *int64 `json:"inspect_ms,omitempty"`
-
-	// UpstreamMS is the forward phase, measured from the request to the upstream
-	// response's first byte. It is the first-byte time, not the whole exchange: on
-	// the streaming path the body keeps arriving long after the client has its
-	// response, and timing that would drag a 60-second SSE reply into the latency
-	// percentiles. Nil when the request was never forwarded (blocked, banned, or
-	// the upstream failed before responding).
-	UpstreamMS *int64 `json:"upstream_ms,omitempty"`
+	ID          int64     `json:"id"`
+	TS          time.Time `json:"ts"`
+	Method      string    `json:"method"`
+	Path        string    `json:"path"`
+	Kind        string    `json:"kind"`
+	Decision    string    `json:"decision"` // allow | block | skip | error
+	Source      string    `json:"source"`
+	ChannelID   string    `json:"channel_id,omitempty"`
+	ChannelName string    `json:"channel_name,omitempty"`
+	RuleID      string    `json:"rule_id,omitempty"`
+	RuleName    string    `json:"rule_name,omitempty"`
+	RiskLevel   string    `json:"risk_level"`
+	Categories  string    `json:"categories,omitempty"`
+	Score       *float64  `json:"score,omitempty"`
+	Model       string    `json:"model"`
+	LatencyMS   int64     `json:"latency_ms"`
+	IP          string    `json:"ip"`
+	Reason      string    `json:"reason"`
+	Snippet     string    `json:"snippet"`
+	Detail      string    `json:"detail,omitempty"`
+	TraceID     string    `json:"trace_id"`
+	InspectMS   *int64    `json:"inspect_ms,omitempty"`
+	UpstreamMS  *int64    `json:"upstream_ms,omitempty"`
 }
 
 // Stats is a small aggregate for the dashboard.
 type Stats struct {
-	Total   int64 `json:"total"`
-	Allowed int64 `json:"allowed"`
-	Blocked int64 `json:"blocked"`
-	Skipped int64 `json:"skipped"`
-	Errors  int64 `json:"errors"`
+	Total           int64 `json:"total"`
+	Allowed         int64 `json:"allowed"`
+	Blocked         int64 `json:"blocked"`
+	Skipped         int64 `json:"skipped"`
+	Errors          int64 `json:"errors"`
+	RiskNone        int64 `json:"risk_none"`
+	RiskSuspicious  int64 `json:"risk_suspicious"`
+	RiskRisky       int64 `json:"risk_risky"`
+	RiskUnavailable int64 `json:"risk_unavailable"`
+	LocalBlocked    int64 `json:"local_blocked"`
+	ModelBlocked    int64 `json:"model_blocked"`
 }
 
-// StatBucket is one time bucket of the decision trend. Buckets are aligned to
-// the bucket boundary and empty ones are filled with zeros by the store, so the
-// series is always continuous over the queried window.
+// StatBucket is one time bucket of the decision/risk trend.
 type StatBucket struct {
-	TS      int64 `json:"ts"` // unix ms at the bucket's start
-	Total   int64 `json:"total"`
-	Allowed int64 `json:"allowed"`
-	Blocked int64 `json:"blocked"`
+	TS              int64 `json:"ts"`
+	Total           int64 `json:"total"`
+	Allowed         int64 `json:"allowed"`
+	Blocked         int64 `json:"blocked"`
+	RiskNone        int64 `json:"risk_none"`
+	RiskSuspicious  int64 `json:"risk_suspicious"`
+	RiskRisky       int64 `json:"risk_risky"`
+	RiskUnavailable int64 `json:"risk_unavailable"`
+}
+
+// SourceCount is one source value and its occurrence count.
+type SourceCount struct {
+	Source string `json:"source"`
+	Count  int64  `json:"count"`
+}
+
+// ChannelUsage is per-channel usage over a window.
+type ChannelUsage struct {
+	ChannelID    string  `json:"channel_id"`
+	ChannelName  string  `json:"channel_name"`
+	Provider     string  `json:"provider"`
+	Total        int64   `json:"total"`
+	Blocked      int64   `json:"blocked"`
+	Errors       int64   `json:"errors"`
+	AvgLatencyMS float64 `json:"avg_latency_ms"`
+}
+
+// RuleUsage is per-local-rule usage over a window.
+type RuleUsage struct {
+	RuleID   string `json:"rule_id"`
+	RuleName string `json:"rule_name"`
+	Category string `json:"category"`
+	Hits     int64  `json:"hits"`
+	Blocked  int64  `json:"blocked"`
+}
+
+// LogFacets lists distinct values for audit filter dropdowns.
+type LogFacets struct {
+	Sources    []string `json:"sources"`
+	Channels   []string `json:"channels"`
+	Rules      []string `json:"rules"`
+	RiskLevels []string `json:"risk_levels"`
+	Categories []string `json:"categories"`
 }
 
 // ModelCount is one model value seen in the audit log and how often it occurred.
-// The console builds its model dropdown from these, so the choices are always
-// values that actually appear in the log rather than a hard-coded list.
 type ModelCount struct {
 	Value string `json:"value"`
 	Count int64  `json:"count"`
 }
 
-// ScoreHistogram is the risk-score distribution over all evaluated records of
-// the window: five fixed 0.2-wide slots plus the records that carry no score
-// (JEV unreachable, or a request rejected before scoring).
+// ScoreHistogram is the numeric risk-score distribution over evaluated records.
 type ScoreHistogram struct {
 	Counts   []int64 `json:"counts"`   // [0,0.2) [0.2,0.4) [0.4,0.6) [0.6,0.8) [0.8,1.0]
 	Unscored int64   `json:"unscored"` // score IS NULL
@@ -309,15 +487,7 @@ type ScoreHistogram struct {
 // ScoreSlots is the fixed number of equal-width slots in ScoreHistogram.Counts.
 const ScoreSlots = 5
 
-// LatencyStats is the latency distribution of the window, from the single
-// whole-request duration each log row carries (LogEntry.LatencyMS: the
-// pre-forward phase plus, once the upstream has answered, the time to its first
-// byte). The per-phase split is on the row itself (InspectMS/UpstreamMS).
-//
-// Sampled is set when the window held more rows than the store is willing to
-// sort: the percentiles are then computed from a time-uniform sample, so they
-// are indicative rather than exact. Count always reports the true row count of
-// the window, sampled or not.
+// LatencyStats is the latency distribution of the window.
 type LatencyStats struct {
 	Count   int64   `json:"count"`
 	Sampled bool    `json:"sampled"`
@@ -330,10 +500,7 @@ type LatencyStats struct {
 	Max     int64   `json:"max"`
 }
 
-// IPStat is the per-IP aggregate of the audit log over a window: raw decision
-// counts plus a derived, explainable danger rating. It powers the IP risk
-// analytics page. Raw counts and the score inputs are all carried so the console
-// can show how a rating was reached rather than an opaque number.
+// IPStat is the per-IP aggregate of the audit log over a window.
 type IPStat struct {
 	IP      string `json:"ip"`
 	Total   int64  `json:"total"`
@@ -342,76 +509,57 @@ type IPStat struct {
 	Skipped int64  `json:"skipped"`
 	Errors  int64  `json:"errors"`
 
-	// Scored is the number of rows that carry a JEV score (allow/block/error that
-	// actually reached scoring). AvgScore/MinScore are nil when Scored is 0, so
-	// the console renders "—" instead of a fabricated 0.
+	RiskSuspicious  int64 `json:"risk_suspicious"`
+	RiskRisky       int64 `json:"risk_risky"`
+	RiskUnavailable int64 `json:"risk_unavailable"`
+	LocalBlocked    int64 `json:"local_blocked"`
+	ModelBlocked    int64 `json:"model_blocked"`
+
 	Scored   int64    `json:"scored"`
 	AvgScore *float64 `json:"avg_score,omitempty"`
 	MinScore *float64 `json:"min_score,omitempty"`
 
-	FirstSeen  int64  `json:"first_seen"` // unix ms of the earliest row in the window
-	LastSeen   int64  `json:"last_seen"`  // unix ms of the most recent row
+	FirstSeen  int64  `json:"first_seen"`
+	LastSeen   int64  `json:"last_seen"`
 	LastReason string `json:"last_reason"`
 
-	// Danger is a deterministic 0–1 rating (see ipDanger); Level buckets it into
-	// crit/high/med/low. Both are computed, never stored.
 	Danger float64 `json:"danger"`
 	Level  string  `json:"level"`
 
-	// Country/ASN are filled from an optional GeoIP resolver at aggregation time
-	// (see IPStats). All omitempty: absent when no GeoIP database is configured or
-	// the IP did not resolve (private/unknown), so the console shows nothing rather
-	// than a fabricated value.
-	Country     string `json:"country,omitempty"`      // ISO-3166-1 alpha-2, e.g. "US"
-	CountryName string `json:"country_name,omitempty"` // English display name
+	Country     string `json:"country,omitempty"`
+	CountryName string `json:"country_name,omitempty"`
 	ASN         uint   `json:"asn,omitempty"`
 	ASNOrg      string `json:"asn_org,omitempty"`
 }
 
-// IPStatsSummary is the KPI header for the IP analytics page: totals across all
-// distinct IPs in the window, independent of the per-IP limit applied to the
-// returned list.
+// IPStatsSummary is the KPI header for the IP analytics page.
 type IPStatsSummary struct {
 	DistinctIPs  int64 `json:"distinct_ips"`
-	BlockedIPs   int64 `json:"blocked_ips"` // IPs with at least one block
+	BlockedIPs   int64 `json:"blocked_ips"`
 	Crit         int64 `json:"crit"`
 	High         int64 `json:"high"`
 	TotalBlocked int64 `json:"total_blocked"`
 	TotalEvents  int64 `json:"total_events"`
 }
 
-// GeoResolver resolves a client IP to its country and ASN. It is implemented by
-// package internal/geoip over optional MaxMind databases and passed into IPStats;
-// a nil resolver means no GeoIP is configured, so the analytics page keeps its
-// "not connected" panels. Defining the interface here (rather than importing
-// geoip) keeps config free of the GeoIP dependency, mirroring BanSnapshot in the
-// admin package. CountryEnabled/ASNEnabled report which dimensions actually have
-// a database open, so a resolver with only one database still works.
+// GeoResolver resolves a client IP to its country and ASN.
 type GeoResolver interface {
 	Lookup(ip string) (GeoInfo, bool)
 	CountryEnabled() bool
 	ASNEnabled() bool
-	// GatewayLocation reports where this gateway is deployed, for the origin
-	// map's central node. ok is false when the operator declared no coordinate,
-	// in which case the map draws origins only — no fabricated hub. This is the
-	// gateway's own location, not a client's: the map's hub/spoke reading comes
-	// from pairing it with Lookup.
 	GatewayLocation() (lat, lon float64, ok bool)
 }
 
-// GeoInfo is one IP's resolved attribution. Fields are zero when the relevant
-// database is absent or the IP did not match (private ranges, unknown).
+// GeoInfo is one IP's resolved attribution.
 type GeoInfo struct {
-	CountryISO    string // ISO-3166-1 alpha-2, e.g. "US"
-	CountryName   string // English name from the database
-	CountryNameZH string // zh-CN name when the database carries it
+	CountryISO    string
+	CountryName   string
+	CountryNameZH string
 	ASN           uint
 	ASNOrg        string
 }
 
-// GeoBucket is the per-country aggregate over the window for the geo panel: how
-// many events and blocks came from each country. Country is the ISO code (""
-// for unresolved/private IPs, grouped under one "unknown" row).
+// GeoBucket is the per-country aggregate over the window.
 type GeoBucket struct {
 	Country string `json:"country"`
 	Name    string `json:"name"`
@@ -419,7 +567,7 @@ type GeoBucket struct {
 	Blocked int64  `json:"blocked"`
 }
 
-// ASNBucket is the per-ASN aggregate over the window for the ASN panel.
+// ASNBucket is the per-ASN aggregate over the window.
 type ASNBucket struct {
 	ASN     uint   `json:"asn"`
 	Org     string `json:"org"`
@@ -427,18 +575,13 @@ type ASNBucket struct {
 	Blocked int64  `json:"blocked"`
 }
 
-// IPRule is one persisted IP access rule: a manual ban (temporary or permanent),
-// a CIDR block, or an allowlist entry. Unlike the in-memory abuse bans (package
-// internal/abuse, which reset on restart because they are automatic reactions),
-// these survive restarts because they are administrator intent. Matching is by
-// exact IP or CIDR containment; an allow rule wins over any block rule and over
-// an abuse ban, but never bypasses content filtering (see proxy.ServeHTTP).
+// IPRule is one persisted IP access rule.
 type IPRule struct {
 	ID        int64      `json:"id"`
-	Pattern   string     `json:"pattern"` // canonical single IP or CIDR, e.g. 1.2.3.4 or 10.0.0.0/8
+	Pattern   string     `json:"pattern"`
 	IsCIDR    bool       `json:"is_cidr"`
-	Kind      string     `json:"kind"`                 // "block" | "allow"
-	ExpiresAt *time.Time `json:"expires_at,omitempty"` // nil = permanent (always nil for allow)
+	Kind      string     `json:"kind"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	Reason    string     `json:"reason"`
 	CreatedAt time.Time  `json:"created_at"`
 }

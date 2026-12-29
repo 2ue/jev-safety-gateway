@@ -3,17 +3,17 @@ import { computed } from 'vue'
 import HintTip from '../../components/HintTip.vue'
 import { num } from '../../format'
 import { useI18n } from '../../i18n'
+import type { MessageKey } from '../../i18n/zh'
 
 /**
- * 「风险分值分布」直方图。
+ * 风险分布与数值分数分布。
  *
- * 数据来自 `GET /api/stats` 新增的 `score_buckets`（0.2 步长五档，末档含 1.0）
- * 与 `unscored`（区间内已送检但没有分值的记录数）。统计口径是**全部已送检记录**：
- * 拦截的条件本身就是分值越过阈值，只看拦截记录会让分布退化到阈值一侧的单一档位。
- *
- * 只渲染后端计数：不估算、不外推，占比按「有分值样本量」就地相除得到。
+ * 风险分布来自 `Stats` 的 `risk_none` / `risk_suspicious` / `risk_risky` /
+ * `risk_unavailable`（覆盖区间内全部记录）；数值分数直方图来自 `score_buckets`
+ * 与 `unscored`（仅数值型渠道有分值）。只渲染后端计数，不估算、不外推。
  */
 const props = defineProps<{
+  risk: { none: number; suspicious: number; risky: number; unavailable: number }
   /** 五档计数，`[0,0.2)` … `[0.8,1.0]`。 */
   counts: number[]
   /** 区间内已送检但没有分值的记录数。 */
@@ -24,10 +24,31 @@ const props = defineProps<{
 
 const { t } = useI18n()
 
-/**
- * 档位标签与配色：低分侧警示，高分侧安全。
- * 两端各有一句提示（`hintKey`），中间三档不标注——只给首尾点出方向即可。
- */
+const RISK_ROWS: { key: keyof typeof props.risk; labelKey: MessageKey; bar: string; text: string }[] = [
+  { key: 'none', labelKey: 'risk.none', bar: 'bg-secondary', text: 'text-secondary' },
+  { key: 'suspicious', labelKey: 'risk.suspicious', bar: 'bg-tertiary', text: 'text-tertiary' },
+  { key: 'risky', labelKey: 'risk.risky', bar: 'bg-error', text: 'text-error' },
+  { key: 'unavailable', labelKey: 'risk.unavailable', bar: 'bg-outline', text: 'text-on-surface-variant' },
+]
+
+const riskTotal = computed(
+  () => (props.risk.none || 0) + (props.risk.suspicious || 0) + (props.risk.risky || 0) + (props.risk.unavailable || 0),
+)
+const maxRisk = computed(() => Math.max(1, ...RISK_ROWS.map((r) => props.risk[r.key] || 0)))
+
+const riskRows = computed(() =>
+  RISK_ROWS.map((r) => {
+    const count = props.risk[r.key] || 0
+    return {
+      ...r,
+      label: t(r.labelKey),
+      count,
+      width: (count / maxRisk.value) * 100,
+      share: riskTotal.value > 0 ? `${((count / riskTotal.value) * 100).toFixed(1)}%` : '-',
+    }
+  }),
+)
+
 const SLOTS = [
   { label: '0.0 – 0.2', hintKey: 'score.hintLow', bar: 'bg-error', text: 'text-error' },
   { label: '0.2 – 0.4', hintKey: '', bar: 'bg-error/70', text: 'text-error' },
@@ -36,9 +57,7 @@ const SLOTS = [
   { label: '0.8 – 1.0', hintKey: 'score.hintHigh', bar: 'bg-secondary', text: 'text-secondary' },
 ] as const
 
-/** 有分值的样本量，即五档之和；占比的分母。 */
 const sample = computed(() => props.counts.reduce((a, b) => a + (b || 0), 0))
-
 const maxCount = computed(() => Math.max(1, ...props.counts.map((c) => c || 0)))
 
 const rows = computed(() =>
@@ -54,7 +73,6 @@ const rows = computed(() =>
   }),
 )
 
-/** 未获分值的记录占比：分母取「已送检记录总数」，与后端口径一致。 */
 const evaluated = computed(() => sample.value + props.unscored)
 const unscoredShare = computed(() =>
   evaluated.value > 0 ? `${((props.unscored / evaluated.value) * 100).toFixed(1)}%` : '-',
@@ -68,6 +86,32 @@ const unscoredShare = computed(() =>
     </div>
 
     <div v-else class="flex flex-col gap-space-sm">
+      <!-- 风险等级分布 -->
+      <div class="flex items-center justify-between text-caption-2 font-caption-2">
+        <span class="text-on-surface-variant">{{ t('score.riskSample', { n: num(riskTotal) }) }}</span>
+        <HintTip :text="t('score.riskTip')" />
+      </div>
+      <div v-for="r in riskRows" :key="r.key" class="flex flex-col gap-1">
+        <div class="flex items-center justify-between text-caption-2 font-caption-2">
+          <div class="flex items-center gap-1.5 min-w-0">
+            <span class="h-2 w-2 rounded-full" :class="r.bar"></span>
+            <span class="text-on-surface">{{ r.label }}</span>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <span class="mono text-on-surface">{{ num(r.count) }}</span>
+            <span class="mono text-outline w-14 text-right">{{ r.share }}</span>
+          </div>
+        </div>
+        <div class="w-full bg-surface-container-highest rounded-full h-2 overflow-hidden">
+          <div class="h-2 rounded-full transition-all" :class="r.bar" :style="{ width: `${r.width}%` }"></div>
+        </div>
+      </div>
+
+      <!-- 数值分数分布 -->
+      <div class="flex items-center justify-between pt-space-sm mt-space-xs border-t border-hairline">
+        <span class="text-caption-2 font-caption-2 text-on-surface-variant">{{ t('score.scoreTitle') }}</span>
+        <span class="text-caption-2 font-caption-2 text-outline">{{ t('score.sample', { n: num(sample) }) }}</span>
+      </div>
       <div v-for="r in rows" :key="r.label" class="flex flex-col gap-1">
         <div class="flex items-center justify-between text-caption-2 font-caption-2">
           <div class="flex items-center gap-1.5 min-w-0">
@@ -79,8 +123,8 @@ const unscoredShare = computed(() =>
             <span class="mono text-outline w-14 text-right">{{ r.share }}</span>
           </div>
         </div>
-        <div class="w-full bg-surface-container-highest rounded-full h-2 overflow-hidden">
-          <div class="h-2 rounded-full transition-all" :class="r.bar" :style="{ width: `${r.width}%` }"></div>
+        <div class="w-full bg-surface-container-highest rounded-full h-1.5 overflow-hidden">
+          <div class="h-1.5 rounded-full transition-all" :class="r.bar" :style="{ width: `${r.width}%` }"></div>
         </div>
       </div>
 

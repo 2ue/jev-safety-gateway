@@ -5,6 +5,7 @@ import Icon from './Icon.vue'
 import PreferenceBar from './PreferenceBar.vue'
 import { SCREEN_MODULES } from '../modules'
 import { useI18n } from '../i18n'
+import { useBodyScrollLock } from '../scrollLock'
 
 /**
  * 控制台外壳：左侧导航 + 顶部状态条。
@@ -12,9 +13,7 @@ import { useI18n } from '../i18n'
  * 导航完全由 `modules/index.ts` 的模块注册表驱动（图标、中英文名、路径都在模块里），
  * 壳层不认识任何具体界面，因此新增界面不需要改动本文件。当前项由路由判定。
  *
- * 壳层只展示**真实数据**：过滤开关状态、JEV 检定模型、密钥池数量。
- * 原型中「Engine Core v2.4.1-rc」「Apple HIG Spec」一类无来源信息已移除，
- * 版本/构建信息缺口见 docs/admin-console-backend-gaps.md。
+ * 壳层只展示**真实数据**：过滤开关状态、LLM 审核 / 本地规则开关、审核渠道数量。
  *
  * 界面语言由 `i18n` 提供：每个标题只显示**当前语言**的一条（中英不再同屏并排）。
  *
@@ -24,11 +23,13 @@ import { useI18n } from '../i18n'
  * 顶栏压成一行放下（汉堡 + 状态胶囊 + 主开关 + 退出），主题与语言偏好移进抽屉。
  * ≥lg 一切照旧。
  */
-defineProps<{
+const props = defineProps<{
   enabled: boolean
-  jevModel: string
-  keysEnabled: number
-  keysTotal: number
+  llmReviewEnabled: boolean
+  localRulesEnabled: boolean
+  channelsEnabled: number
+  channelsTotal: number
+  localRulesCount: number
   busy: boolean
 }>()
 
@@ -50,6 +51,14 @@ const wideQuery = window.matchMedia('(min-width: 1024px)')
  */
 const wide = ref(wideQuery.matches)
 const navOpen = ref(false)
+const masterInput = ref<HTMLInputElement | null>(null)
+
+watch(
+  () => props.busy,
+  (b) => {
+    if (!b && masterInput.value) masterInput.value.checked = props.enabled
+  },
+)
 
 /** 抽屉已收起（只在窄屏且未打开时成立）。 */
 const drawerHidden = computed(() => !wide.value && !navOpen.value)
@@ -64,9 +73,7 @@ function onKeydown(e: KeyboardEvent): void {
 }
 
 // 打开抽屉时锁住页面滚动，否则遮罩上的触摸滑动会带着后面的页面一起滚。
-watch([navOpen, wide], () => {
-  document.body.style.overflow = navOpen.value && !wide.value ? 'hidden' : ''
-})
+useBodyScrollLock(() => navOpen.value && !wide.value)
 
 // 切路由即收起抽屉：手机上点完菜单要立刻看到目标页。
 watch(
@@ -84,7 +91,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   wideQuery.removeEventListener('change', syncWide)
   window.removeEventListener('keydown', onKeydown)
-  document.body.style.overflow = ''
 })
 
 const linkClass =
@@ -104,7 +110,7 @@ const linkIdleClass = `${linkClass} text-subheadline font-subheadline text-on-su
       v-bind="drawerHidden ? { inert: true } : {}"
       :aria-hidden="drawerHidden ? 'true' : undefined"
       :class="navOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'"
-      class="fixed left-0 top-0 h-full w-64 max-w-[80vw] bg-surface-container-low z-50 flex flex-col justify-between py-space-md border-r border-hairline overflow-y-auto transition-transform duration-200 ease-out"
+      class="fixed left-0 top-0 h-full w-64 max-w-[80vw] bg-surface-container-low z-50 flex flex-col justify-between py-space-md border-r border-hairline overflow-y-auto overscroll-contain transition-transform duration-200 ease-out"
     >
       <div class="flex flex-col gap-space-md">
         <div class="px-space-md flex items-center gap-space-sm">
@@ -151,20 +157,26 @@ const linkIdleClass = `${linkClass} text-subheadline font-subheadline text-on-su
           <PreferenceBar compact />
         </div>
         <div class="p-space-sm rounded-xl bg-surface-raised flex flex-col gap-space-xs">
-          <div class="flex items-center justify-between text-caption-2 font-caption-2 text-on-surface-variant">
-            <span>{{ t('shell.jevModel') }}</span>
-            <span class="font-code-badge text-code-badge text-primary truncate max-w-[7rem]" :title="jevModel">
-              {{ jevModel || t('shell.notSet') }}
-            </span>
-          </div>
           <div class="flex items-center gap-space-xs text-caption-1 font-caption-1 text-on-surface">
             <span class="h-1.5 w-1.5 rounded-full" :class="enabled ? 'bg-secondary' : 'bg-outline'"></span>
             <span>{{ enabled ? t('shell.filterOn') : t('shell.filterOff') }}</span>
           </div>
           <div class="flex items-center justify-between text-caption-2 font-caption-2 text-on-surface-variant">
-            <span>{{ t('shell.keyPool') }}</span>
+            <span>{{ t('shell.llmReview') }}</span>
+            <span class="font-code-badge text-code-badge" :class="llmReviewEnabled ? 'text-secondary' : 'text-outline'">
+              {{ llmReviewEnabled ? t('common.on') : t('common.off') }}
+            </span>
+          </div>
+          <div class="flex items-center justify-between text-caption-2 font-caption-2 text-on-surface-variant">
+            <span>{{ t('shell.localRules') }}</span>
+            <span class="font-code-badge text-code-badge" :class="localRulesEnabled ? 'text-secondary' : 'text-outline'">
+              {{ localRulesEnabled ? t('common.on') : t('common.off') }} · {{ localRulesCount }}
+            </span>
+          </div>
+          <div class="flex items-center justify-between text-caption-2 font-caption-2 text-on-surface-variant">
+            <span>{{ t('shell.channels') }}</span>
             <span class="font-code-body text-code-body text-on-surface">
-              {{ t('shell.keysCount', { enabled: keysEnabled, total: keysTotal }) }}
+              {{ t('shell.channelsCount', { enabled: channelsEnabled, total: channelsTotal }) }}
             </span>
           </div>
         </div>
@@ -203,6 +215,7 @@ const linkIdleClass = `${linkClass} text-subheadline font-subheadline text-on-su
               <span class="hidden sm:inline text-caption-2 font-caption-2 text-on-surface-variant">{{ t('shell.masterSwitch') }}</span>
               <label class="relative inline-flex items-center cursor-pointer">
                 <input
+                  ref="masterInput"
                   class="sr-only peer"
                   type="checkbox"
                   :checked="enabled"

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# JEV 安全网关 · Linux 一键安装脚本
+# 安全网关 · Linux 一键安装脚本
 #
 # 自动识别架构 → 从 GitHub Releases 拉取最新版对应的包 → 运行包内 install.sh
 # 装成开机自启的 systemd 服务。再跑一次即为升级（包内 install.sh 幂等，不会
-# 删除或覆盖数据库与 /etc/jev-safety-gateway/env）。
+# 删除或覆盖数据库与 /etc/safety-gateway/env）。
 #
 # 用法（需 root）：
 #   curl -fsSL https://raw.githubusercontent.com/dark-hxx/jev-safety-gateway/master/deploy/linux/install-remote.sh | sudo bash
@@ -32,7 +32,7 @@ if [ -z "$ver" ] || [ "$ver" = "$latest_url" ]; then
   exit 1
 fi
 
-pkg="jev-safety-gateway-${ver}-linux-${ARCH}"
+pkg="safety-gateway-${ver}-linux-${ARCH}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 

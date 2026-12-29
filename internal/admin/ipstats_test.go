@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"jev-safety-gateway/internal/config"
+	"safety-gateway/internal/config"
 )
 
 // stubBans is a fixed BanSnapshot: it hands back whatever bans the test planted,
@@ -34,7 +34,7 @@ func (g stubGeo) GatewayLocation() (float64, float64, bool) {
 
 func newIPHandlerWithGeo(t *testing.T, geo config.GeoResolver) *Handler {
 	t.Helper()
-	store, err := config.Open(filepath.Join(t.TempDir(), "jev-safety-gateway.db"))
+	store, err := config.Open(filepath.Join(t.TempDir(), "safety-gateway.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -42,7 +42,7 @@ func newIPHandlerWithGeo(t *testing.T, geo config.GeoResolver) *Handler {
 	if err := store.SetAdminPasswordPlain("secret123"); err != nil {
 		t.Fatalf("set admin password: %v", err)
 	}
-	return New(store, testFS(), nil, nil, geo)
+	return New(store, testFS(), nil, nil, geo, nil)
 }
 
 // decodeGateway pulls the gateway field out of an /api/stats/ip response, and
@@ -102,7 +102,7 @@ func TestIPStatsGatewayLocationWithNilResolver(t *testing.T) {
 
 func newIPHandler(t *testing.T, bans BanSnapshot) (*Handler, *config.Store) {
 	t.Helper()
-	store, err := config.Open(filepath.Join(t.TempDir(), "jev-safety-gateway.db"))
+	store, err := config.Open(filepath.Join(t.TempDir(), "safety-gateway.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -110,7 +110,7 @@ func newIPHandler(t *testing.T, bans BanSnapshot) (*Handler, *config.Store) {
 	if err := store.SetAdminPasswordPlain("secret123"); err != nil {
 		t.Fatalf("set admin password: %v", err)
 	}
-	return New(store, testFS(), nil, bans, nil), store
+	return New(store, testFS(), nil, bans, nil, nil), store
 }
 
 // Per-IP analytics expose per-client traffic volume and block history, so the

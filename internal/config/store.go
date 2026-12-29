@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,34 +19,53 @@ import (
 
 // Store is a thread-safe SQLite-backed configuration and log store.
 type Store struct {
-	db      *sql.DB
-	mu      sync.RWMutex
-	set     Settings     // cached settings
-	ipRules []parsedRule // cached, match-ready persisted IP rules (see iprules.go)
+	db                *sql.DB
+	mu                sync.RWMutex
+	set               Settings
+	channels          []ReviewChannel
+	localRules        []LocalRule
+	localRulesVersion uint64
+	ipRules           []parsedRule
 }
 
 // Open opens (creating if needed) the SQLite database at path and initializes
 // the schema and default rows.
 func Open(path string) (*Store, error) {
-	// Ensure the parent directory exists (sqlite won't create it).
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("create data dir: %w", err)
 		}
 	}
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	dsn := path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)" +
+		"&_pragma=synchronous(NORMAL)&_pragma=cache_size(-20000)&_pragma=temp_store(MEMORY)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	db.SetMaxOpenConns(1) // modernc sqlite: serialize writes, avoids lock churn
+	db.SetMaxOpenConns(1)
+	_ = os.Chmod(path, 0o600)
 	s := &Store{db: db}
 	if err := s.migrate(); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		_ = os.Chmod(p, 0o600)
+	}
 	if err := s.load(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.reloadReviewChannels(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.reloadLocalRules(); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	if err := s.reloadIPRules(); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
@@ -55,46 +75,95 @@ func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) migrate() error {
 	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS kv (
+		`CREATE TABLE IF NOT EXISTS settings (
 			key   TEXT PRIMARY KEY,
 			value TEXT NOT NULL
 		)`,
-		`CREATE TABLE IF NOT EXISTS jev_keys (
-			id         INTEGER PRIMARY KEY AUTOINCREMENT,
-			label      TEXT NOT NULL DEFAULT '',
-			key        TEXT NOT NULL,
-			enabled    INTEGER NOT NULL DEFAULT 1,
-			calls      INTEGER NOT NULL DEFAULT 0,
-			last_used  INTEGER,
-			created_at INTEGER NOT NULL,
-			ok_calls   INTEGER NOT NULL DEFAULT 0,
-			err_calls  INTEGER NOT NULL DEFAULT 0,
-			last_error TEXT NOT NULL DEFAULT ''
+		`CREATE TABLE IF NOT EXISTS review_channels (
+			id                    TEXT PRIMARY KEY,
+			name                  TEXT NOT NULL,
+			provider              TEXT NOT NULL,
+			enabled               INTEGER NOT NULL DEFAULT 1,
+			priority              INTEGER NOT NULL DEFAULT 100,
+			weight                INTEGER NOT NULL DEFAULT 1,
+			max_concurrency       INTEGER NOT NULL DEFAULT 0,
+			timeout_ms            INTEGER NOT NULL DEFAULT 5000,
+			base_url              TEXT NOT NULL DEFAULT '',
+			model                 TEXT NOT NULL DEFAULT '',
+			api_keys              TEXT NOT NULL DEFAULT '[]',
+			access_key_id         TEXT NOT NULL DEFAULT '',
+			access_key_secret     TEXT NOT NULL DEFAULT '',
+			region                TEXT NOT NULL DEFAULT '',
+			instruction           TEXT NOT NULL DEFAULT '',
+			block_threshold       REAL NOT NULL DEFAULT 0.5,
+			suspicious_threshold  REAL NOT NULL DEFAULT 0,
+			block_if_below        INTEGER NOT NULL DEFAULT 1,
+			category_thresholds   TEXT NOT NULL DEFAULT '{}',
+			qwen_actions          TEXT NOT NULL DEFAULT '',
+			action                TEXT NOT NULL DEFAULT 'block',
+			scopes                TEXT NOT NULL DEFAULT '[]',
+			supports_images       INTEGER NOT NULL DEFAULT 0,
+			max_input_chars       INTEGER NOT NULL DEFAULT 0,
+			input_overflow_policy TEXT NOT NULL DEFAULT 'clamp',
+			cooldown_sec          INTEGER NOT NULL DEFAULT 0,
+			rate_limit_rps        REAL NOT NULL DEFAULT 0,
+			rate_limit_burst      INTEGER NOT NULL DEFAULT 0,
+			created_at            INTEGER NOT NULL,
+			updated_at            INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS local_rules (
+			id                TEXT PRIMARY KEY,
+			name              TEXT NOT NULL,
+			category          TEXT NOT NULL DEFAULT 'custom',
+			severity          TEXT NOT NULL DEFAULT 'high',
+			action            TEXT NOT NULL DEFAULT 'off',
+			risk_level        TEXT NOT NULL DEFAULT 'risky',
+			match_type        TEXT NOT NULL DEFAULT 'keywords',
+			scopes            TEXT NOT NULL DEFAULT '["current_user"]',
+			keyword_groups    TEXT NOT NULL DEFAULT '[]',
+			patterns          TEXT NOT NULL DEFAULT '[]',
+			exclusions        TEXT NOT NULL DEFAULT '[]',
+			routes            TEXT NOT NULL DEFAULT '[]',
+			ignore_quoted     INTEGER NOT NULL DEFAULT 1,
+			ignore_negated    INTEGER NOT NULL DEFAULT 1,
+			ignore_discussion INTEGER NOT NULL DEFAULT 1,
+			window_chars      INTEGER NOT NULL DEFAULT 400,
+			min_chars         INTEGER NOT NULL DEFAULT 0,
+			min_matches       INTEGER NOT NULL DEFAULT 1,
+			sort_order        INTEGER NOT NULL DEFAULT 100,
+			created_at        INTEGER NOT NULL,
+			updated_at        INTEGER NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS logs (
-			id          INTEGER PRIMARY KEY AUTOINCREMENT,
-			ts          INTEGER NOT NULL,
-			method      TEXT NOT NULL,
-			path        TEXT NOT NULL,
-			kind        TEXT NOT NULL,
-			decision    TEXT NOT NULL,
-			score       REAL,
-			model       TEXT NOT NULL DEFAULT '',
-			latency_ms  INTEGER NOT NULL DEFAULT 0,
-			ip          TEXT NOT NULL DEFAULT '',
-			reason      TEXT NOT NULL DEFAULT '',
-			snippet     TEXT NOT NULL DEFAULT '',
-			trace_id    TEXT NOT NULL DEFAULT '',
-			inspect_ms  INTEGER,
-			upstream_ms INTEGER
+			id           INTEGER PRIMARY KEY AUTOINCREMENT,
+			ts           INTEGER NOT NULL,
+			trace_id     TEXT NOT NULL DEFAULT '',
+			method       TEXT NOT NULL,
+			path         TEXT NOT NULL,
+			kind         TEXT NOT NULL,
+			decision     TEXT NOT NULL,
+			source       TEXT NOT NULL DEFAULT '',
+			channel_id   TEXT NOT NULL DEFAULT '',
+			channel_name TEXT NOT NULL DEFAULT '',
+			rule_id      TEXT NOT NULL DEFAULT '',
+			rule_name    TEXT NOT NULL DEFAULT '',
+			risk_level   TEXT NOT NULL DEFAULT '',
+			categories   TEXT NOT NULL DEFAULT '',
+			score        REAL,
+			model        TEXT NOT NULL DEFAULT '',
+			latency_ms   INTEGER NOT NULL DEFAULT 0,
+			inspect_ms   INTEGER,
+			upstream_ms  INTEGER,
+			ip           TEXT NOT NULL DEFAULT '',
+			reason       TEXT NOT NULL DEFAULT '',
+			snippet      TEXT NOT NULL DEFAULT '',
+			detail       TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts DESC)`,
-		// Covers the latency percentile query: both columns come from the index,
-		// so the window scan never touches the table rows.
 		`CREATE INDEX IF NOT EXISTS idx_logs_ts_latency ON logs(ts DESC, latency_ms)`,
-		// Persisted IP access rules (manual/CIDR/permanent bans + allowlist). The
-		// unique index on (pattern,kind) backs the upsert in AddIPRule so re-banning
-		// the same target refreshes its expiry instead of stacking duplicate rows.
+		`CREATE INDEX IF NOT EXISTS idx_logs_ts_source ON logs(ts DESC, source)`,
+		`CREATE INDEX IF NOT EXISTS idx_logs_source_ts ON logs(source, ts DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_logs_ip_ts ON logs(ip, ts DESC)`,
 		`CREATE TABLE IF NOT EXISTS ip_rules (
 			id         INTEGER PRIMARY KEY AUTOINCREMENT,
 			pattern    TEXT NOT NULL,
@@ -105,23 +174,31 @@ func (s *Store) migrate() error {
 			created_at INTEGER NOT NULL
 		)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern, kind)`,
+		// New project: old tables are not part of the schema.
+		`DROP TABLE IF EXISTS jev_keys`,
+		`DROP TABLE IF EXISTS kv`,
 	}
 	for _, q := range stmts {
 		if _, err := s.db.Exec(q); err != nil {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
-	// Additive columns for databases created by an earlier build. SQLite has no
-	// "ADD COLUMN IF NOT EXISTS", so each one is checked against the table first;
-	// every added column is nullable or carries a default, which is what lets an
-	// existing row (and an older binary reading the same file) keep working.
 	additive := []struct{ table, column, ddl string }{
 		{"logs", "trace_id", `ALTER TABLE logs ADD COLUMN trace_id TEXT NOT NULL DEFAULT ''`},
 		{"logs", "inspect_ms", `ALTER TABLE logs ADD COLUMN inspect_ms INTEGER`},
 		{"logs", "upstream_ms", `ALTER TABLE logs ADD COLUMN upstream_ms INTEGER`},
-		{"jev_keys", "ok_calls", `ALTER TABLE jev_keys ADD COLUMN ok_calls INTEGER NOT NULL DEFAULT 0`},
-		{"jev_keys", "err_calls", `ALTER TABLE jev_keys ADD COLUMN err_calls INTEGER NOT NULL DEFAULT 0`},
-		{"jev_keys", "last_error", `ALTER TABLE jev_keys ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`},
+		{"logs", "source", `ALTER TABLE logs ADD COLUMN source TEXT NOT NULL DEFAULT ''`},
+		{"logs", "channel_id", `ALTER TABLE logs ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''`},
+		{"logs", "channel_name", `ALTER TABLE logs ADD COLUMN channel_name TEXT NOT NULL DEFAULT ''`},
+		{"logs", "rule_id", `ALTER TABLE logs ADD COLUMN rule_id TEXT NOT NULL DEFAULT ''`},
+		{"logs", "rule_name", `ALTER TABLE logs ADD COLUMN rule_name TEXT NOT NULL DEFAULT ''`},
+		{"logs", "risk_level", `ALTER TABLE logs ADD COLUMN risk_level TEXT NOT NULL DEFAULT ''`},
+		{"logs", "categories", `ALTER TABLE logs ADD COLUMN categories TEXT NOT NULL DEFAULT ''`},
+		{"logs", "detail", `ALTER TABLE logs ADD COLUMN detail TEXT NOT NULL DEFAULT ''`},
+		{"review_channels", "cooldown_sec", `ALTER TABLE review_channels ADD COLUMN cooldown_sec INTEGER NOT NULL DEFAULT 0`},
+		{"review_channels", "api_keys", `ALTER TABLE review_channels ADD COLUMN api_keys TEXT NOT NULL DEFAULT '[]'`},
+		{"review_channels", "rate_limit_rps", `ALTER TABLE review_channels ADD COLUMN rate_limit_rps REAL NOT NULL DEFAULT 0`},
+		{"review_channels", "rate_limit_burst", `ALTER TABLE review_channels ADD COLUMN rate_limit_burst INTEGER NOT NULL DEFAULT 0`},
 	}
 	for _, c := range additive {
 		has, err := s.hasColumn(c.table, c.column)
@@ -135,17 +212,17 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)
 		}
 	}
-	// Seed default settings if absent.
-	if _, err := s.getKV("settings"); errors.Is(err, sql.ErrNoRows) {
+	if _, err := s.getSetting("settings"); errors.Is(err, sql.ErrNoRows) {
 		if err := s.saveSettings(DefaultSettings()); err != nil {
 			return err
 		}
 	}
+	if _, err := s.getSetting("schema_version"); errors.Is(err, sql.ErrNoRows) {
+		_ = s.setSetting("schema_version", "1")
+	}
 	return nil
 }
 
-// hasColumn reports whether table already carries column, using the table_info
-// pragma (the only portable way to ask SQLite about a column).
 func (s *Store) hasColumn(table, column string) (bool, error) {
 	rows, err := s.db.Query(`SELECT name FROM pragma_table_info(?)`, table)
 	if err != nil {
@@ -165,34 +242,32 @@ func (s *Store) hasColumn(table, column string) (bool, error) {
 }
 
 func (s *Store) load() error {
-	raw, err := s.getKV("settings")
+	raw, err := s.getSetting("settings")
 	if err != nil {
 		return err
 	}
-	// Decode on top of the defaults so a key that is absent from the stored blob
-	// (a setting added by a newer build) keeps its default instead of silently
-	// becoming the zero value — a bool would otherwise read as "off".
 	set := DefaultSettings()
 	if err := json.Unmarshal([]byte(raw), &set); err != nil {
 		return fmt.Errorf("decode settings: %w", err)
 	}
+	normalizeSettings(&set)
 	s.mu.Lock()
 	s.set = set
 	s.mu.Unlock()
 	return nil
 }
 
-// --- kv helpers ---
+// --- settings kv helpers ---
 
-func (s *Store) getKV(key string) (string, error) {
+func (s *Store) getSetting(key string) (string, error) {
 	var v string
-	err := s.db.QueryRow(`SELECT value FROM kv WHERE key=?`, key).Scan(&v)
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&v)
 	return v, err
 }
 
-func (s *Store) setKV(key, value string) error {
+func (s *Store) setSetting(key, value string) error {
 	_, err := s.db.Exec(
-		`INSERT INTO kv(key,value) VALUES(?,?)
+		`INSERT INTO settings(key,value) VALUES(?,?)
 		 ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
 	return err
 }
@@ -203,7 +278,9 @@ func (s *Store) setKV(key, value string) error {
 func (s *Store) Settings() Settings {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.set
+	out := s.set
+	out.ReviewScopes = append([]string(nil), s.set.ReviewScopes...)
+	return out
 }
 
 func (s *Store) saveSettings(set Settings) error {
@@ -211,7 +288,7 @@ func (s *Store) saveSettings(set Settings) error {
 	if err != nil {
 		return err
 	}
-	if err := s.setKV("settings", string(b)); err != nil {
+	if err := s.setSetting("settings", string(b)); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -220,19 +297,90 @@ func (s *Store) saveSettings(set Settings) error {
 	return nil
 }
 
-// UpdateSettings persists new settings after basic validation.
-func (s *Store) UpdateSettings(set Settings) error {
-	if set.SafetyThreshold < 0 || set.SafetyThreshold > 1 {
-		return errors.New("safety_threshold must be between 0 and 1")
+func normalizeSettings(set *Settings) {
+	if len(set.ReviewScopes) == 0 {
+		set.ReviewScopes = []string{"latest_turn"}
+	}
+	if set.ImageReviewMode == "" {
+		set.ImageReviewMode = "exclude"
+	}
+	if set.ImageFailPolicy == "" {
+		set.ImageFailPolicy = "inherit"
+	}
+	if set.SuspiciousAction == "" {
+		set.SuspiciousAction = "allow"
 	}
 	if set.MaxStateChars <= 0 {
-		set.MaxStateChars = 16000
+		set.MaxStateChars = DefaultMaxStateChars
 	}
-	if set.JEVTimeoutMS <= 0 {
-		set.JEVTimeoutMS = 8000
+	if set.DedupMaxEntries <= 0 {
+		set.DedupMaxEntries = DefaultDedupMaxEntries
 	}
-	if set.JEVModel == "" {
-		set.JEVModel = "jev-latest"
+	if set.MultipartMaxFieldKB <= 0 {
+		set.MultipartMaxFieldKB = DefaultMultipartMaxFieldKB
+	}
+	if set.ExtractMaxChars == 0 {
+		set.ExtractMaxChars = DefaultExtractMaxChars
+	}
+	if set.InspectMaxBodyBytes == 0 {
+		set.InspectMaxBodyBytes = DefaultInspectMaxBodyBytes
+	}
+	if set.ResponseMaxBodyBytes == 0 {
+		set.ResponseMaxBodyBytes = DefaultResponseMaxBodyBytes
+	}
+	if set.LocalRulesMaxScanChars == 0 {
+		set.LocalRulesMaxScanChars = DefaultLocalRulesMaxScanChars
+	}
+	if set.LocalRuleMaxBytes == 0 {
+		set.LocalRuleMaxBytes = DefaultLocalRuleMaxBytes
+	}
+	if set.LocalRuleMaxRegexInstructions == 0 {
+		set.LocalRuleMaxRegexInstructions = DefaultLocalRuleMaxRegexInst
+	}
+	if set.LocalRulesMaxHits == 0 {
+		set.LocalRulesMaxHits = DefaultLocalRulesMaxHits
+	}
+	if set.LocalRulesMaxContextChars == 0 {
+		set.LocalRulesMaxContextChars = DefaultLocalRulesMaxContext
+	}
+	if set.LocalRulesMaxEvents == 0 {
+		set.LocalRulesMaxEvents = DefaultLocalRulesMaxEvents
+	}
+	if set.LocalRulesBatchMax == 0 {
+		set.LocalRulesBatchMax = DefaultLocalRulesBatchMax
+	}
+	if set.ReviewChannelMaxAPIKeys == 0 {
+		set.ReviewChannelMaxAPIKeys = DefaultReviewChannelMaxKeys
+	}
+	if set.ImageMaxCount == 0 {
+		set.ImageMaxCount = DefaultImageMaxCount
+	}
+	if set.ImageMaxBytes == 0 {
+		set.ImageMaxBytes = DefaultImageMaxBytes
+	}
+	if set.ImageMaxTotalBytes == 0 {
+		set.ImageMaxTotalBytes = DefaultImageMaxTotalBytes
+	}
+	if set.AbuseMaxTrackerEntries == 0 {
+		set.AbuseMaxTrackerEntries = DefaultAbuseMaxTracker
+	}
+	if set.AbuseMaxStrikesPerIP == 0 {
+		set.AbuseMaxStrikesPerIP = DefaultAbuseMaxStrikesPerIP
+	}
+	if set.AuditQueueSize <= 0 {
+		set.AuditQueueSize = DefaultAuditQueueSize
+	}
+	if set.AuditBatchSize <= 0 {
+		set.AuditBatchSize = DefaultAuditBatchSize
+	}
+	if set.AuditFlushIntervalMS <= 0 {
+		set.AuditFlushIntervalMS = DefaultAuditFlushIntervalMS
+	}
+	if set.ReviewQueueTimeoutMS <= 0 {
+		set.ReviewQueueTimeoutMS = 2000
+	}
+	if set.DedupEnabled && set.DedupWindowSec <= 0 {
+		set.DedupWindowSec = 60
 	}
 	if set.AbuseEnabled {
 		if set.AbuseWindowSec <= 0 {
@@ -245,26 +393,235 @@ func (s *Store) UpdateSettings(set Settings) error {
 			set.AbuseBanSec = 300
 		}
 	}
-	if set.DedupEnabled && set.DedupWindowSec <= 0 {
-		set.DedupWindowSec = 60
+	if set.BlockMessage == "" {
+		set.BlockMessage = DefaultSettings().BlockMessage
 	}
-	// Canonicalize the path prefixes through the same parser the proxy matches
-	// with, so what the console reads back is what the gate enforces. This is
-	// load-bearing, not cosmetic: a bare "v1" would be stored verbatim and then
-	// never match a path (which always starts with "/"), silently rejecting the
-	// very traffic the operator meant to allow. PathPrefixList fixes the leading
-	// slash and falls back to the default when nothing usable is left.
 	if set.PathAllowlistEnabled {
 		set.PathAllowlistPrefixes = strings.Join(set.PathPrefixList(), ",")
 	}
+	set.TrustedProxies = strings.TrimSpace(set.TrustedProxies)
+}
+
+func validateSettings(set Settings) error {
+	if set.MaxStateChars < 1 || set.MaxStateChars > MaxInputCharsLimit {
+		return fmt.Errorf("max_state_chars must be between 1 and %d", MaxInputCharsLimit)
+	}
+	if set.DedupMaxEntries < 100 || set.DedupMaxEntries > MaxDedupMaxEntries {
+		return fmt.Errorf("dedup_max_entries must be between 100 and %d", MaxDedupMaxEntries)
+	}
+	if set.ReviewCooldownSec < 0 || set.ReviewCooldownSec > 86400 {
+		return errors.New("review_cooldown_sec must be between 0 and 86400")
+	}
+	if set.ReviewCooldownRateLimitSec < 0 || set.ReviewCooldownRateLimitSec > 86400 {
+		return errors.New("review_cooldown_rate_limit_sec must be between 0 and 86400")
+	}
+	if set.ReviewCooldownAuthSec < 0 || set.ReviewCooldownAuthSec > 86400 {
+		return errors.New("review_cooldown_auth_sec must be between 0 and 86400")
+	}
+	if set.ReviewRetryAfterMaxSec < 0 || set.ReviewRetryAfterMaxSec > 86400 {
+		return errors.New("review_retry_after_max_sec must be between 0 and 86400")
+	}
+	if set.ReviewMaxConcurrency < 0 || set.ReviewMaxConcurrency > 10000 {
+		return errors.New("review_max_concurrency must be between 0 and 10000")
+	}
+	if set.ReviewQueueTimeoutMS < 0 || set.ReviewQueueTimeoutMS > 60000 {
+		return errors.New("review_queue_timeout_ms must be between 0 and 60000")
+	}
+	if set.InspectMaxConcurrency < 0 || set.InspectMaxConcurrency > 10000 {
+		return errors.New("inspect_max_concurrency must be between 0 and 10000")
+	}
+	if set.InspectMaxBytes < 0 || set.InspectMaxBytes > 1<<30 {
+		return errors.New("inspect_max_bytes must be between 0 and 1073741824")
+	}
+	if set.MultipartMaxFieldKB < MinMultipartMaxFieldKB || set.MultipartMaxFieldKB > MaxMultipartMaxFieldKB {
+		return fmt.Errorf("multipart_max_field_kb must be between %d and %d", MinMultipartMaxFieldKB, MaxMultipartMaxFieldKB)
+	}
+	if set.ExtractMaxChars < 1 {
+		return errors.New("extract_max_chars must be at least 1")
+	}
+	if set.InspectMaxBodyBytes < 1 || set.InspectMaxBodyBytes > 1<<30 {
+		return errors.New("inspect_max_body_bytes must be between 1 and 1073741824")
+	}
+	if set.ResponseMaxBodyBytes < 1 || set.ResponseMaxBodyBytes > 1<<30 {
+		return errors.New("response_max_body_bytes must be between 1 and 1073741824")
+	}
+	if set.LocalRulesMaxScanChars < 1 {
+		return errors.New("local_rules_max_scan_chars must be at least 1")
+	}
+	if set.LocalRuleMaxBytes < 1 || set.LocalRuleMaxBytes > 1<<30 {
+		return errors.New("local_rule_max_bytes must be between 1 and 1073741824")
+	}
+	if set.LocalRuleMaxRegexInstructions < 1 {
+		return errors.New("local_rule_max_regex_instructions must be at least 1")
+	}
+	if set.LocalRulesMaxHits < 1 {
+		return errors.New("local_rules_max_hits must be at least 1")
+	}
+	if set.LocalRulesMaxContextChars < 1 {
+		return errors.New("local_rules_max_context_chars must be at least 1")
+	}
+	if set.LocalRulesMaxEvents < 1 {
+		return errors.New("local_rules_max_events must be at least 1")
+	}
+	if set.LocalRulesBatchMax < 1 {
+		return errors.New("local_rules_batch_max must be at least 1")
+	}
+	if set.ReviewChannelMaxAPIKeys < 1 || set.ReviewChannelMaxAPIKeys > 100000 {
+		return errors.New("review_channel_max_api_keys must be between 1 and 100000")
+	}
+	if set.ImageMaxCount < 1 || set.ImageMaxCount > 100000 {
+		return errors.New("image_max_count must be between 1 and 100000")
+	}
+	if set.ImageMaxBytes < 1 || set.ImageMaxBytes > 1<<30 {
+		return errors.New("image_max_bytes must be between 1 and 1073741824")
+	}
+	if set.ImageMaxTotalBytes < 1 || set.ImageMaxTotalBytes > 1<<30 {
+		return errors.New("image_max_total_bytes must be between 1 and 1073741824")
+	}
+	if set.AbuseMaxTrackerEntries < 1 {
+		return errors.New("abuse_max_tracker_entries must be at least 1")
+	}
+	if set.AbuseMaxStrikesPerIP < 1 {
+		return errors.New("abuse_max_strikes_per_ip must be at least 1")
+	}
+	if set.AuditQueueSize < MinAuditQueueSize || set.AuditQueueSize > MaxAuditQueueSize {
+		return fmt.Errorf("audit_queue_size must be between %d and %d", MinAuditQueueSize, MaxAuditQueueSize)
+	}
+	if set.AuditBatchSize < MinAuditBatchSize || set.AuditBatchSize > MaxAuditBatchSize {
+		return fmt.Errorf("audit_batch_size must be between %d and %d", MinAuditBatchSize, MaxAuditBatchSize)
+	}
+	if set.AuditFlushIntervalMS < MinAuditFlushIntervalMS || set.AuditFlushIntervalMS > MaxAuditFlushIntervalMS {
+		return fmt.Errorf("audit_flush_interval_ms must be between %d and %d", MinAuditFlushIntervalMS, MaxAuditFlushIntervalMS)
+	}
+	switch set.ImageReviewMode {
+	case "exclude", "mixed", "separate":
+	default:
+		return errors.New("image_review_mode must be exclude, mixed or separate")
+	}
+	switch set.ImageFailPolicy {
+	case "inherit", "allow", "error":
+	default:
+		return errors.New("image_fail_policy must be inherit, allow or error")
+	}
+	switch set.SuspiciousAction {
+	case "allow", "block":
+	default:
+		return errors.New("suspicious_action must be allow or block")
+	}
+	if len(set.ReviewScopes) == 0 {
+		return errors.New("review_scopes must contain at least one scope")
+	}
+	seen := map[string]bool{}
+	for _, sc := range set.ReviewScopes {
+		if !validScopeString(sc) {
+			return fmt.Errorf("invalid review scope %q", sc)
+		}
+		if seen[sc] {
+			return fmt.Errorf("duplicate review scope %q", sc)
+		}
+		seen[sc] = true
+	}
+	if set.LogRetentionDays < 0 || set.LogRetentionDays > 3650 {
+		return errors.New("log_retention_days must be between 0 and 3650")
+	}
+	if set.AbuseEnabled {
+		if set.AbuseWindowSec < 1 || set.AbuseWindowSec > 86400 {
+			return errors.New("abuse_window_sec must be between 1 and 86400")
+		}
+		if set.AbuseMaxHarmful < 1 || set.AbuseMaxHarmful > 1000 {
+			return errors.New("abuse_max_harmful must be between 1 and 1000")
+		}
+		if set.AbuseBanSec < 1 || set.AbuseBanSec > 2592000 {
+			return errors.New("abuse_ban_sec must be between 1 and 2592000")
+		}
+	}
+	if set.DedupEnabled && (set.DedupWindowSec < 1 || set.DedupWindowSec > 86400) {
+		return errors.New("dedup_window_sec must be between 1 and 86400")
+	}
+	if len([]rune(set.BlockMessage)) > 2000 {
+		return errors.New("block_message must be at most 2000 characters")
+	}
+	if set.UpstreamBaseURL != "" {
+		if err := ValidateBaseURL(set.UpstreamBaseURL); err != nil {
+			return fmt.Errorf("upstream_base_url: %w", err)
+		}
+	}
+	prefixes := set.PathPrefixList()
+	if len(prefixes) > 64 {
+		return errors.New("path_allowlist_prefixes must have at most 64 entries")
+	}
+	for _, p := range prefixes {
+		if len([]rune(p)) > 256 {
+			return errors.New("each path prefix must be at most 256 characters")
+		}
+	}
+	if set.TrustedProxies != "" {
+		for _, part := range strings.Split(set.TrustedProxies, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if strings.Contains(part, "/") {
+				if _, err := netip.ParsePrefix(part); err != nil {
+					return fmt.Errorf("invalid trusted_proxies CIDR %q", part)
+				}
+			} else if _, err := netip.ParseAddr(part); err != nil {
+				return fmt.Errorf("invalid trusted_proxies address %q", part)
+			}
+		}
+	}
+	return nil
+}
+
+// UpdateSettings validates and persists new settings.
+func (s *Store) UpdateSettings(set Settings) error {
+	normalizeSettings(&set)
+	if err := validateSettings(set); err != nil {
+		return err
+	}
 	return s.saveSettings(set)
+}
+
+// PatchSettings merges a JSON object onto the current settings and validates
+// the result. Unknown keys are rejected so a typo cannot silently do nothing.
+func (s *Store) PatchSettings(patch map[string]json.RawMessage) (Settings, error) {
+	current := s.Settings()
+	raw, err := json.Marshal(current)
+	if err != nil {
+		return Settings{}, err
+	}
+	fields := map[string]json.RawMessage{}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return Settings{}, err
+	}
+	for k, v := range patch {
+		if _, ok := fields[k]; !ok {
+			return Settings{}, fmt.Errorf("unknown setting %q", k)
+		}
+		fields[k] = v
+	}
+	merged, err := json.Marshal(fields)
+	if err != nil {
+		return Settings{}, err
+	}
+	var next Settings
+	if err := json.Unmarshal(merged, &next); err != nil {
+		return Settings{}, fmt.Errorf("invalid settings: %w", err)
+	}
+	if err := validateSettings(next); err != nil {
+		return Settings{}, err
+	}
+	if err := s.UpdateSettings(next); err != nil {
+		return Settings{}, err
+	}
+	return s.Settings(), nil
 }
 
 // --- admin password ---
 
 // AdminHash returns the stored bcrypt hash, or "" if unset.
 func (s *Store) AdminHash() string {
-	v, err := s.getKV("admin_hash")
+	v, err := s.getSetting("admin_hash")
 	if err != nil {
 		return ""
 	}
@@ -272,7 +629,36 @@ func (s *Store) AdminHash() string {
 }
 
 // SetAdminHash stores the bcrypt hash of the admin password.
-func (s *Store) SetAdminHash(hash string) error { return s.setKV("admin_hash", hash) }
+func (s *Store) SetAdminHash(hash string) error { return s.setSetting("admin_hash", hash) }
+
+// SetAdminHashIfEmpty atomically sets the admin hash only when none is stored.
+func (s *Store) SetAdminHashIfEmpty(hash string) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var cur string
+	err = tx.QueryRow(`SELECT value FROM settings WHERE key='admin_hash'`).Scan(&cur)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		if _, err := tx.Exec(`INSERT INTO settings(key,value) VALUES('admin_hash',?)`, hash); err != nil {
+			return false, err
+		}
+	case err != nil:
+		return false, err
+	case cur != "":
+		return false, nil
+	default:
+		if _, err := tx.Exec(`UPDATE settings SET value=? WHERE key='admin_hash'`, hash); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
 // SetAdminPasswordPlain hashes and stores a plaintext admin password.
 func (s *Store) SetAdminPasswordPlain(pw string) error {
@@ -280,122 +666,11 @@ func (s *Store) SetAdminPasswordPlain(pw string) error {
 	if err != nil {
 		return err
 	}
-	return s.setKV("admin_hash", string(b))
+	return s.SetAdminHash(string(b))
 }
 
-// --- JEV keys ---
-
-func maskKey(k string) string {
-	if len(k) <= 12 {
-		return "****"
-	}
-	return k[:9] + "…" + k[len(k)-6:]
-}
-
-// ListKeys returns all JEV keys (values masked).
-func (s *Store) ListKeys(reveal bool) ([]JEVKey, error) {
-	rows, err := s.db.Query(
-		`SELECT id,label,key,enabled,calls,last_used,created_at,ok_calls,err_calls,last_error
-		 FROM jev_keys ORDER BY id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []JEVKey
-	for rows.Next() {
-		var k JEVKey
-		var enabled int
-		var lastUsed sql.NullInt64
-		var created int64
-		if err := rows.Scan(&k.ID, &k.Label, &k.Key, &enabled, &k.Calls, &lastUsed, &created,
-			&k.OKCalls, &k.ErrCalls, &k.LastError); err != nil {
-			return nil, err
-		}
-		k.Enabled = enabled == 1
-		k.Masked = maskKey(k.Key)
-		if !reveal {
-			k.Key = ""
-		}
-		if lastUsed.Valid {
-			t := time.UnixMilli(lastUsed.Int64)
-			k.LastUsed = &t
-		}
-		k.CreatedAt = time.UnixMilli(created)
-		out = append(out, k)
-	}
-	return out, rows.Err()
-}
-
-// EnabledKeys returns the raw values of enabled keys, in id order.
-func (s *Store) EnabledKeys() ([]JEVKey, error) {
-	rows, err := s.db.Query(
-		`SELECT id,key FROM jev_keys WHERE enabled=1 ORDER BY id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []JEVKey
-	for rows.Next() {
-		var k JEVKey
-		if err := rows.Scan(&k.ID, &k.Key); err != nil {
-			return nil, err
-		}
-		out = append(out, k)
-	}
-	return out, rows.Err()
-}
-
-// AddKey inserts a new JEV key.
-func (s *Store) AddKey(label, key string) (int64, error) {
-	if key == "" {
-		return 0, errors.New("key is required")
-	}
-	res, err := s.db.Exec(
-		`INSERT INTO jev_keys(label,key,enabled,created_at) VALUES(?,?,1,?)`,
-		label, key, time.Now().UnixMilli())
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
-}
-
-// SetKeyEnabled toggles a key.
-func (s *Store) SetKeyEnabled(id int64, enabled bool) error {
-	e := 0
-	if enabled {
-		e = 1
-	}
-	_, err := s.db.Exec(`UPDATE jev_keys SET enabled=? WHERE id=?`, e, id)
-	return err
-}
-
-// DeleteKey removes a key.
-func (s *Store) DeleteKey(id int64) error {
-	_, err := s.db.Exec(`DELETE FROM jev_keys WHERE id=?`, id)
-	return err
-}
-
-// MarkKeyResult records the outcome of one attempt made with a key: a success
-// bumps the call and success counters and refreshes last_used; a failure bumps
-// the call and failure counters and stores the message for diagnosis. Every
-// attempt counts, including the retryable ones (401/429/529, network errors)
-// that make the client rotate to the next key — the failure belongs to the key
-// that produced it. Failures are ignored (a key-health counter must never break
-// the evaluation path).
-func (s *Store) MarkKeyResult(id int64, ok bool, errMsg string) {
-	if ok {
-		_, _ = s.db.Exec(`UPDATE jev_keys SET calls=calls+1,ok_calls=ok_calls+1,last_used=? WHERE id=?`,
-			time.Now().UnixMilli(), id)
-		return
-	}
-	_, _ = s.db.Exec(`UPDATE jev_keys SET calls=calls+1,err_calls=err_calls+1,last_error=? WHERE id=?`,
-		truncateRunes(errMsg, 300), id)
-}
-
-// truncateRunes cuts s to at most n runes, so a long upstream error body cannot
-// bloat the key row (and the console's rendering of it).
 func truncateRunes(s string, n int) string {
-	if len(s) <= n { // byte length is an upper bound on rune count
+	if len(s) <= n {
 		return s
 	}
 	r := []rune(s)
@@ -407,22 +682,22 @@ func truncateRunes(s string, n int) string {
 
 // --- logs ---
 
-// logColumns is the explicit column list every log read shares. Naming the
-// columns (rather than SELECT *) is what keeps an older binary working against
-// a database whose table gained columns.
-const logColumns = `id,ts,method,path,kind,decision,score,model,latency_ms,ip,reason,snippet,trace_id,inspect_ms,upstream_ms`
+const logColumns = `id,ts,trace_id,method,path,kind,decision,source,channel_id,channel_name,rule_id,rule_name,risk_level,categories,score,model,latency_ms,inspect_ms,upstream_ms,ip,reason,snippet,detail`
 
-// AddLog appends a request outcome and returns the new row id (0 when the insert
-// failed). Failures are ignored (logging is best-effort) — but the id is returned
-// so the caller can complete the row after forwarding with UpdateLogForward.
+// AddLog appends a request outcome and returns the new row id (0 on failure).
 func (s *Store) AddLog(e LogEntry) int64 {
+	if e.TS.IsZero() {
+		e.TS = time.Now()
+	}
 	res, err := s.db.Exec(
-		`INSERT INTO logs(ts,method,path,kind,decision,score,model,latency_ms,ip,reason,snippet,
-		                  trace_id,inspect_ms,upstream_ms)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		e.TS.UnixMilli(), e.Method, e.Path, e.Kind, e.Decision, nullFloat(e.Score),
-		e.Model, e.LatencyMS, e.IP, e.Reason, e.Snippet,
-		e.TraceID, nullInt(e.InspectMS), nullInt(e.UpstreamMS))
+		`INSERT INTO logs(ts,trace_id,method,path,kind,decision,source,channel_id,channel_name,
+		                  rule_id,rule_name,risk_level,categories,score,model,latency_ms,inspect_ms,
+		                  upstream_ms,ip,reason,snippet,detail)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		e.TS.UnixMilli(), e.TraceID, e.Method, e.Path, e.Kind, e.Decision, e.Source,
+		e.ChannelID, e.ChannelName, e.RuleID, e.RuleName, e.RiskLevel, e.Categories,
+		nullFloat(e.Score), e.Model, e.LatencyMS, nullInt(e.InspectMS), nullInt(e.UpstreamMS),
+		e.IP, e.Reason, e.Snippet, e.Detail)
 	if err != nil {
 		return 0
 	}
@@ -433,20 +708,23 @@ func (s *Store) AddLog(e LogEntry) int64 {
 	return id
 }
 
-// UpdateLogForward completes a log row once the upstream leg is known: the time
-// to the upstream's first byte, and the row's total, which becomes the inspect
-// phase plus that leg. Rows that are never forwarded (blocked, banned) simply
-// keep the total they were inserted with, and their upstream_ms stays NULL.
-//
-// Best-effort like AddLog: the request has already been served by the time this
-// runs, so a failed update must not surface anywhere. A row id of 0 (the insert
-// failed) is a no-op.
+// UpdateLogForward completes a log row once the upstream leg is known.
 func (s *Store) UpdateLogForward(id int64, upstreamMS, totalMS int64) {
 	if id <= 0 {
 		return
 	}
 	_, _ = s.db.Exec(`UPDATE logs SET upstream_ms=?,latency_ms=? WHERE id=?`,
 		upstreamMS, totalMS, id)
+}
+
+// UpdateLogForwardByTrace completes a log row by trace id (used by the async
+// audit writer, which does not know the row id at enqueue time).
+func (s *Store) UpdateLogForwardByTrace(traceID string, upstreamMS, totalMS int64) {
+	if traceID == "" {
+		return
+	}
+	_, _ = s.db.Exec(`UPDATE logs SET upstream_ms=?,latency_ms=? WHERE trace_id=?`,
+		upstreamMS, totalMS, traceID)
 }
 
 func nullFloat(f *float64) interface{} {
@@ -463,15 +741,15 @@ func nullInt(v *int64) interface{} {
 	return *v
 }
 
-// scanLog decodes one log row selected with logColumns, from *sql.Row or *sql.Rows.
 func scanLog(sc interface{ Scan(...any) error }) (LogEntry, error) {
 	var e LogEntry
 	var ts int64
 	var score sql.NullFloat64
 	var inspect, upstream sql.NullInt64
-	if err := sc.Scan(&e.ID, &ts, &e.Method, &e.Path, &e.Kind, &e.Decision,
-		&score, &e.Model, &e.LatencyMS, &e.IP, &e.Reason, &e.Snippet,
-		&e.TraceID, &inspect, &upstream); err != nil {
+	if err := sc.Scan(&e.ID, &ts, &e.TraceID, &e.Method, &e.Path, &e.Kind, &e.Decision,
+		&e.Source, &e.ChannelID, &e.ChannelName, &e.RuleID, &e.RuleName, &e.RiskLevel,
+		&e.Categories, &score, &e.Model, &e.LatencyMS, &inspect, &upstream, &e.IP,
+		&e.Reason, &e.Snippet, &e.Detail); err != nil {
 		return e, err
 	}
 	e.TS = time.UnixMilli(ts)
@@ -490,29 +768,23 @@ func scanLog(sc interface{ Scan(...any) error }) (LogEntry, error) {
 	return e, nil
 }
 
-// LogFilter describes filtering and pagination for a log query. Zero-valued
-// fields mean "no constraint" (except Limit/Offset which are normalized).
-//
-// The three text conditions differ on purpose, matching how the console offers
-// them: Model comes from a dropdown of values that exist in the log, so it is an
-// exact match (a substring would also drag in every longer model sharing the
-// prefix); IP is typed and matches by prefix, so both a full address and a
-// "194.26." style fragment work; Path is typed and matches as a substring, so a
-// leading fragment finds the endpoints under it.
+// LogFilter describes filtering and pagination for a log query.
 type LogFilter struct {
-	Limit    int    // page size; normalized to [1,1000], default 50
-	Offset   int    // records to skip; negatives treated as 0
-	Decision string // exact decision match: allow|block|skip|error; "" = any
-	Model    string // exact match on model; "" = any
-	Path     string // substring match on path; "" = any
-	IP       string // prefix match on ip ("194.26.*" and "127.0.0.1" both work); "" = any
-	Query    string // keyword substring across path/model/ip/reason/snippet; "" = any
-	Since    int64  // unix ms lower bound (ts >= Since); <=0 = no bound
+	Limit     int
+	Offset    int
+	Decision  string
+	Source    string
+	ChannelID string
+	RuleID    string
+	RiskLevel string
+	Category  string
+	Model     string
+	Path      string
+	IP        string
+	Query     string
+	Since     int64
 }
 
-// logWhere builds the shared WHERE clause and bound arguments for a LogFilter.
-// All user-supplied values are bound as parameters to avoid SQL injection; the
-// caller appends LIMIT/OFFSET for a page query, or nothing for a stream.
 func logWhere(f LogFilter) (string, []interface{}) {
 	where := ""
 	args := []interface{}{}
@@ -528,6 +800,21 @@ func logWhere(f LogFilter) (string, []interface{}) {
 	if f.Decision != "" {
 		add("decision=?", f.Decision)
 	}
+	if f.Source != "" {
+		add("source=?", f.Source)
+	}
+	if f.ChannelID != "" {
+		add("channel_id=?", f.ChannelID)
+	}
+	if f.RuleID != "" {
+		add("rule_id=?", f.RuleID)
+	}
+	if f.RiskLevel != "" {
+		add("risk_level=?", f.RiskLevel)
+	}
+	if f.Category != "" {
+		add("(','||categories||',') LIKE ? ESCAPE '\\'", "%,"+likeEscape(f.Category)+",%")
+	}
 	if f.Model != "" {
 		add("model=?", f.Model)
 	}
@@ -541,9 +828,8 @@ func logWhere(f LogFilter) (string, []interface{}) {
 	}
 	if f.Query != "" {
 		kw := "%" + likeEscape(f.Query) + "%"
-		add("(path LIKE ? ESCAPE '\\' OR model LIKE ? ESCAPE '\\' OR ip LIKE ? ESCAPE '\\' OR reason LIKE ? ESCAPE '\\' OR snippet LIKE ? ESCAPE '\\')", kw)
-		// add() only appends one arg; append the remaining four for the OR group.
-		args = append(args, kw, kw, kw, kw)
+		add("(path LIKE ? ESCAPE '\\' OR model LIKE ? ESCAPE '\\' OR ip LIKE ? ESCAPE '\\' OR reason LIKE ? ESCAPE '\\' OR snippet LIKE ? ESCAPE '\\' OR source LIKE ? ESCAPE '\\' OR channel_name LIKE ? ESCAPE '\\' OR rule_name LIKE ? ESCAPE '\\' OR categories LIKE ? ESCAPE '\\')", kw)
+		args = append(args, kw, kw, kw, kw, kw, kw, kw, kw)
 	}
 	if f.Since > 0 {
 		add("ts>=?", f.Since)
@@ -562,14 +848,11 @@ func (s *Store) QueryLogs(f LogFilter) ([]LogEntry, int64, error) {
 	if offset < 0 {
 		offset = 0
 	}
-
 	where, args := logWhere(f)
-
 	var total int64
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM logs`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-
 	pageArgs := append(append([]interface{}{}, args...), limit, offset)
 	rows, err := s.db.Query(
 		`SELECT `+logColumns+` FROM logs`+where+` ORDER BY id DESC LIMIT ? OFFSET ?`, pageArgs...)
@@ -588,11 +871,7 @@ func (s *Store) QueryLogs(f LogFilter) ([]LogEntry, int64, error) {
 	return out, total, rows.Err()
 }
 
-// StreamLogs calls fn for every log entry matching filter, oldest first, without
-// loading the result set into memory — the CSV export path, where the response
-// is written out row by row anyway. It stops at the first error from fn (or from
-// the query) and returns it; Limit/Offset are ignored, so the caller is
-// responsible for bounding the window (see the export handler).
+// StreamLogs calls fn for every log entry matching filter, oldest first.
 func (s *Store) StreamLogs(f LogFilter, fn func(LogEntry) error) error {
 	where, args := logWhere(f)
 	rows, err := s.db.Query(
@@ -613,16 +892,9 @@ func (s *Store) StreamLogs(f LogFilter, fn func(LogEntry) error) error {
 	return rows.Err()
 }
 
-// modelChoicesMax bounds the model dropdown: enough to be useful, small enough
-// that the response and the rendered option list stay bounded.
 const modelChoicesMax = 200
 
-// LogModels returns the model values present in the log with their occurrence
-// counts, most frequent first, for building the console's model dropdown. Only
-// the time window applies — the choice list is deliberately not narrowed by the
-// other active filters, because selecting one model would then hide every other
-// choice and the operator could not switch. Records with no model (a skip, or a
-// request rejected before scoring) contribute no choice rather than an empty one.
+// LogModels returns the model values present in the log with their counts.
 func (s *Store) LogModels(since int64) ([]ModelCount, error) {
 	where := " WHERE model<>''"
 	args := []interface{}{}
@@ -631,7 +903,6 @@ func (s *Store) LogModels(since int64) ([]ModelCount, error) {
 		args = append(args, since)
 	}
 	args = append(args, modelChoicesMax)
-
 	rows, err := s.db.Query(
 		`SELECT model, COUNT(*) FROM logs`+where+
 			` GROUP BY model ORDER BY COUNT(*) DESC, model ASC LIMIT ?`, args...)
@@ -650,75 +921,230 @@ func (s *Store) LogModels(since int64) ([]ModelCount, error) {
 	return out, rows.Err()
 }
 
-// likeEscape escapes SQL LIKE wildcards so user keywords match literally.
-// Pairs with `ESCAPE '\'` in the query.
+// LogFacets returns distinct filter values for the audit console.
+func (s *Store) LogFacets(since int64) (LogFacets, error) {
+	f := LogFacets{
+		Sources:    []string{},
+		Channels:   []string{},
+		Rules:      []string{},
+		RiskLevels: []string{},
+		Categories: []string{},
+	}
+	where := " WHERE 1=1"
+	args := []interface{}{}
+	if since > 0 {
+		where += " AND ts>=?"
+		args = append(args, since)
+	}
+	query := func(col string, limit int) ([]string, error) {
+		rows, err := s.db.Query(`SELECT DISTINCT `+col+` FROM logs`+where+
+			` AND `+col+`<>'' ORDER BY `+col+` ASC LIMIT ?`, append(append([]interface{}{}, args...), limit)...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := []string{}
+		for rows.Next() {
+			var v string
+			if err := rows.Scan(&v); err != nil {
+				return nil, err
+			}
+			out = append(out, v)
+		}
+		return out, rows.Err()
+	}
+	var err error
+	if f.Sources, err = query("source", 100); err != nil {
+		return f, err
+	}
+	if f.Channels, err = query("channel_id", 100); err != nil {
+		return f, err
+	}
+	if f.Rules, err = query("rule_id", 100); err != nil {
+		return f, err
+	}
+	if f.RiskLevels, err = query("risk_level", 20); err != nil {
+		return f, err
+	}
+	rawCats, err := query("categories", 500)
+	if err != nil {
+		return f, err
+	}
+	seen := map[string]bool{}
+	for _, raw := range rawCats {
+		for _, c := range strings.Split(raw, ",") {
+			c = strings.TrimSpace(c)
+			if c != "" && !seen[c] {
+				seen[c] = true
+				f.Categories = append(f.Categories, c)
+			}
+		}
+	}
+	slices.Sort(f.Categories)
+	if len(f.Categories) > 200 {
+		f.Categories = f.Categories[:200]
+	}
+	return f, nil
+}
+
 func likeEscape(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return r.Replace(s)
 }
 
-// ipPrefix turns a typed IP filter into a LIKE prefix. A trailing "*" is the
-// wildcard the console advertises ("194.26.*"), so it is dropped; the rest is
-// matched as a literal prefix, which means a complete address still matches only
-// itself. An empty result carries no constraint, so the caller skips the clause.
 func ipPrefix(s string) string {
 	return strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), "*"))
 }
+
+// --- stats ---
 
 // StatsSince aggregates decisions since the given time.
 func (s *Store) StatsSince(since time.Time) (Stats, error) {
 	return s.statsBetween(since.UnixMilli(), 0)
 }
 
-// StatsBetween aggregates decisions in the half-open interval [from, to). It is
-// what the dashboard's period-over-period delta uses: the previous window is
-// [since-duration, since), which meets the current window exactly once at
-// `since` without double-counting the row on that boundary.
+// StatsBetween aggregates decisions in the half-open interval [from, to).
 func (s *Store) StatsBetween(from, to time.Time) (Stats, error) {
 	return s.statsBetween(from.UnixMilli(), to.UnixMilli())
 }
 
 func (s *Store) statsBetween(fromMS, toMS int64) (Stats, error) {
 	var st Stats
-	q := `SELECT decision, COUNT(*) FROM logs WHERE ts>=?`
+	q := `SELECT decision, risk_level, source, COUNT(*) FROM logs WHERE ts>=?`
 	args := []interface{}{fromMS}
 	if toMS > 0 {
 		q += ` AND ts<?`
 		args = append(args, toMS)
 	}
-	q += ` GROUP BY decision`
-
+	q += ` GROUP BY decision, risk_level, source`
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return st, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var d string
+		var d, risk, source string
 		var n int64
-		if err := rows.Scan(&d, &n); err != nil {
+		if err := rows.Scan(&d, &risk, &source, &n); err != nil {
 			return st, err
 		}
 		st.Total += n
 		switch d {
 		case "allow":
-			st.Allowed = n
+			st.Allowed += n
 		case "block":
-			st.Blocked = n
+			st.Blocked += n
+			if source == "local_rule" {
+				st.LocalBlocked += n
+			} else if isModelSource(source) {
+				st.ModelBlocked += n
+			}
 		case "skip":
-			st.Skipped = n
+			st.Skipped += n
 		case "error":
-			st.Errors = n
+			st.Errors += n
+		}
+		switch risk {
+		case "none":
+			st.RiskNone += n
+		case "suspicious":
+			st.RiskSuspicious += n
+		case "risky":
+			st.RiskRisky += n
+		case "unavailable":
+			st.RiskUnavailable += n
 		}
 	}
 	return st, rows.Err()
 }
 
-// PeakPPS returns the busiest single second in [from, to] as a request count
-// (all decisions, since every request that reaches the gateway is logged). The
-// aggregation happens inside SQLite — one row per second, then a MAX — so the
-// whole window never travels into Go; the series query the dashboard already
-// runs pulls far more data than this.
+func isModelSource(source string) bool {
+	switch source {
+	case "typesafe", "openai", "aliyun", "qwenguard", "bailian":
+		return true
+	}
+	return false
+}
+
+// SourceUsage returns request counts grouped by source.
+func (s *Store) SourceUsage(since time.Time) ([]SourceCount, error) {
+	rows, err := s.db.Query(
+		`SELECT source, COUNT(*) FROM logs WHERE ts>=? AND source<>'' GROUP BY source ORDER BY COUNT(*) DESC, source ASC`,
+		since.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []SourceCount{}
+	for rows.Next() {
+		var sc SourceCount
+		if err := rows.Scan(&sc.Source, &sc.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, sc)
+	}
+	return out, rows.Err()
+}
+
+// ChannelUsage returns per-channel usage over the window.
+func (s *Store) ChannelUsage(since time.Time) ([]ChannelUsage, error) {
+	rows, err := s.db.Query(
+		`SELECT channel_id, channel_name, COUNT(*),
+		        SUM(CASE WHEN decision='block' THEN 1 ELSE 0 END),
+		        SUM(CASE WHEN decision='error' THEN 1 ELSE 0 END),
+		        AVG(latency_ms)
+		 FROM logs WHERE ts>=? AND channel_id<>''
+		 GROUP BY channel_id, channel_name ORDER BY COUNT(*) DESC, channel_id ASC LIMIT 100`,
+		since.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	providers := map[string]string{}
+	for _, ch := range s.ReviewChannels() {
+		providers[ch.ID] = ch.Provider
+	}
+	out := []ChannelUsage{}
+	for rows.Next() {
+		var u ChannelUsage
+		if err := rows.Scan(&u.ChannelID, &u.ChannelName, &u.Total, &u.Blocked, &u.Errors, &u.AvgLatencyMS); err != nil {
+			return nil, err
+		}
+		u.Provider = providers[u.ChannelID]
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// RuleUsage returns per-local-rule usage over the window.
+func (s *Store) RuleUsage(since time.Time) ([]RuleUsage, error) {
+	rows, err := s.db.Query(
+		`SELECT rule_id, rule_name, COUNT(*),
+		        SUM(CASE WHEN decision='block' THEN 1 ELSE 0 END)
+		 FROM logs WHERE ts>=? AND rule_id<>''
+		 GROUP BY rule_id, rule_name ORDER BY COUNT(*) DESC, rule_id ASC LIMIT 100`,
+		since.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cats := map[string]string{}
+	for _, r := range s.LocalRules() {
+		cats[r.ID] = r.Category
+	}
+	out := []RuleUsage{}
+	for rows.Next() {
+		var u RuleUsage
+		if err := rows.Scan(&u.RuleID, &u.RuleName, &u.Hits, &u.Blocked); err != nil {
+			return nil, err
+		}
+		u.Category = cats[u.RuleID]
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// PeakPPS returns the busiest single second in [from, to].
 func (s *Store) PeakPPS(from, to time.Time) (int64, error) {
 	var peak int64
 	err := s.db.QueryRow(
@@ -728,29 +1154,16 @@ func (s *Store) PeakPPS(from, to time.Time) (int64, error) {
 	return peak, err
 }
 
-// latencySampleLimit caps how many log rows a latency query is allowed to sort.
-// Percentiles are computed in Go from the sampled rows, so an uncapped window
-// would pull every row of a busy gateway's log into memory at once.
 const latencySampleLimit = 20000
 
 // LatencySince returns the latency distribution over the logs of the window.
-//
-// The sample is taken newest-first. That ordering is deliberate and load
-// bearing: sorting by latency and truncating instead would keep only the
-// fastest rows of the window and push every percentile down, which is the one
-// mistake this function must not make. When the window holds more rows than the
-// cap the result is labelled Sampled so the console can present it as
-// indicative instead of as an exact P99.
 func (s *Store) LatencySince(since time.Time) (LatencyStats, error) {
 	return s.latencySince(since, latencySampleLimit)
 }
 
-// latencySince is LatencySince with the sample cap exposed, so tests can drive
-// the sampled path without inserting twenty thousand rows.
 func (s *Store) latencySince(since time.Time, limit int) (LatencyStats, error) {
 	var st LatencyStats
 	sinceMS := since.UnixMilli()
-
 	if err := s.db.QueryRow(
 		`SELECT COUNT(*) FROM logs WHERE ts>=?`, sinceMS).Scan(&st.Count); err != nil {
 		return st, err
@@ -758,7 +1171,6 @@ func (s *Store) latencySince(since time.Time, limit int) (LatencyStats, error) {
 	if st.Count == 0 {
 		return st, nil
 	}
-
 	rows, err := s.db.Query(
 		`SELECT latency_ms FROM logs WHERE ts>=? ORDER BY ts DESC LIMIT ?`,
 		sinceMS, limit)
@@ -766,7 +1178,6 @@ func (s *Store) latencySince(since time.Time, limit int) (LatencyStats, error) {
 		return st, err
 	}
 	defer rows.Close()
-
 	vals := make([]int64, 0, min(int(st.Count), limit))
 	for rows.Next() {
 		var ms int64
@@ -781,7 +1192,6 @@ func (s *Store) latencySince(since time.Time, limit int) (LatencyStats, error) {
 	if len(vals) == 0 {
 		return st, nil
 	}
-
 	slices.Sort(vals)
 	st.Sampled = st.Count > int64(len(vals))
 	st.Min, st.Max = vals[0], vals[len(vals)-1]
@@ -797,16 +1207,11 @@ func (s *Store) latencySince(since time.Time, limit int) (LatencyStats, error) {
 	return st, nil
 }
 
-// percentile reads the p-th percentile out of an ascending slice using the
-// nearest-rank definition: the smallest sample that is at or above p% of them.
-// Nearest-rank is used rather than an interpolating definition because it can
-// only ever return a value that actually occurred, which is the honest thing to
-// show for a duration nobody has smoothed.
 func percentile(sorted []int64, p int) float64 {
 	if len(sorted) == 0 {
 		return 0
 	}
-	rank := (p*len(sorted) + 99) / 100 // ceil(p/100 * n)
+	rank := (p*len(sorted) + 99) / 100
 	if rank < 1 {
 		rank = 1
 	}
@@ -817,34 +1222,22 @@ func percentile(sorted []int64, p int) float64 {
 }
 
 // BucketSeconds derives the trend-series bucket size from the requested window.
-// It is a pure function of hours, so the granularity is reproducible and is
-// returned to clients rather than guessed by them. The steps keep the point
-// count of a series bounded to roughly 100 regardless of the window.
 func BucketSeconds(hours int) int {
 	switch {
 	case hours <= 6:
-		return 5 * 60 // 5m
+		return 5 * 60
 	case hours <= 24:
-		return 15 * 60 // 15m
+		return 15 * 60
 	case hours <= 72:
-		return 60 * 60 // 1h
+		return 60 * 60
 	case hours <= 168:
-		return 3 * 60 * 60 // 3h
+		return 3 * 60 * 60
 	default:
-		return 24 * 60 * 60 // 1d
+		return 24 * 60 * 60
 	}
 }
 
-// StatsSeries returns one StatBucket per bucket spanning [since, until], oldest
-// first. Buckets are aligned to the bucket boundary (so consecutive queries
-// agree on bucket edges) and those without matching rows are emitted with zero
-// counts, which keeps the returned series continuous: callers can plot it
-// directly without filling gaps themselves.
-//
-// The first bucket starts at the boundary at or before `since`, so when `since`
-// is not itself on a boundary that leading bucket covers a fraction of a bucket
-// before the window. The rows queried are still bounded by `since`, so the sum
-// over the series always equals the decision totals of the same window.
+// StatsSeries returns one StatBucket per bucket spanning [since, until].
 func (s *Store) StatsSeries(since, until time.Time, bucketSeconds int) ([]StatBucket, error) {
 	if bucketSeconds <= 0 {
 		bucketSeconds = BucketSeconds(24)
@@ -855,16 +1248,14 @@ func (s *Store) StatsSeries(since, until time.Time, bucketSeconds int) ([]StatBu
 	if untilMS < sinceMS {
 		return []StatBucket{}, nil
 	}
-	start := sinceMS - sinceMS%step // floor to the bucket boundary (ms are positive)
+	start := sinceMS - sinceMS%step
 	count := int((untilMS-start)/step) + 1
-
 	series := make([]StatBucket, count)
 	for i := range series {
 		series[i].TS = start + int64(i)*step
 	}
-
 	rows, err := s.db.Query(
-		`SELECT ts, decision FROM logs WHERE ts>=? AND ts<=?`,
+		`SELECT ts, decision, risk_level FROM logs WHERE ts>=? AND ts<=?`,
 		sinceMS, untilMS)
 	if err != nil {
 		return nil, err
@@ -872,8 +1263,8 @@ func (s *Store) StatsSeries(since, until time.Time, bucketSeconds int) ([]StatBu
 	defer rows.Close()
 	for rows.Next() {
 		var ts int64
-		var decision string
-		if err := rows.Scan(&ts, &decision); err != nil {
+		var decision, risk string
+		if err := rows.Scan(&ts, &decision, &risk); err != nil {
 			return nil, err
 		}
 		idx := int((ts - start) / step)
@@ -888,16 +1279,21 @@ func (s *Store) StatsSeries(since, until time.Time, bucketSeconds int) ([]StatBu
 		case "block":
 			b.Blocked++
 		}
+		switch risk {
+		case "none":
+			b.RiskNone++
+		case "suspicious":
+			b.RiskSuspicious++
+		case "risky":
+			b.RiskRisky++
+		case "unavailable":
+			b.RiskUnavailable++
+		}
 	}
 	return series, rows.Err()
 }
 
-// ScoreHistogram buckets the risk score of every evaluated record in the window
-// (decision allow/block/error — "skip" records were never sent to JEV) into
-// ScoreSlots equal slots of 0.2, plus a count of evaluated records carrying no
-// score at all. Counting evaluated rather than blocked-only records matters:
-// a block is just "score on one side of the threshold", so a blocked-only
-// histogram collapses into a single slot and shows nothing.
+// ScoreHistogram buckets the numeric risk score of evaluated records.
 func (s *Store) ScoreHistogram(since time.Time) (ScoreHistogram, error) {
 	h := ScoreHistogram{Counts: make([]int64, ScoreSlots)}
 	rows, err := s.db.Query(
@@ -928,4 +1324,27 @@ func (s *Store) ScoreHistogram(since time.Time) (ScoreHistogram, error) {
 		h.Counts[slot] = n
 	}
 	return h, rows.Err()
+}
+
+// PruneLogs deletes audit rows older than days. It returns the number of rows
+// removed. days <= 0 is a no-op.
+func (s *Store) PruneLogs(days int) (int64, error) {
+	if days <= 0 {
+		return 0, nil
+	}
+	cutoff := time.Now().AddDate(0, 0, -days).UnixMilli()
+	var total int64
+	for {
+		res, err := s.db.Exec(
+			`DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE ts<? LIMIT 5000)`, cutoff)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+		if n < 5000 {
+			break
+		}
+	}
+	return total, nil
 }
