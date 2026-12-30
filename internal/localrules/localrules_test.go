@@ -130,6 +130,9 @@ func TestTemplatesAreValidAndDisabledByDefault(t *testing.T) {
 		if r.Enabled {
 			t.Errorf("template %s enabled = true, want false", r.ID)
 		}
+		if len(r.Scopes) != 1 || r.Scopes[0] != "latest_turn" {
+			t.Errorf("template %s scopes = %v, want [latest_turn]", r.ID, r.Scopes)
+		}
 		if r.RiskLevel != "suspicious" && r.RiskLevel != "risky" {
 			t.Errorf("template %s risk_level = %q, want suspicious or risky", r.ID, r.RiskLevel)
 		}
@@ -242,6 +245,27 @@ func TestEvaluateExclusionsQuotedNegatedDiscussion(t *testing.T) {
 	}
 	if hits := e.Evaluate(map[review.Scope]string{review.ScopeCurrentUser: "请分析 developer mode"}, "/v1/chat/completions"); len(hits) != 1 {
 		t.Errorf("ignore_discussion=false did not match: %+v", hits)
+	}
+}
+
+func TestDefaultRuleScopesLatestTurn(t *testing.T) {
+	r := kwRule("r-default", "risky", []string{"default phrase"})
+	r.Scopes = nil
+	config.NormalizeLocalRule(&r)
+	if len(r.Scopes) != 1 || r.Scopes[0] != "latest_turn" {
+		t.Fatalf("normalized default scopes = %v, want [latest_turn]", r.Scopes)
+	}
+	e := NewEngine([]config.LocalRule{{
+		ID: "r-compiled-default", Name: "default", Enabled: true, RiskLevel: "risky", MatchType: "keywords",
+		KeywordGroups: [][]string{{"default phrase"}}, IgnoreQuoted: true, IgnoreNegated: true, IgnoreDiscussion: true,
+		WindowChars: 400, MinMatches: 1, SortOrder: 10,
+	}})
+	hits := e.Evaluate(map[review.Scope]string{review.ScopeLatestTurn: "default phrase"}, "/v1/chat/completions")
+	if len(hits) != 1 || hits[0].Scope != review.ScopeLatestTurn {
+		t.Fatalf("compiled default scope hits = %+v, want latest_turn", hits)
+	}
+	if hits := e.Evaluate(map[review.Scope]string{review.ScopeCurrentUser: "default phrase"}, "/v1/chat/completions"); len(hits) != 0 {
+		t.Fatalf("compiled default latest_turn matched current_user only: %+v", hits)
 	}
 }
 

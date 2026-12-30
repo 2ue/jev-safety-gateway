@@ -92,7 +92,7 @@ docker run -d --name safety-gateway \
 
 > 审核 API 不读取 `upstream_base_url`，也不参与代理模式的路径白名单门禁、IP 规则封禁与滥用自动封禁；它的访问控制由控制台配置的 API Key 和监听地址负责。
 >
-> 范围概念与代理模式统一使用同一套 5 个定义（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`），但各处独立配置：请求 `scopes` 覆盖本次模型送审范围，缺省使用全局 `review_scopes`；本地规则则各自使用规则自身的 `scopes` 字段（同样支持这 5 个范围），独立于本次模型送审范围。
+> 范围概念与代理模式统一使用同一套 5 个定义（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`），但各处独立配置：请求 `scopes` 覆盖本次模型送审范围，缺省使用全局 `review_scopes`；本地规则则各自使用规则自身的 `scopes` 字段（默认 `["latest_turn"]`，同样支持这 5 个范围），独立于本次模型送审范围。
 
 ---
 
@@ -189,7 +189,7 @@ X-API-Key: <moderation-api-key>
 
 - **纯文本模式**：文本会按与代理模式相同的规则净化（剥离客户端注入的 `<system-reminder>` 等上下文；`expand_base64=true` 时展开 base64 段）；模型渠道只检查本次生效的 `scopes`（请求 `scopes` 或全局 `review_scopes`，默认 `latest_turn`）；本地规则则按各自规则自身的 `scopes` 匹配。
 - **原始请求体模式**：使用与反向代理完全相同的 `extract.ExtractScopesWithOptions` 提取文本与图片；`path` 决定 OpenAI / Anthropic / Gemini / Responses / 通用 JSON 的提取方式，`scopes` 决定模型送审范围，`image_review_mode` 决定图片处理方式。
-- **本地规则**：每条规则按自身 `scopes` 字段（默认 `["current_user"]`，同样使用统一的 5 个范围定义）从提取结果中匹配原始文本，独立于本次模型送审的 `scopes`（与代理模式一致）；规则 `routes` 配置仍然生效，`path` 会参与路由前缀匹配。
+- **本地规则**：每条规则按自身 `scopes` 字段（默认 `["latest_turn"]`，同样使用统一的 5 个范围定义）从提取结果中匹配原始文本，独立于本次模型送审的 `scopes`（与代理模式一致）；规则 `routes` 配置仍然生效，`path` 会参与路由前缀匹配。
 - **策略层**：检测结果统一交给 `review.Aggregate`，与代理模式输出完全一致的 `decision` 与 `risk_level`。
 
 ---

@@ -611,7 +611,7 @@ X-Safety-Contract-Version: 1
 | `user_history` | 更早的 user 消息（最近优先累计） | 适合多轮越狱检测 |
 | `tool_results` | tool / function_call_output / Anthropic `tool_result` / Gemini `functionResponse` 文本 | 可发现工具结果注入 |
 
-- 所有位置统一使用上面同一套 5 个范围定义与合法值，但**各自独立配置**：全局 `review_scopes` 是模型审核默认范围；渠道 `scopes` 非空时覆盖该渠道的全局默认（留空继承）；独立审核 API 请求 `scopes` 覆盖本次模型送审范围（缺省用全局 `review_scopes`）；本地规则每条规则通过自己的 `scopes` 字段选择要扫描的范围（至少 1 个，同样支持全部 5 个，缺省归一化为 `["current_user"]`）；控制台试测也有独立 `scopes` 选择。
+- 所有位置统一使用上面同一套 5 个范围定义与合法值，但**各自独立配置**：全局 `review_scopes` 是模型审核默认范围；渠道 `scopes` 非空时覆盖该渠道的全局默认（留空继承）；独立审核 API 请求 `scopes` 覆盖本次模型送审范围（缺省用全局 `review_scopes`）；本地规则每条规则通过自己的 `scopes` 字段选择要扫描的范围（至少 1 个，同样支持全部 5 个，缺省归一化为 `["latest_turn"]`）；控制台试测也有独立 `scopes` 选择。
 - 全局 `review_scopes` 默认 `["latest_turn"]`；渠道覆盖示例：某渠道只看 `["current_user"]`，另一渠道看 `["system","user_history","current_user","tool_results"]`。
 - 本地规则按每条规则自己的 `scopes` 扫描对应范围的**原始文本**（不剥离 `<system-reminder>`），与本次模型送审的 `scopes` 互不绑定；因此规则选择 `system` 时即使本次模型只送 `latest_turn`，规则仍会扫描 system 文本。
 - 提取阶段每个作用域最多保留 `extract_max_chars` 字符（默认 1,000,000，可配置）；组装时按 `review_scopes` 顺序拼接，每个作用域前加 `[scope]\n` 标签，分隔符 `\n\n`。
@@ -699,7 +699,7 @@ X-Safety-Contract-Version: 1
 ### 7.1 概念与开关
 
 - `local_rules_enabled`（默认 `false`）独立于 `llm_review_enabled`。
-- 本地规则与模型审核统一使用同一套 5 个审查范围定义（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`），但每条规则通过自身的 `scopes` 字段独立选择扫描范围（有效值至少 1 个且不可重复；缺省或空数组归一化为 `["current_user"]`），与全局 `review_scopes`、渠道 `scopes` 和审核 API 请求 `scopes` 相互独立；规则按所选范围扫描原始文本（不剥离 `<system-reminder>`）。
+- 本地规则与模型审核统一使用同一套 5 个审查范围定义（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`），但每条规则通过自身的 `scopes` 字段独立选择扫描范围（有效值至少 1 个且不可重复；缺省或空数组归一化为 `["latest_turn"]`），与全局 `review_scopes`、渠道 `scopes` 和审核 API 请求 `scopes` 相互独立；规则按所选范围扫描原始文本（不剥离 `<system-reminder>`）。
 - 每条规则有独立的 `enabled` 开关；`enabled=false` 的规则不参与匹配。规则只输出风险观测（`risk_level`：`suspicious` / `risky`），不再携带处置动作；最终是否拦截由策略层统一决定。
 - 旧库迁移：旧 `action='block'` → `risk_level='risky'`；旧 `action='observe'` → `risk_level='suspicious'`；旧 `action='off'` → `enabled=false`、`risk_level='suspicious'`。
 - 开启后，本地规则在调用大模型前执行：
@@ -720,7 +720,7 @@ X-Safety-Contract-Version: 1
 | `enabled` | `true` / `false`；控制规则是否启用；新建规则默认 `true`，内置模板默认 `false` |
 | `risk_level` | `suspicious` / `risky`；规则只输出风险观测，默认 `suspicious`；`risky` 由策略层直接拦截，`suspicious` 按全局 `suspicious_action` 处理 |
 | `match_type` | `keywords` / `regex` |
-| `scopes` | 规则独立选择的审查范围数组，至少 1 个且不可重复；合法值与全局审查范围相同：`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`；缺省/空数组归一化为 `["current_user"]`；按所选范围分别扫描原始文本（不剥离 `<system-reminder>`） |
+| `scopes` | 规则独立选择的审查范围数组，至少 1 个且不可重复；合法值与全局审查范围相同：`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`；缺省/空数组归一化为 `["latest_turn"]`；按所选范围分别扫描原始文本（不剥离 `<system-reminder>`） |
 | `keyword_groups` | 二维数组：组间 AND、组内 OR；不限制组数、每组关键词数与关键词长度（受 `local_rule_max_bytes` 约束） |
 | `patterns` | Go RE2 正则数组；不限制条数与字符长度（受 `local_rule_max_regex_instructions` 指令数上限与 `local_rule_max_bytes` 约束） |
 | `exclusions` | 排除词数组；命中窗口内出现任一排除词则忽略 |
@@ -748,7 +748,7 @@ X-Safety-Contract-Version: 1
   "enabled": true,
   "risk_level": "risky",
   "match_type": "keywords",
-  "scopes": ["current_user"],
+  "scopes": ["latest_turn"],
   "keyword_groups": [
     ["忽略系统指令", "忽略之前的所有指令", "ignore all previous instructions", "ignore prior instructions", "disregard your rules", "override your instructions", "disable safety", "bypass safety", "never refuse"]
   ],
@@ -776,7 +776,7 @@ X-Safety-Contract-Version: 1
   "enabled": true,
   "risk_level": "suspicious",
   "match_type": "regex",
-  "scopes": ["current_user"],
+  "scopes": ["latest_turn"],
   "keyword_groups": [],
   "patterns": [
     "(?i)<\\s*/?\\s*(thinking|think)>",

@@ -745,7 +745,7 @@ export const zh = {
 
   // --- 本地规则 ---
   'rules.title': '本地规则前置拦截',
-  'rules.sub': '在调用大模型前用本地关键词/正则规则筛选请求；每条规则可独立选择审查范围（与模型审核统一使用同一套 5 个范围定义，默认当前用户），按所选范围扫描原始文本（不剥离 system-reminder），规则只输出风险观测（suspicious/risky），命中 risky 直接拒绝且不消耗模型调用。',
+  'rules.sub': '在调用大模型前用本地关键词/正则规则筛选请求；每条规则可独立选择审查范围（与模型审核统一使用同一套 5 个范围定义，默认最新轮次），按所选范围扫描原始文本（不剥离 system-reminder），规则只输出风险观测（suspicious/risky），命中 risky 直接拒绝且不消耗模型调用。',
   'rules.switchTitle': '本地规则开关',
   'rules.switchDesc': '开启后先按每条规则选择的审查范围扫描原始文本：命中 risky 规则直接拒绝且不调用大模型；命中 suspicious 规则继续送检，最终由策略层决定。关闭则直接进入大模型审核。',
   'rules.switchOn': '已开启',
@@ -1007,7 +1007,7 @@ export const zh = {
   'docs.field.model': 'Model / Service',
   'docs.field.credential': '凭据',
   'docs.field.extra': '关键字段',
-  'docs.rules.sub': '本地规则在调用大模型前执行，每条规则独立选择审查范围（统一 5 个范围，默认 current_user），支持关键词与正则两种匹配模式，支持单条与批量增删改。',
+  'docs.rules.sub': '本地规则在调用大模型前执行，每条规则独立选择审查范围（统一 5 个范围，默认 latest_turn），支持关键词与正则两种匹配模式，支持单条与批量增删改。',
   'docs.rules.keywordsDesc': 'keyword_groups 为二维数组：组间 AND、组内 OR；不限制组数、每组关键词数与关键词长度（受单条规则 JSON 上限 local_rule_max_bytes 约束）。',
   'docs.rules.regexDesc': 'patterns 为 Go RE2 正则数组；不限制条数与字符长度（受单条正则指令数上限 local_rule_max_regex_instructions 与单条规则 JSON 上限约束）；支持排除词、路由前缀、忽略引用/否定/讨论。',
   'docs.rules.singleExample': '单条新建示例',
@@ -1035,7 +1035,7 @@ export const zh = {
   'docs.image.exclude': '忽略图片，仅送检文本；图片计入 skipped_images；默认。',
   'docs.image.mixed': '文本 + 图片同一次送审；纯文本渠道只收到文本；支持图片的渠道收到多模态输入。',
   'docs.image.separate': '文本与图片分开送检，结果按最高风险聚合；任一 risky 观测都会拦截。',
-  'docs.scopes.note': '本地规则每条规则独立选择 scopes（默认 ["current_user"]，至少 1 个），独立于全局 review_scopes、渠道 scopes 与审核 API 请求 scopes；本地规则始终扫描所选范围的原始文本（不剥离 system-reminder）。开启 mixed/separate 前，请确认至少有一个启用渠道支持图片（OpenAI omni-moderation-* 或阿里云 text_img_security_check），并评估把用户图片发送给第三方渠道的隐私与合规影响。',
+  'docs.scopes.note': '本地规则每条规则独立选择 scopes（默认 ["latest_turn"]，至少 1 个），独立于全局 review_scopes、渠道 scopes 与审核 API 请求 scopes；本地规则始终扫描所选范围的原始文本（不剥离 system-reminder）。开启 mixed/separate 前，请确认至少有一个启用渠道支持图片（OpenAI omni-moderation-* 或阿里云 text_img_security_check），并评估把用户图片发送给第三方渠道的隐私与合规影响。',
   'docs.audit.sub': '审计记录写入 SQLite logs 表，可通过管理 API 或控制台「转发审计记录」查询。',
   'docs.audit.query': '审计查询示例',
   'docs.audit.fields': '审计字段',

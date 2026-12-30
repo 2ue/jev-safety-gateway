@@ -124,7 +124,7 @@ func (s *Store) migrate() error {
 			enabled           INTEGER NOT NULL DEFAULT 1,
 			risk_level        TEXT NOT NULL DEFAULT 'suspicious',
 			match_type        TEXT NOT NULL DEFAULT 'keywords',
-			scopes            TEXT NOT NULL DEFAULT '["current_user"]',
+			scopes            TEXT NOT NULL DEFAULT '["latest_turn"]',
 			keyword_groups    TEXT NOT NULL DEFAULT '[]',
 			patterns          TEXT NOT NULL DEFAULT '[]',
 			exclusions        TEXT NOT NULL DEFAULT '[]',
@@ -205,7 +205,7 @@ func (s *Store) migrate() error {
 		{"review_channels", "rate_limit_rps", `ALTER TABLE review_channels ADD COLUMN rate_limit_rps REAL NOT NULL DEFAULT 0`},
 		{"review_channels", "rate_limit_burst", `ALTER TABLE review_channels ADD COLUMN rate_limit_burst INTEGER NOT NULL DEFAULT 0`},
 		{"local_rules", "enabled", `ALTER TABLE local_rules ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`},
-		{"local_rules", "scopes", `ALTER TABLE local_rules ADD COLUMN scopes TEXT NOT NULL DEFAULT '["current_user"]'`},
+		{"local_rules", "scopes", `ALTER TABLE local_rules ADD COLUMN scopes TEXT NOT NULL DEFAULT '["latest_turn"]'`},
 	}
 	for _, c := range additive {
 		has, err := s.hasColumn(c.table, c.column)

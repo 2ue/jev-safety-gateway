@@ -34,7 +34,7 @@ func NormalizeLocalRule(r *LocalRule) {
 		r.MatchType = "keywords"
 	}
 	if len(r.Scopes) == 0 {
-		r.Scopes = []string{"current_user"}
+		r.Scopes = []string{"latest_turn"}
 	}
 	if r.KeywordGroups == nil {
 		r.KeywordGroups = [][]string{}
@@ -216,7 +216,7 @@ func scanLocalRule(sc interface{ Scan(...any) error }) (LocalRule, error) {
 	r.Routes = []string{}
 	_ = json.Unmarshal([]byte(scopesJSON), &r.Scopes)
 	if len(r.Scopes) == 0 {
-		r.Scopes = []string{"current_user"}
+		r.Scopes = []string{"latest_turn"}
 	}
 	_ = json.Unmarshal([]byte(groupsJSON), &r.KeywordGroups)
 	_ = json.Unmarshal([]byte(patternsJSON), &r.Patterns)

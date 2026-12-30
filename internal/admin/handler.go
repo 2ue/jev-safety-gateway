@@ -691,7 +691,7 @@ func (h *Handler) localRulesPreview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(scopes) == 0 {
-		scopes = []review.Scope{review.ScopeCurrentUser}
+		scopes = []review.Scope{review.ScopeLatestTurn}
 	}
 	path := in.Path
 	if path == "" {

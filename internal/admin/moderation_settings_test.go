@@ -192,8 +192,11 @@ func TestLocalRulePreviewPerRuleScopesAndDefaults(t *testing.T) {
 		}
 		return out
 	}
-	if got := run(nil); len(got.Hits) != 0 {
-		t.Fatalf("default preview scopes = current_user should not hit: %+v", got.Hits)
+	if got := run(nil); len(got.Hits) != 1 || got.Hits[0].RuleID != "r-latest" || got.Hits[0].Scope != "latest_turn" {
+		t.Fatalf("default preview scopes = latest_turn should hit r-latest: %+v", got.Hits)
+	}
+	if got := run([]string{"current_user"}); len(got.Hits) != 0 {
+		t.Fatalf("current_user preview should not hit latest_turn rule: %+v", got.Hits)
 	}
 	if got := run([]string{"latest_turn"}); len(got.Hits) != 1 || got.Hits[0].RuleID != "r-latest" || got.Hits[0].Scope != "latest_turn" {
 		t.Fatalf("latest_turn preview = %+v", got.Hits)
@@ -235,10 +238,17 @@ func TestLocalRulesAPIScopesValidation(t *testing.T) {
 			"match_type": "keywords", "scopes": bad, "keyword_groups": [][]string{{"secret"}},
 		}
 		if bad == nil || len(bad) == 0 {
-			// Missing/empty scopes normalize to current_user; explicit empty is allowed as a default.
+			// Missing/empty scopes normalize to latest_turn; explicit empty is allowed as a default.
 			w = doJSON(t, h, http.MethodPost, "/api/local-rules", token, payload)
 			if w.Code != http.StatusOK {
 				t.Fatalf("empty scopes create = %d %s", w.Code, w.Body.String())
+			}
+			var emptyCreated config.LocalRule
+			if err := json.Unmarshal(w.Body.Bytes(), &emptyCreated); err != nil {
+				t.Fatalf("decode empty scopes rule: %v", err)
+			}
+			if len(emptyCreated.Scopes) != 1 || emptyCreated.Scopes[0] != "latest_turn" {
+				t.Fatalf("empty scopes normalized to %v, want [latest_turn]", emptyCreated.Scopes)
 			}
 			continue
 		}

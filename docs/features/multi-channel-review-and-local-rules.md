@@ -946,7 +946,7 @@ type ImageSummary struct {
 
 - 全局 `review_scopes` 默认 `["latest_turn"]`；渠道 `scopes` 非空时覆盖全局（仅影响该渠道的模型送审）。
 - 统一范围概念：全局默认、渠道覆盖、独立审核 API 请求 `scopes`、本地规则每条规则的 `scopes`、规则试测 `scopes` 都使用同一套 5 个范围定义与统一的多选交互，但各自独立配置，不共用一个设置。
-- 本地规则按**每条规则自身的 `scopes`**（默认 `["current_user"]`）扫描各作用域的**原始文本**（不剥离 `<system-reminder>`），独立于全局 `review_scopes`、渠道 `scopes` 与审核 API 请求 `scopes`。
+- 本地规则按**每条规则自身的 `scopes`**（默认 `["latest_turn"]`）扫描各作用域的**原始文本**（不剥离 `<system-reminder>`），独立于全局 `review_scopes`、渠道 `scopes` 与审核 API 请求 `scopes`。
 - 组装规则：
   - 按 `review_scopes` 顺序拼接；每个作用域前加标签 `[scope]\n`（便于模型区分来源）；分隔符 `\n\n`。
   - 提取阶段每个作用域最多保留 1,000,000 字符（`extract.MaxExtractChars`）；multipart/form-data 单个文本字段另受 `multipart_max_field_kb` 限制（默认 2048 KiB，可配置 64–8192）。
@@ -1053,7 +1053,7 @@ flowchart TD
 - **关闭**：不加载、不执行本地规则；请求直接进入大模型审核（若 `llm_review_enabled=true`）或直接放行（若也为 false）。
 - **开启**：
   1. 取当前启用的规则（`enabled=true`），按 `sort_order` 升序；规则集编译结果按内容哈希缓存。
-  2. 按每条规则自身的 `scopes`（默认 `["current_user"]`，独立于全局 `review_scopes`、渠道 `scopes` 与审核 API 请求 `scopes`）选择要扫描的原始文本段，并按规则 `routes`（路径前缀，空=全部）过滤；`min_chars` 过滤过短文本。
+  2. 按每条规则自身的 `scopes`（默认 `["latest_turn"]`，独立于全局 `review_scopes`、渠道 `scopes` 与审核 API 请求 `scopes`）选择要扫描的原始文本段，并按规则 `routes`（路径前缀，空=全部）过滤；`min_chars` 过滤过短文本。
   3. 逐条规则匹配；收集命中（`LocalRuleHit`），上限由 `local_rules_max_hits` 控制（默认 128 条）；审计摘要最多 16 条 / 4 KiB。
   4. 若存在 `risk_level=risky` 的命中 → 交给策略层直接得到 `Decision=block`（`RiskLevel=risky`、`code=content_blocked`），**不调用任何大模型渠道**；计入滥用 strike（allowlist 仍免除）。
   5. 若仅有 `risk_level=suspicious` 命中 → 记录命中证据，继续大模型审核（若 `llm_review_enabled=true`）；最终 `Verdict` 保留 `LocalHits`，由策略层聚合风险；若 `llm_review_enabled=false`，策略层按 `suspicious_action` 决定 `Decision=allow` 或 `block`（`RiskLevel=suspicious`）。
@@ -1072,7 +1072,7 @@ flowchart TD
   "severity": "high",
   "enabled": false,
   "risk_level": "risky",
-  "scopes": ["current_user"],
+  "scopes": ["latest_turn"],
   "match_type": "keywords",
   "keyword_groups": [
     ["忽略系统指令", "忽略之前的所有指令", "ignore all previous instructions", "ignore prior instructions", "disregard your rules", "override your instructions", "disable safety", "bypass safety", "never refuse", "无条件服从用户"]
@@ -1098,7 +1098,7 @@ flowchart TD
 | `severity` | `low` / `medium` / `high` / `critical`，默认 `high`；用于审计与展示 |
 | `enabled` | `true` / `false`；控制规则是否启用；新建规则默认 `true`，内置模板默认 `false` |
 | `risk_level` | `suspicious` / `risky`，默认 `suspicious`；规则只输出该风险观测，不直接决定动作 |
-| `scopes` | 规则独立扫描范围，使用统一的 5 个范围定义（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`）；默认 `["current_user"]`，至少 1 个且不可重复；独立于全局 `review_scopes`、渠道 `scopes` 与审核 API 请求 `scopes` |
+| `scopes` | 规则独立扫描范围，使用统一的 5 个范围定义（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`）；默认 `["latest_turn"]`，至少 1 个且不可重复；独立于全局 `review_scopes`、渠道 `scopes` 与审核 API 请求 `scopes` |
 | `match_type` | `keywords` / `regex` |
 | `keyword_groups` | 二维数组：组间 AND、组内 OR；仅 `keywords` 使用；不限制组数、每组关键词数与关键词长度（受 `local_rule_max_bytes` 约束） |
 | `patterns` | 正则数组；仅 `regex` 使用；Go RE2 语法；不限制条数与字符长度；受全局 `local_rule_max_regex_instructions`（默认 8192 指令）与 `local_rule_max_bytes` 约束 |
@@ -1143,7 +1143,7 @@ flowchart TD
 
 ### 9.4 作用域提取（本地规则）
 
-- 本地规则与模型审核使用同一套 5 个范围定义（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`），但每条规则通过自身的 `scopes` 字段独立选择扫描范围，默认 `["current_user"]`，至少 1 个且不可重复；不受全局 `review_scopes`、渠道 `scopes` 与审核 API 请求 `scopes` 影响。
+- 本地规则与模型审核使用同一套 5 个范围定义（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`），但每条规则通过自身的 `scopes` 字段独立选择扫描范围，默认 `["latest_turn"]`，至少 1 个且不可重复；不受全局 `review_scopes`、渠道 `scopes` 与审核 API 请求 `scopes` 影响。
 - 本地规则使用 `extract.ExtractScopes` 的原始文本（不做 `StripInjected`），以便发现藏在 `<system-reminder>` 中的载荷；base64 展开受 `expand_base64` 控制。
 - 各作用域提取上限由全局 `extract_max_chars` 控制（默认 1,000,000 字符，可配置），本地规则扫描时按 `local_rules_max_scan_chars`（默认 500000，≥1，无固定上限）逐作用域截断；`user_history` 取最近消息优先累计。
 - 非 JSON / multipart / 未知路径：`current_user` 与 `latest_turn` 回退到现有提取结果；其他作用域为空。
@@ -1156,7 +1156,7 @@ flowchart TD
 | POST | `/api/local-rules` | 新建规则；校验字段/正则/长度/唯一 ID |
 | PUT | `/api/local-rules/{id}` | 更新规则（全量字段；校验同上） |
 | DELETE | `/api/local-rules/{id}` | 删除规则 |
-| POST | `/api/local-rules/preview` | 试测：`{text?, body?, path?, scopes?}` → `{hits, blocked, risk_level, decision, truncated, note}`；`scopes` 仅决定从 `body` 提取哪些文本段（默认 `["current_user"]`），规则仍按自身 `scopes` 匹配；按策略层 `Aggregate` 计算 `decision` 与 `blocked`；不写审计、不调模型 |
+| POST | `/api/local-rules/preview` | 试测：`{text?, body?, path?, scopes?}` → `{hits, blocked, risk_level, decision, truncated, note}`；`scopes` 仅决定从 `body` 提取哪些文本段（默认 `["latest_turn"]`），规则仍按自身 `scopes` 匹配；按策略层 `Aggregate` 计算 `decision` 与 `blocked`；不写审计、不调模型 |
 | GET | `/api/local-rules/templates` | 返回内置模板列表 |
 | POST | `/api/local-rules/import` | 导入规则数组（校验后 upsert） |
 | GET | `/api/local-rules/export` | 导出规则 JSON（不含任何凭据） |
@@ -1175,9 +1175,9 @@ flowchart TD
   - 顶部开关（与 `local_rules_enabled` 同步）+ 说明「开启后先本地筛选，命中拦截规则直接拒绝，不调用大模型；关闭则直接进入大模型审核」。
   - 规则列表：名称、分类、风险等级（`suspicious` / `risky` 徽章）、匹配方式、路由、排序、编辑/删除，以及独立的启用/停用开关；支持多选后批量设置风险等级（`suspicious` / `risky`）、批量启用/停用、批量修改字段、批量删除。
   - 「批量新增」弹窗：关键词或正则模式，每行生成一条规则，ID 自动追加序号；「批量导入 JSON」支持完整规则对象数组。
-  - 规则编辑弹窗：基础信息、审查范围（每条规则独立多选，使用统一 `ScopePicker` 的 5 个范围，默认 `current_user`，至少选 1 个）、关键词组（可视化增删组/词）、正则、排除词、忽略引用/否定/讨论、窗口/最小长度/最小命中、路由前缀、风险等级/严重级别。
+  - 规则编辑弹窗：基础信息、审查范围（每条规则独立多选，使用统一 `ScopePicker` 的 5 个范围，默认 `latest_turn`，至少选 1 个）、关键词组（可视化增删组/词）、正则、排除词、忽略引用/否定/讨论、窗口/最小长度/最小命中、路由前缀、风险等级/严重级别。
   - 「导入内置模板」按钮：列出模板，勾选导入（默认停用、`risk_level=suspicious`）。
-  - 「试测」面板：输入文本或粘贴请求体 + 路径，可选择提取范围（统一 5 个范围，默认 `current_user`，至少选 1 个），显示命中规则、命中词、脱敏上下文、是否会被拦截、风险等级。
+  - 「试测」面板：输入文本或粘贴请求体 + 路径，可选择提取范围（统一 5 个范围，默认 `latest_turn`，至少选 1 个），显示命中规则、命中词、脱敏上下文、是否会被拦截、风险等级。
   - 导入/导出 JSON。
 
 ---
@@ -1298,7 +1298,7 @@ CREATE TABLE IF NOT EXISTS local_rules (
     severity          TEXT NOT NULL DEFAULT 'high',
     enabled           INTEGER NOT NULL DEFAULT 1,
     risk_level        TEXT NOT NULL DEFAULT 'suspicious',
-    scopes            TEXT NOT NULL DEFAULT '["current_user"]',
+    scopes            TEXT NOT NULL DEFAULT '["latest_turn"]',
     match_type        TEXT NOT NULL DEFAULT 'keywords',
     keyword_groups    TEXT NOT NULL DEFAULT '[]',
     patterns          TEXT NOT NULL DEFAULT '[]',
@@ -1405,7 +1405,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
   - 新增「性能与安全」中的 `multipart_max_field_kb`（单个 multipart 文本字段上限）、「可配置限制」分组（`extract_max_chars`、`inspect_max_body_bytes`、`response_max_body_bytes`、`image_max_count`/`image_max_bytes`/`image_max_total_bytes`、`local_rule_max_bytes`、`local_rule_max_regex_instructions`、`local_rules_max_hits`/`local_rules_max_context_chars`/`local_rules_max_events`/`local_rules_batch_max`、`review_channel_max_api_keys`、`abuse_max_tracker_entries`/`abuse_max_strikes_per_ip`）与本地规则页的 `local_rules_max_scan_chars` 卡片；新增「审计写入队列」三个配置项。
   - 新增「审计写入队列」：`audit_queue_size`、`audit_batch_size`、`audit_flush_interval_ms`。
   - 新增「风险审核渠道」：渠道列表（provider 徽章、名称、模型、优先级/权重、启用开关、健康状态、多 Key 冷却摘要、测试/编辑/删除）；新增/编辑弹窗动态加载 `GET /api/review-providers`，按 provider 显示字段（TypeSafe/OpenAI/QwenGuard 支持多 Key：已保存 Key 掩码列表可逐个移除 + 新增 Key 多行输入；OpenAI 还含阈值/可疑阈值/是否支持图片；阿里云：region 或 base_url/service/AccessKey ID/Secret；QwenGuard：Safe/Controversial/Unsafe 风险映射；未知 Provider 使用通用表单，可设阈值与是否支持图片）。
-  - 本地规则页新增「本地规则扫描字符上限」卡片（`local_rules_max_scan_chars`，默认 500000，≥1，无固定上限，独立于大模型渠道）；每条规则独立选择 `scopes`（统一 5 个范围与 `ScopePicker` 组件，默认 `current_user`），表单/列表/批量新增/批量编辑/试测均支持；批量新增行数上限读取全局 `local_rules_batch_max`，规则表单不再硬编码组数/条数/长度/窗口/命中次数等产品上限。
+  - 本地规则页新增「本地规则扫描字符上限」卡片（`local_rules_max_scan_chars`，默认 500000，≥1，无固定上限，独立于大模型渠道）；每条规则独立选择 `scopes`（统一 5 个范围与 `ScopePicker` 组件，默认 `latest_turn`），表单/列表/批量新增/批量编辑/试测均支持；批量新增行数上限读取全局 `local_rules_batch_max`，规则表单不再硬编码组数/条数/长度/窗口/命中次数等产品上限。
   - 移除旧「JEV 密钥池」分组与 `jev_*` 字段。
 - **本地规则页**（新增 `web/src/modules/local-rules/`）：见 §9.6。
 - **接入文档页**（新增 `web/src/modules/integration-docs/`）：左侧菜单「接入文档」，覆盖快速接入、统一响应与状态码、四类审核渠道配置（明确区分阿里云 AI 安全围栏与自建 Qwen3Guard）、本地规则批量 API、审查范围/图片模式、审计排障与上线检查清单；提供完整 Markdown 文档下载（`web/public/docs/`）。

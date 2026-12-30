@@ -740,7 +740,7 @@ export const en: Record<MessageKey, string> = {
 
   // --- Local rules ---
   'rules.title': 'Local Rule Pre-interception',
-  'rules.sub': 'Screen requests with local keyword/regex rules before calling LLMs; each rule independently selects its review scopes (using the same five scope definitions as model review; default current user), scans raw text without stripping system-reminder, only reports risk observations (suspicious/risky), and a risky hit is rejected immediately without consuming model calls.',
+  'rules.sub': 'Screen requests with local keyword/regex rules before calling LLMs; each rule independently selects its review scopes (using the same five scope definitions as model review; default latest turn), scans raw text without stripping system-reminder, only reports risk observations (suspicious/risky), and a risky hit is rejected immediately without consuming model calls.',
   'rules.switchTitle': 'Local rules switch',
   'rules.switchDesc': 'When on, local rules scan raw text for each rule\'s selected scopes first: a risky hit is rejected without calling any LLM; a suspicious hit continues to LLM review and the policy layer decides. When off, requests go straight to LLM review.',
   'rules.switchOn': 'Enabled',
@@ -1002,7 +1002,7 @@ export const en: Record<MessageKey, string> = {
   'docs.field.model': 'Model / Service',
   'docs.field.credential': 'Credentials',
   'docs.field.extra': 'Key fields',
-  'docs.rules.sub': 'Local rules run before LLM review; each rule independently selects its review scopes (same five scopes, default current_user), supports keyword and regex matching, and supports single and batch create/update/delete.',
+  'docs.rules.sub': 'Local rules run before LLM review; each rule independently selects its review scopes (same five scopes, default latest_turn), supports keyword and regex matching, and supports single and batch create/update/delete.',
   'docs.rules.keywordsDesc': 'keyword_groups is a 2D array: AND across groups, OR within a group; group count, keywords per group and keyword length are not capped (bounded by the per-rule JSON limit local_rule_max_bytes).',
   'docs.rules.regexDesc': 'patterns is an array of Go RE2 regexes; entry count and pattern length are not capped (bounded by local_rule_max_regex_instructions and the per-rule JSON limit); supports exclusions, route prefixes, and ignoring quotes/negation/discussion.',
   'docs.rules.singleExample': 'Single create example',
@@ -1030,7 +1030,7 @@ export const en: Record<MessageKey, string> = {
   'docs.image.exclude': 'Ignore images and review text only; images count as skipped_images; default.',
   'docs.image.mixed': 'Text + images reviewed together; text-only channels receive text only; image-capable channels receive multimodal input.',
   'docs.image.separate': 'Text and images reviewed separately, aggregated by highest risk; any risky observation blocks.',
-  'docs.scopes.note': 'Each local rule selects its own scopes (default ["current_user"], at least 1), independent of global review_scopes, channel scopes and moderation API request scopes; local rules always scan raw text for their selected scopes (system-reminder is not stripped). Before enabling mixed/separate, ensure at least one enabled channel supports images (OpenAI omni-moderation-* or Aliyun text_img_security_check) and assess privacy/compliance implications of sending user images to third-party channels.',
+  'docs.scopes.note': 'Each local rule selects its own scopes (default ["latest_turn"], at least 1), independent of global review_scopes, channel scopes and moderation API request scopes; local rules always scan raw text for their selected scopes (system-reminder is not stripped). Before enabling mixed/separate, ensure at least one enabled channel supports images (OpenAI omni-moderation-* or Aliyun text_img_security_check) and assess privacy/compliance implications of sending user images to third-party channels.',
   'docs.audit.sub': 'Audit records are stored in the SQLite logs table and can be queried via the admin API or the Audit Stream page.',
   'docs.audit.query': 'Audit query examples',
   'docs.audit.fields': 'Audit fields',

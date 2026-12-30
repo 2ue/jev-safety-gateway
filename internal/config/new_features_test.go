@@ -153,6 +153,9 @@ func TestLocalRuleCRUDAndImport(t *testing.T) {
 	if r1.Category != "custom" || r1.Severity != "high" || r1.RiskLevel != "risky" || r1.WindowChars != 400 || r1.MinMatches != 1 || r1.SortOrder != 100 {
 		t.Errorf("defaults = %+v", r1)
 	}
+	if len(r1.Scopes) != 1 || r1.Scopes[0] != "latest_turn" {
+		t.Errorf("default scopes = %v, want [latest_turn]", r1.Scopes)
+	}
 	r2, err := s.UpsertLocalRule(LocalRule{
 		ID: "r2", Name: "Rule 2", Enabled: true, MatchType: "regex",
 		Patterns: []string{`<thinking>`}, SortOrder: 10,

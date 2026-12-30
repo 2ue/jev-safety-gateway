@@ -232,7 +232,7 @@ const batchEdit = ref({
   setEnabled: false,
   enabled: true,
   setScopes: false,
-  scopes: ['current_user'],
+  scopes: ['latest_turn'],
   setSort: false,
   sort_order: 100,
 })
@@ -250,7 +250,7 @@ function openBatchEdit(): void {
     setEnabled: false,
     enabled: true,
     setScopes: false,
-    scopes: ['current_user'],
+    scopes: ['latest_turn'],
     setSort: false,
     sort_order: 100,
   }
@@ -322,7 +322,7 @@ const batchAdd = ref({
   severity: 'high' as Severity,
   enabled: true,
   risk_level: 'risky' as 'suspicious' | 'risky',
-  scopes: ['current_user'],
+  scopes: ['latest_turn'],
   text: '',
 })
 
@@ -351,7 +351,7 @@ function openBatchAdd(): void {
     severity: 'high',
     enabled: true,
     risk_level: 'risky',
-    scopes: ['current_user'],
+    scopes: ['latest_turn'],
     text: '',
   }
   batchAddOpen.value = true
@@ -482,7 +482,7 @@ function emptyRuleForm(): RuleForm {
     enabled: true,
     risk_level: 'risky',
     match_type: 'keywords',
-    scopes: ['current_user'],
+    scopes: ['latest_turn'],
     keyword_groups: [[]],
     patterns_text: '',
     exclusions_text: '',
@@ -523,7 +523,7 @@ function openEditRule(rule: LocalRule): void {
     enabled: rule.enabled,
     risk_level: rule.risk_level || 'risky',
     match_type: rule.match_type || 'keywords',
-    scopes: [...(rule.scopes ?? ['current_user'])],
+    scopes: [...(rule.scopes ?? ['latest_turn'])],
     keyword_groups: (rule.keyword_groups ?? []).map((g) => [...g]),
     patterns_text: (rule.patterns ?? []).join('\n'),
     exclusions_text: (rule.exclusions ?? []).join('\n'),
@@ -695,7 +695,7 @@ function templateToRule(tpl: LocalRuleTemplate): LocalRule {
     enabled: tpl.enabled ?? false,
     risk_level: tpl.risk_level || 'risky',
     match_type: tpl.match_type || 'keywords',
-    scopes: [...(tpl.scopes ?? ['current_user'])],
+    scopes: [...(tpl.scopes ?? ['latest_turn'])],
     keyword_groups: (tpl.keyword_groups ?? []).map((g) => [...g]),
     patterns: [...(tpl.patterns ?? [])],
     exclusions: [...(tpl.exclusions ?? [])],
@@ -734,7 +734,7 @@ const previewMode = ref<'text' | 'body'>('text')
 const previewText = ref('')
 const previewBody = ref('')
 const previewPath = ref('/v1/chat/completions')
-const previewScopes = ref<string[]>(['current_user'])
+const previewScopes = ref<string[]>(['latest_turn'])
 const previewing = ref(false)
 const previewError = ref('')
 const previewResult = ref<LocalRulePreviewResponse | null>(null)

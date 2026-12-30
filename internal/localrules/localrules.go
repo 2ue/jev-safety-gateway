@@ -240,7 +240,7 @@ func compile(rules []config.LocalRule) *Engine {
 			}
 		}
 		if len(cr.scopes) == 0 {
-			cr.scopes = []review.Scope{review.ScopeCurrentUser}
+			cr.scopes = []review.Scope{review.ScopeLatestTurn}
 		}
 		for _, g := range r.KeywordGroups {
 			lg := make([]string, 0, len(g))

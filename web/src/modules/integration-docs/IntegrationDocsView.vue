@@ -135,7 +135,7 @@ const curlRule = `curl -sS -X POST http://127.0.0.1:8081/api/local-rules \\
     "enabled": true,
     "risk_level": "risky",
     "match_type": "keywords",
-    "scopes": ["current_user"],
+    "scopes": ["latest_turn"],
     "keyword_groups": [["忽略系统指令", "ignore all previous instructions"]],
     "patterns": [],
     "exclusions": [],
@@ -162,7 +162,7 @@ const curlBatchCreate = `curl -sS -X POST http://127.0.0.1:8081/api/local-rules/
         "enabled": true,
         "risk_level": "suspicious",
         "match_type": "keywords",
-        "scopes": ["current_user"],
+        "scopes": ["latest_turn"],
         "keyword_groups": [["绕过安全限制"]],
         "patterns": []
       },
@@ -174,7 +174,7 @@ const curlBatchCreate = `curl -sS -X POST http://127.0.0.1:8081/api/local-rules/
         "enabled": true,
         "risk_level": "risky",
         "match_type": "regex",
-        "scopes": ["current_user"],
+        "scopes": ["latest_turn"],
         "keyword_groups": [],
         "patterns": ["(?i)ignore\\\\s+all\\\\s+previous\\\\s+instructions"]
       }
@@ -186,7 +186,7 @@ const curlBatchUpdate = `curl -sS -X POST http://127.0.0.1:8081/api/local-rules/
   -H 'Content-Type: application/json' \\
   -d '{
     "ids": ["custom-001", "custom-002"],
-    "patch": {"enabled": false, "risk_level": "risky", "severity": "critical", "scopes": ["current_user", "system"]}
+    "patch": {"enabled": false, "risk_level": "risky", "severity": "critical", "scopes": ["latest_turn", "system"]}
   }'`
 
 const curlBatchDelete = `curl -sS -X POST http://127.0.0.1:8081/api/local-rules/batch-delete \\
