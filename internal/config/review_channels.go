@@ -22,10 +22,11 @@ func MaskSecret(s string) string {
 	if s == "" {
 		return ""
 	}
-	if len(s) <= 12 {
+	r := []rune(s)
+	if len(r) <= 12 {
 		return "****"
 	}
-	return s[:4] + "…" + s[len(s)-4:]
+	return string(r[:4]) + "…" + string(r[len(r)-4:])
 }
 
 func normalizeAPIKeys(in []string) []string {

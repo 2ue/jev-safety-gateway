@@ -26,6 +26,7 @@ import (
 	"safety-gateway/internal/localrules"
 	"safety-gateway/internal/logx"
 	"safety-gateway/internal/review"
+	"safety-gateway/internal/textenc"
 )
 
 // Handler is the filtering reverse proxy HTTP handler.
@@ -907,7 +908,7 @@ func peekModel(body []byte) string {
 	var m struct {
 		Model string `json:"model"`
 	}
-	_ = json.Unmarshal(body, &m)
+	_ = json.Unmarshal(textenc.Decode(body, ""), &m)
 	return m.Model
 }
 

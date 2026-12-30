@@ -19,6 +19,8 @@ import (
 	"mime/multipart"
 	"sort"
 	"strings"
+
+	"safety-gateway/internal/textenc"
 )
 
 // Result is the outcome of extracting input from a request.
@@ -107,6 +109,7 @@ func Extract(path, contentType string, body []byte, expandBase64 bool) Result {
 	if strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
 		return finish(extractForm(contentType, body), expandBase64)
 	}
+	body = textenc.Decode(body, contentType)
 
 	ep := lookup(strings.ToLower(path))
 	r := Result{}
@@ -147,6 +150,7 @@ func finish(r Result, expandBase64 bool) Result {
 // handling both JSON responses and SSE (text/event-stream) streams. It is used
 // when response auditing is enabled.
 func Output(contentType string, body []byte) Result {
+	body = textenc.Decode(body, contentType)
 	ct := strings.ToLower(contentType)
 	var b strings.Builder
 	if strings.Contains(ct, "text/event-stream") {
@@ -585,22 +589,26 @@ func extractFormWithLimit(contentType string, body []byte, maxFormFieldBytes int
 		if part.FileName() != "" { // binary upload, not text
 			continue
 		}
+		partType := part.Header.Get("Content-Type")
+		if partType == "" {
+			partType = contentType
+		}
 		switch {
 		case name == "model":
-			model = readField(part, maxFormFieldBytes)
+			model = readField(part, partType, maxFormFieldBytes)
 		case formTextFields[name]:
-			appendLine(&b, readField(part, maxFormFieldBytes))
+			appendLine(&b, readField(part, partType, maxFormFieldBytes))
 		}
 	}
 	return Result{Text: strings.TrimSpace(b.String()), Kind: "form", Model: model}
 }
 
-func readField(part *multipart.Part, maxFormFieldBytes int) string {
+func readField(part *multipart.Part, contentType string, maxFormFieldBytes int) string {
 	if maxFormFieldBytes <= 0 {
 		maxFormFieldBytes = DefaultMaxFormFieldBytes
 	}
 	v, _ := io.ReadAll(io.LimitReader(part, int64(maxFormFieldBytes)))
-	return string(v)
+	return textenc.DecodeString(v, contentType)
 }
 
 // --- generic fallback ---

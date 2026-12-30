@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"safety-gateway/internal/review"
+	"safety-gateway/internal/textenc"
 )
 
 // ScopesResult is the outcome of scope-aware extraction. Texts holds the
@@ -89,7 +90,11 @@ func ExtractScopesWithOptions(path, contentType string, body []byte, expandBase6
 		Texts: map[review.Scope]string{},
 		Raw:   map[review.Scope]string{},
 	}
-	raw, messages, kind := extractScopeTexts(path, contentType, body, opts.MaxFormFieldBytes, opts.MaxExtractChars)
+	inspectBody := body
+	if !strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
+		inspectBody = textenc.Decode(body, contentType)
+	}
+	raw, messages, kind := extractScopeTexts(path, contentType, inspectBody, opts.MaxFormFieldBytes, opts.MaxExtractChars)
 	res.Kind = kind
 	for _, m := range messages {
 		t := StripInjected(m.Text)
@@ -105,7 +110,7 @@ func ExtractScopesWithOptions(path, contentType string, body []byte, expandBase6
 	if len(res.Messages) > maxConversationMessages {
 		res.Messages = res.Messages[len(res.Messages)-maxConversationMessages:]
 	}
-	res.Model = peekModel(body)
+	res.Model = peekModel(inspectBody)
 	if raw[review.ScopeLatestTurn] == "" {
 		if t := raw[review.ScopeCurrentUser]; t != "" {
 			raw[review.ScopeLatestTurn] = t
@@ -131,7 +136,7 @@ func ExtractScopesWithOptions(path, contentType string, body []byte, expandBase6
 			anyText = true
 		}
 	}
-	res.Images = ExtractImagesWithLimits(path, contentType, body, scopes, ImageLimits{
+	res.Images = ExtractImagesWithLimits(path, contentType, inspectBody, scopes, ImageLimits{
 		MaxCount:      opts.ImageMaxCount,
 		MaxBytes:      opts.ImageMaxBytes,
 		MaxTotalBytes: opts.ImageMaxTotalBytes,
@@ -645,10 +650,15 @@ func parseFormFields(contentType string, body []byte, maxFormFieldBytes int) map
 			continue
 		}
 		v, _ := io.ReadAll(io.LimitReader(part, int64(maxFormFieldBytes)))
+		partType := part.Header.Get("Content-Type")
+		if partType == "" {
+			partType = contentType
+		}
+		decoded := textenc.DecodeString(v, partType)
 		if prev, ok := out[name]; ok {
-			out[name] = prev + "\n" + string(v)
+			out[name] = prev + "\n" + decoded
 		} else {
-			out[name] = string(v)
+			out[name] = decoded
 		}
 	}
 	return out

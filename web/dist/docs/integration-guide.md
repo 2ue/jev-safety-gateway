@@ -33,6 +33,7 @@ flowchart LR
 ```
 
 - **请求格式不变**：客户端仍按 OpenAI Chat Completions / Responses、Anthropic Messages、Gemini `generateContent`、multipart 或通用 JSON 发送请求；只需把 base URL 指向网关。
+- **请求编码兼容**：送检副本会自动识别 UTF-8（含 BOM）、UTF-16（含/不含 BOM 或 `charset` 声明）、GBK/GB18030（含 `charset` 声明或无声明自动回退）以及显式 Big5 并转为 UTF-8 后再提取、送审和写入审计；转发给上游的原始请求与响应字节保持不变。
 - **响应格式不变**：放行时上游响应原样透传（含 SSE），网关只追加 `X-Safety-*` 响应头。
 - **拦截格式统一**：本地规则与大模型渠道拦截都返回同一种 403 错误包络与响应头，调用方无需区分来源。
 - **审核能力可配且可插拔**：管理员在控制台或管理 API 配置渠道（内置 TypeSafe/JEV、OpenAI、阿里云 AI 安全围栏、自建 Qwen3Guard，并可通过 `GET /api/review-providers` 发现后端已注册 Provider）、本地规则、开关、审查范围与图片模式。

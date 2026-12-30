@@ -16,6 +16,7 @@ import (
 	"safety-gateway/internal/extract"
 	"safety-gateway/internal/logx"
 	"safety-gateway/internal/review"
+	"safety-gateway/internal/textenc"
 )
 
 // ModerationPath is the standalone moderation API endpoint served by the
@@ -110,7 +111,8 @@ func (m *ModerationHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var in moderationRequest
-	if err := json.Unmarshal(body.prefix, &in); err != nil {
+	inspectBody := textenc.Decode(body.prefix, r.Header.Get("Content-Type"))
+	if err := json.Unmarshal(inspectBody, &in); err != nil {
 		m.writeError(w, http.StatusBadRequest, review.CodeBadRequest, traceID, "请求体不是有效的 JSON")
 		return
 	}

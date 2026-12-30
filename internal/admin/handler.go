@@ -5,6 +5,7 @@ package admin
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -12,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -28,6 +30,7 @@ import (
 	"safety-gateway/internal/localrules"
 	"safety-gateway/internal/logx"
 	"safety-gateway/internal/review"
+	"safety-gateway/internal/textenc"
 )
 
 // Info is the console's self-description, served by GET /api/version.
@@ -1095,15 +1098,15 @@ func logFilterFrom(r *http.Request) config.LogFilter {
 		Limit:     limit,
 		Offset:    offset,
 		Decision:  q.Get("decision"),
-		Source:    strings.TrimSpace(q.Get("source")),
-		ChannelID: strings.TrimSpace(q.Get("channel_id")),
-		RuleID:    strings.TrimSpace(q.Get("rule_id")),
-		RiskLevel: strings.TrimSpace(q.Get("risk_level")),
-		Category:  strings.TrimSpace(q.Get("category")),
-		Model:     strings.TrimSpace(q.Get("model")),
-		Path:      strings.TrimSpace(q.Get("path")),
-		IP:        strings.TrimSpace(q.Get("ip")),
-		Query:     strings.TrimSpace(q.Get("q")),
+		Source:    strings.TrimSpace(textenc.Clean(q.Get("source"))),
+		ChannelID: strings.TrimSpace(textenc.Clean(q.Get("channel_id"))),
+		RuleID:    strings.TrimSpace(textenc.Clean(q.Get("rule_id"))),
+		RiskLevel: strings.TrimSpace(textenc.Clean(q.Get("risk_level"))),
+		Category:  strings.TrimSpace(textenc.Clean(q.Get("category"))),
+		Model:     strings.TrimSpace(textenc.Clean(q.Get("model"))),
+		Path:      strings.TrimSpace(textenc.Clean(q.Get("path"))),
+		IP:        strings.TrimSpace(textenc.Clean(q.Get("ip"))),
+		Query:     strings.TrimSpace(textenc.Clean(q.Get("q"))),
 		Since:     since,
 	}
 }
@@ -1382,13 +1385,19 @@ func hoursParam(r *http.Request) int {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(dst); err != nil {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
 			writeJSON(w, http.StatusRequestEntityTooLarge, errBody("request body too large"))
 			return false
 		}
+		writeJSON(w, http.StatusBadRequest, errBody("bad request"))
+		return false
+	}
+	decoded := textenc.Decode(body, r.Header.Get("Content-Type"))
+	dec := json.NewDecoder(bytes.NewReader(decoded))
+	if err := dec.Decode(dst); err != nil {
 		writeJSON(w, http.StatusBadRequest, errBody("bad request"))
 		return false
 	}

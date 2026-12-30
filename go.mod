@@ -7,6 +7,7 @@ require (
 	github.com/oschwald/maxminddb-golang v1.13.1
 	golang.org/x/crypto v0.28.0
 	golang.org/x/sys v0.26.0
+	golang.org/x/text v0.19.0
 	modernc.org/sqlite v1.33.1
 )
 
