@@ -1,7 +1,7 @@
 # 部署指南
 
 三种部署方式，按推荐顺序：**Docker / docker-compose** → **Linux 裸机（systemd）** → **Windows 服务**。
-功能完全一致，差别只在安装、日志与升级的落地方式。
+功能完全一致，差别只在安装、日志与升级的落地方式。可选的独立审核 API（Moderation API）默认关闭，三种部署方式均可按「[可选独立审核 API](#可选独立审核-apimoderation-api)」启用。
 
 先读「[共同的硬约束](#共同的硬约束先读这段)」一节——它决定了你不能怎么部署，三种方式都适用。
 
@@ -94,6 +94,7 @@ docker compose up -d --build
 
 - 代理监听 `:8080`（给 nginx 或客户端）
 - 控制台映射到宿主机 `127.0.0.1:8081`，**只在本机可访问**
+- 可选审核 API：compose 已预留 `127.0.0.1:8082:8082` 映射，在 `.env` 设置 `SAFETY_MODERATION_ADDR=:8082` 与 `SAFETY_MODERATION_API_KEYS` 后生效；不设置则容器内不监听该端口
 - 数据库落在部署目录的 `./data/`（绑定挂载到容器 `/data`）——宿主上直接可见，备份就是打包这个目录
 - GeoIP 库放在部署目录的 `./geoip/`（只读挂载到容器 `/geoip`），把两个 `.mmdb` 放进去即生效
 
@@ -114,7 +115,7 @@ docker compose up -d --build
 
 ### 配置
 
-打开 `http://<主机>:8081` 完成首次设置：管理员口令 → 上游地址 → 至少一个审核渠道（TypeSafe/JEV、OpenAI、阿里云 AI 安全围栏或 Qwen3Guard）。若设置了 `SAFETY_SETUP_TOKEN`，首次设置口令时还需输入该令牌。
+打开 `http://<主机>:8081` 完成首次设置：管理员口令 → 上游地址 → 至少一个审核渠道（TypeSafe/JEV、OpenAI、阿里云 AI 安全围栏或 Qwen3Guard）。若设置了 `SAFETY_SETUP_TOKEN`，首次设置口令时还需输入该令牌。仅使用独立审核 API 时上游地址可以留空。
 远程机器用 SSH 隧道，不要把 8081 暴露到公网：
 
 ```bash
@@ -241,6 +242,8 @@ ssh -L 8081:127.0.0.1:8081 <user>@<host>
 ```bash
 sudo systemctl edit safety-gateway
 ```
+
+独立审核 API 默认关闭，unit 未设置 `SAFETY_MODERATION_ADDR`；启用方式见[可选独立审核 API](#可选独立审核-apimoderation-api)。
 
 ### 升级
 
@@ -419,6 +422,42 @@ IP 风险分析页的「全球与区域威胁来源分布」「攻击特征与 A
 `geoip: ASN database active …`，以及声明了部署位置时的 `geoip: gateway location declared at …`），
 未配置或打不开则记为 disabled。
 
+## 可选独立审核 API（Moderation API）
+
+独立审核 API 默认关闭，只有设置 `SAFETY_MODERATION_ADDR` 才启动额外监听；它只送检、不转发上游，由业务服务按需调用 `POST /v1/safety/review`，复用现有本地规则、审核渠道、策略层、审计与去重缓存。请求/响应字段、非 200 错误码与客户端示例见 [`docs/api/moderation-api.md`](api/moderation-api.md)。
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `SAFETY_MODERATION_ADDR` | 空（关闭） | 审核 API 监听地址，例如 `127.0.0.1:8082`；只绑回环或内网，不要直接暴露公网 |
+| `SAFETY_MODERATION_API_KEYS` | 空（不鉴权） | 逗号分隔的 API Key；请求通过 `Authorization: Bearer <key>` 或 `X-API-Key: <key>` 携带 |
+
+三平台落地：
+
+- **Docker / compose**：`docker-compose.yml` 已预留 `127.0.0.1:8082:8082` 端口映射并透传两个变量。在 `.env` 设置：
+
+  ```bash
+  SAFETY_MODERATION_ADDR=:8082
+  SAFETY_MODERATION_API_KEYS=key-for-caller
+  ```
+
+  然后 `docker compose up -d`。直接用 `docker run` 时增加 `-p 127.0.0.1:8082:8082 -e SAFETY_MODERATION_ADDR=:8082 -e SAFETY_MODERATION_API_KEYS=key-for-caller`。
+- **Linux 裸机（systemd）**：监听地址不要写进 `env` 文件，用 drop-in 显式声明：
+
+  ```bash
+  sudo systemctl edit safety-gateway
+  # [Service]
+  # Environment=SAFETY_MODERATION_ADDR=127.0.0.1:8082
+  ```
+
+  在 `/etc/safety-gateway/env`（权限 `0600`）里填 `SAFETY_MODERATION_API_KEYS=...`，然后 `sudo systemctl restart safety-gateway`。
+- **Windows 服务**：用 `install-service.ps1 -EnvFile .\.env` 或把两个变量写入服务注册表的 `Environment`；监听地址变更后需重启服务生效。
+
+启动后日志会打印 `moderation API listening on ...`，`GET /api/version` 的 `moderation_addr` 也会返回实际绑定地址。安全提醒：
+
+- 审核 API 不参与代理模式的路径白名单、IP 规则与滥用自动封禁；访问控制依靠监听地址（仅回环/内网）和 `SAFETY_MODERATION_API_KEYS`。
+- 未配置 API Key 时任何能访问该端口的人都能调用审核接口，**不要**把无鉴权的审核口暴露到公网。
+- 需要 TLS 时在 nginx/内网网关终止，或将审核口限制在私网。
+
 ## 版本号、构建标识与发布
 
 本地构建的默认版本号来自 **`web/package.json` 的 `version`**（当前初始版本 `0.01`）。GitHub Actions 发布以 tag 为准：推送 `v*` 标签（例如 `v0.01`）时，版本号取标签去掉前导 `v`（`0.01`），并覆盖本地默认版本。
@@ -560,8 +599,11 @@ curl -s -o /dev/null -w '%{http_code}\n' https://<你的域名>/wp-login.php  # 
 | 大文件上传被拒 | 检查 `reject_oversize_body`（默认关）。关着时超过 `inspect_max_body_bytes`（默认 8 MiB，可配置）的包体原样转发不送检 |
 | 正常接口被 404、审计里 `kind=path` | 开了「路径白名单」但客户端前缀没列进「前缀清单」。补上前缀，或先关掉白名单 |
 | 扫描器能绕过 nginx / 冒充来源 IP | 代理口被直接暴露了。compose 用 `127.0.0.1:8080:8080`，裸机加防火墙，见「公网加固」 |
+| 审核 API 不监听 / 调用被拒绝 | 未设置 `SAFETY_MODERATION_ADDR`（默认关闭），或容器/宿主机端口未映射；检查启动日志 `moderation API listening on ...` 与 `/api/version` 的 `moderation_addr` |
+| 审核 API 返回 401 | 请求未带 `Authorization: Bearer <key>` 或 `X-API-Key: <key>`，或与 `SAFETY_MODERATION_API_KEYS` 不一致 |
 
 ## 相关文档
 
 - `README.md` — 配置项清单、请求示例、分阶段冒烟测试、本地开发
+- `docs/api/moderation-api.md` — 独立审核 API 接入说明
 - `CLAUDE.md` — 代码结构与请求流程（给改代码的人看）

@@ -26,6 +26,7 @@ const (
 	TypeSafetyInputTooLarge = "safety_input_too_large"
 	TypeRateLimit           = "rate_limit_error"
 	TypeInvalidRequest      = "invalid_request_error"
+	TypeAuthentication      = "authentication_error"
 	TypeAPIError            = "api_error"
 )
 
@@ -40,6 +41,8 @@ const (
 	CodeIPBlockedByRule       = "ip_blocked_by_rule"
 	CodeNotFound              = "not_found"
 	CodeBadRequest            = "bad_request"
+	CodeInvalidAPIKey         = "invalid_api_key"
+	CodeMethodNotAllowed      = "method_not_allowed"
 	CodeUpstreamUnavailable   = "upstream_unavailable"
 	CodeUpstreamNotConfigured = "upstream_not_configured"
 )
@@ -60,6 +63,25 @@ type ErrorBody struct {
 // ErrorEnvelope wraps ErrorBody under "error".
 type ErrorEnvelope struct {
 	Error ErrorBody `json:"error"`
+}
+
+// ModerationResponse is the standard result returned by the standalone
+// moderation API (POST /v1/safety/review). Evaluated outcomes always use HTTP
+// 200; only transport, authentication and request-shape failures use the
+// unified error envelope.
+type ModerationResponse struct {
+	RequestID       string    `json:"request_id"`
+	ClientRequestID string    `json:"client_request_id,omitempty"`
+	Decision        Decision  `json:"decision"`
+	RiskLevel       RiskLevel `json:"risk_level"`
+	Code            string    `json:"code,omitempty"`
+	Blocked         bool      `json:"blocked"`
+	Retryable       bool      `json:"retryable"`
+	Categories      []string  `json:"categories"`
+	Score           *float64  `json:"score,omitempty"`
+	Message         string    `json:"message,omitempty"`
+	LatencyMS       int64     `json:"latency_ms"`
+	RetryAfter      int       `json:"retry_after,omitempty"`
 }
 
 // ErrorSpec is the contract metadata for one error code.
@@ -94,6 +116,10 @@ func SpecFor(code string) ErrorSpec {
 		return ErrorSpec{http.StatusNotFound, TypeInvalidRequest, code, RiskNone, DecisionError, false, "Not found."}
 	case CodeBadRequest:
 		return ErrorSpec{http.StatusBadRequest, TypeInvalidRequest, code, RiskNone, DecisionError, false, "请求格式无效 (bad request)."}
+	case CodeInvalidAPIKey:
+		return ErrorSpec{http.StatusUnauthorized, TypeAuthentication, code, RiskNone, DecisionError, false, "审核 API 凭据无效 (invalid api key)."}
+	case CodeMethodNotAllowed:
+		return ErrorSpec{http.StatusMethodNotAllowed, TypeInvalidRequest, code, RiskNone, DecisionError, false, "请求方法不允许 (method not allowed)."}
 	case CodeUpstreamUnavailable:
 		return ErrorSpec{http.StatusBadGateway, TypeAPIError, code, RiskNone, DecisionError, true, "上游服务暂时不可用 (upstream unavailable)."}
 	case CodeUpstreamNotConfigured:

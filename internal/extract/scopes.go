@@ -56,7 +56,7 @@ func DefaultScopeOptions() ScopeOptions {
 
 // ExtractScopes extracts every supported scope from a request body. scopes
 // controls which image references are kept; text scopes are always populated
-// so local rules can use their own independent scope selection.
+// so local rules can scan the same effective review scopes as model review.
 func ExtractScopes(path, contentType string, body []byte, expandBase64 bool, scopes []review.Scope) ScopesResult {
 	return ExtractScopesWithOptions(path, contentType, body, expandBase64, scopes, DefaultScopeOptions())
 }

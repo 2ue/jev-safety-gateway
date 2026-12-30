@@ -44,7 +44,8 @@ VOLUME ["/data"]
 ENV SAFETY_DB_PATH=/data/safety-gateway.db \
     SAFETY_PROXY_ADDR=:8080 \
     SAFETY_ADMIN_ADDR=:8081
-EXPOSE 8080 8081
+# 可选独立审核 API 默认关闭：设置 SAFETY_MODERATION_ADDR=:8082 并发布 8082 后启用。
+EXPOSE 8080 8081 8082
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
     CMD wget -qO- http://127.0.0.1:8080/healthz || exit 1

@@ -78,7 +78,6 @@ function toggleScope(scope: string): void {
 // --- 校验与保存 ---
 
 const validationError = computed(() => {
-  if (!form.value.upstream_base_url.trim()) return t('settings.err.upstream')
   if (!form.value.review_scopes.length) return t('settings.err.scopes')
   const ints = [
     form.value.max_state_chars,

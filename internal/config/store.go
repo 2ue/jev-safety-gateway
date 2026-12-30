@@ -118,7 +118,6 @@ func (s *Store) migrate() error {
 			enabled           INTEGER NOT NULL DEFAULT 1,
 			risk_level        TEXT NOT NULL DEFAULT 'suspicious',
 			match_type        TEXT NOT NULL DEFAULT 'keywords',
-			scopes            TEXT NOT NULL DEFAULT '["current_user"]',
 			keyword_groups    TEXT NOT NULL DEFAULT '[]',
 			patterns          TEXT NOT NULL DEFAULT '[]',
 			exclusions        TEXT NOT NULL DEFAULT '[]',

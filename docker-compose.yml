@@ -20,11 +20,16 @@ services:
       # 容器内仍监听所有网卡，所以 compose 里的 nginx 用服务名照常可达。
       - "127.0.0.1:8080:8080"   # 过滤代理 (nginx 转发到这里)
       - "127.0.0.1:8081:8081"  # 管理控制台 (默认仅本机, 生产建议置于内网/加认证)
+      - "127.0.0.1:8082:8082"  # 独立审核 API (可选; 设置 SAFETY_MODERATION_ADDR=:8082 后启用, 默认关闭)
     environment:
       # 首次启动可通过环境变量做一次性初始化 (已存在的值不会被覆盖):
       SAFETY_UPSTREAM_URL: "${SAFETY_UPSTREAM_URL:-}"      # 上游, 如 http://newapi:3000
       SAFETY_ADMIN_PASSWORD: "${SAFETY_ADMIN_PASSWORD:-}"  # 初始管理员口令 (可选, 至少 8 位)
       SAFETY_SETUP_TOKEN: "${SAFETY_SETUP_TOKEN:-}"        # 首次 setup 一次性令牌 (可选)
+      # 可选: 独立审核 API (默认关闭)。在 .env 设置 SAFETY_MODERATION_ADDR=:8082 启用,
+      # 建议同时配置逗号分隔的 SAFETY_MODERATION_API_KEYS; 只送检不转发, 详见 docs/api/moderation-api.md。
+      SAFETY_MODERATION_ADDR: "${SAFETY_MODERATION_ADDR:-}"
+      SAFETY_MODERATION_API_KEYS: "${SAFETY_MODERATION_API_KEYS:-}"
       # 审核渠道与本地规则在控制台/管理 API 配置, 不再通过环境变量初始化。
       # 可选 GeoIP 归属 (IP 风险分析页的国家/ASN 排行): 每次启动读取, 非一次性初始化。
       # 默认值就是容器内路径, 与下方 ./geoip:/geoip:ro 挂载配套——把两个 .mmdb 放进 ./geoip/

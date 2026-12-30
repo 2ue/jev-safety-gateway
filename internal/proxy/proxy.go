@@ -161,16 +161,18 @@ func (b *requestBody) reader() io.ReadCloser {
 }
 
 type evalResult struct {
-	verdict    review.Verdict
-	kind       string
-	model      string
-	snippet    string
-	stateText  string
-	localHits  []review.LocalRuleHit
-	scopes     []review.Scope
-	scopeChars map[string]int
-	skip       bool
-	reason     string
+	verdict     review.Verdict
+	kind        string
+	extractKind string
+	targetPath  string
+	model       string
+	snippet     string
+	stateText   string
+	localHits   []review.LocalRuleHit
+	scopes      []review.Scope
+	scopeChars  map[string]int
+	skip        bool
+	reason      string
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -369,9 +371,16 @@ func (h *Handler) evaluate(r *http.Request, set config.Settings, body *requestBo
 		ImageMaxBytes:      set.ImageMaxBytes,
 		ImageMaxTotalBytes: set.ImageMaxTotalBytes,
 	})
+	return h.evaluateExtracted(r.Context(), r.URL.Path, scopes, ext, set, traceID, body.prefix)
+}
+
+// evaluateExtracted runs local rules, LLM review and policy aggregation over an
+// already-extracted request. Both the reverse proxy and the standalone
+// moderation API share this path so they observe identical verdicts.
+func (h *Handler) evaluateExtracted(ctx context.Context, path string, scopes []review.Scope, ext extract.ScopesResult, set config.Settings, traceID string, rawBody []byte) evalResult {
 	model := ext.Model
 	if model == "" {
-		model = peekModel(body.prefix)
+		model = peekModel(rawBody)
 	}
 	kind := ext.Kind
 	if kind == "" {
@@ -390,7 +399,8 @@ func (h *Handler) evaluate(r *http.Request, set config.Settings, body *requestBo
 	if set.LocalRulesEnabled {
 		rules, key := h.store.LocalRulesSnapshot()
 		engine := localrules.NewEngineWithKey(key, rules)
-		localHits = engine.EvaluateWithOptions(ext.Raw, r.URL.Path, localrules.EvalOptions{
+		localHits = engine.EvaluateWithOptions(ext.Raw, path, localrules.EvalOptions{
+			Scopes:          scopes,
 			MaxScanChars:    set.LocalRulesMaxScanChars,
 			MaxHits:         set.LocalRulesMaxHits,
 			MaxContextChars: set.LocalRulesMaxContextChars,
@@ -433,11 +443,11 @@ func (h *Handler) evaluate(r *http.Request, set config.Settings, body *requestBo
 	var modelRes review.ModelResult
 	if set.LLMReviewEnabled {
 		req := review.ReviewRequest{
-			RequestID: traceID, Path: r.URL.Path, Model: model, Text: stateText,
+			RequestID: traceID, Path: path, Model: model, Text: stateText,
 			ScopeTexts: ext.Texts,
 			Images:     ext.Images, Scopes: scopes, ImageMode: review.ImageMode(set.ImageReviewMode),
 		}
-		modelRes = h.reviewer.Review(r.Context(), req)
+		modelRes = h.reviewer.Review(ctx, req)
 	}
 	verdict := review.Aggregate(localHits, modelRes, opts)
 	return evalResult{
@@ -502,6 +512,8 @@ type auditDetail struct {
 	Attempts    []review.ChannelAttempt `json:"attempts,omitempty"`
 	Images      *review.ImageSummary    `json:"images,omitempty"`
 	Scopes      []scopeDetail           `json:"scopes,omitempty"`
+	TargetPath  string                  `json:"target_path,omitempty"`
+	ExtractKind string                  `json:"extract_kind,omitempty"`
 	Cached      bool                    `json:"cached,omitempty"`
 	Unavailable bool                    `json:"unavailable,omitempty"`
 	ErrorCode   string                  `json:"error_code,omitempty"`
@@ -509,6 +521,8 @@ type auditDetail struct {
 
 func buildDetail(set config.Settings, eval evalResult) string {
 	d := auditDetail{
+		TargetPath:  eval.targetPath,
+		ExtractKind: eval.extractKind,
 		Cached:      eval.verdict.Cached,
 		Unavailable: eval.verdict.RiskLevel == review.RiskUnavailable,
 		ErrorCode:   eval.verdict.ErrorCode,

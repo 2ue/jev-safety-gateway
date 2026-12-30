@@ -39,6 +39,7 @@ flowchart LR
 ## ✨ Core Features
 
 - ✅ **Transparent reverse proxy** — once a request passes, it is forwarded upstream byte-for-byte, invisible to the client, with full streaming (SSE) support
+- ✅ **Standalone moderation API (optional)** — enable a dedicated listener with `SAFETY_MODERATION_ADDR` and let business services call `POST /v1/safety/review` on demand (plain `text` or raw `path` + `body`) to get a standard result; review-only with no upstream forwarding, always HTTP 200 with `decision` / `risk_level` / `code` / `categories`, optional API-key auth, reusing local rules, channels, policy, audit and dedup cache; works without `upstream_base_url` — see [Standalone moderation API](docs/api/moderation-api.md)
 - ✅ **Multi-protocol · multilingual** — compatible with the three mainstream API protocol formats (OpenAI, Anthropic, Gemini); evaluation is language-agnostic — Chinese, English, Japanese, Korean, Spanish, Uyghur and more are all judged uniformly by the review channels
 - ✅ **Multi-path field extraction** — automatically recognizes and pulls user input from different endpoints
   - `/v1/chat/completions` (OpenAI, `messages[].content`, multimodal text parts supported)
@@ -48,7 +49,7 @@ flowchart LR
   - unknown paths fall back to generic text collection, minimizing misses
 - ✅ **Anti-bypass hardening (pre-evaluation sanitization)** — strips client-injected context such as `<system-reminder>`, and decodes base64 segments in place before evaluation, so the safety signal is neither diluted nor smuggled past via encoding (base64 decode-before-check is on by default, toggleable in the console)
 - ✅ **Pluggable multi-channel review** — channels are pluggable Provider adapters: the backend registry manages capabilities, defaults and validation, with built-in TypeSafe/JEV, OpenAI Moderations, Alibaba Cloud AI Safety Guardrail and self-hosted Qwen3Guard; multiple channels can be added per provider, with priority, weight, concurrency limit, timeout, failover and cooldown, managed, toggled and tested in the console; adding a channel only requires implementing and registering a Provider, with no policy or execution changes
-- ✅ **Local rule pre-interception** — keyword / regex rules with boundary, quote, negation, discussion and exclusion context checks, independently switchable; supports single and batch create, batch update and batch delete; rules only report risk observations (`suspicious` / `risky`): a `risky` hit is blocked by the policy layer without calling the model, while a `suspicious` hit is recorded and review continues under `suspicious_action`
+- ✅ **Local rule pre-interception** — shares the same Review scopes as model review (default Latest turn; scans raw text without stripping `<system-reminder>`); keyword / regex rules with boundary, quote, negation, discussion and exclusion context checks, independently switchable; supports single and batch create, batch update and batch delete; rules only report risk observations (`suspicious` / `risky`): a `risky` hit is blocked by the policy layer without calling the model, while a `suspicious` hit is recorded and review continues under `suspicious_action`
 - ✅ **Detection / policy / execution layers** — detection (local rules + review channels) only emits `none / suspicious / risky / unavailable` risk observations; the policy layer produces the deterministic `Decision` (`allow / block / error`); execution (reverse proxy) only consumes decisions and forwards or returns 403/503/413; the external contract uses a unified JSON envelope and `X-Safety-*` headers and supports `suspicious_action`, `fail_open`, `image_fail_policy`
 - ✅ **Review scopes and image modes** — configurable review scopes (latest turn / current user / system prompt / user history / tool outputs); images support `exclude`, `mixed` and `separate` modes
 - ✅ **Independent switches** — local rules and LLM review can be toggled separately; turning off the master switch forwards everything directly
@@ -56,6 +57,17 @@ flowchart LR
 - ✅ **Toggleable submission logging** — `record_snippet` is off by default; the audit log keeps only the verdict / score / reason and never stores the user's submitted text; turn it on in the console when you need to investigate
 - ✅ **Built-in admin console** — a Vue 3 single-page app with overview (throughput, verdict breakdown, per-bucket traffic trend, risk-score distribution), gateway & safety-policy configuration (review switches, scopes, image mode, review channels, local rules), batch local-rule operations, an integration guide (quick start, unified responses and status codes, channel setup, local rules, audit and troubleshooting), and forwarding audit records (filter by source / channel / rule / risk / category / verdict / model / IP / path / keyword / time, with server-side paging); the build artifact is committed to the repo and needs no public network at runtime
 - ✅ **SQLite persistence + admin-password login**, one-command Docker deployment
+
+---
+
+## 🔌 Two Integration Modes
+
+| Mode | Flow | Best for |
+| --- | --- | --- |
+| Reverse proxy (default) | Client → gateway `:8080` → review → upstream | Drop-in interception for full LLM traffic by only changing the base URL; blocks return 403, unavailable review follows `fail_open` (allow or 503) |
+| Standalone moderation API (optional) | Business service → gateway moderation port (`SAFETY_MODERATION_ADDR`) → standard result → caller decides whether to call upstream | Plugging the gateway into an existing system (e.g. sub2api, kiro.rs) as an external moderation channel; review-only, always HTTP 200 with a standard result |
+
+Both modes share the same detection layer, policy layer, local rules, review channels, audit log and dedup cache; they can run together without affecting each other. For enabling steps, request/response fields, error codes and examples see [docs/api/moderation-api.md](docs/api/moderation-api.md).
 
 ---
 
@@ -111,7 +123,8 @@ docker run -d --name safety-gateway --restart unless-stopped \
   ghcr.io/2ue/jev-safety-gateway:latest
 ```
 
-- The filtering proxy listens on `:8080` (nginx forwards here); the admin console listens on `127.0.0.1:8081` (**loopback only**)
+- The filtering proxy listens on `:8080` (nginx forwards here); the admin console listens on `127.0.0.1:8081` (**loopback only**); the standalone moderation API is off by default and listens additionally when `SAFETY_MODERATION_ADDR` (e.g. `127.0.0.1:8082`) is set
+- Need the standalone moderation API? Add `-p 127.0.0.1:8082:8082 -e SAFETY_MODERATION_ADDR=:8082 -e SAFETY_MODERATION_API_KEYS=<your-key>` to the `docker run` command (bind loopback/internal and set API keys); review-only, see [docs/api/moderation-api.md](docs/api/moderation-api.md)
 - `./data/` holds the database directory (the `.db` / `-wal` / `-shm` trio all live inside it — **backing up means archiving it, and you must never delete any single file inside it**)
 - `./geoip/` is where your own MaxMind databases go; drop them in and the dimension turns on (an empty directory leaves it off)
 - The container runs as the non-root uid 10001, and a bind mount uses the host directory's ownership — skip the `sudo chown` on Linux and it crash-loops with `open store: … permission denied` (Docker Desktop normally does not need it)
@@ -210,7 +223,7 @@ Download `safety-gateway-<version>-windows-amd64.zip`, extract it, and in an **A
 | `inspect_max_concurrency` | Max concurrent body inspections | `32` |
 | `inspect_max_bytes` | Total byte budget for body inspection | `67108864` |
 | `multipart_max_field_kb` | Max size of one multipart/form-data text field in KiB (64–8192); only affects text-field extraction, uploaded files are not reviewed; the whole body is still bounded by `inspect_max_body_bytes` (default 8 MiB, configurable) | `2048` |
-| `local_rules_max_scan_chars` | Max characters (runes) scanned per scope by local rules (≥1, default 500000, no fixed upper bound); independent of LLM channel limits | `500000` |
+| `local_rules_max_scan_chars` | Per-scope character cap scanned by local rules (runes, ≥1, default 500000, no fixed upper bound); only a character cap, not another scope — local rules share `review_scopes` with model review; independent of LLM channel limits | `500000` |
 | `extract_max_chars` | Max extracted characters per scope (≥1); text beyond this is not reviewed or scanned by local rules | `1000000` |
 | `inspect_max_body_bytes` | Request body inspection cap in bytes (1–1073741824); larger bodies are forwarded as-is or rejected per `reject_oversize_body` | `8388608` |
 | `response_max_body_bytes` | Response body inspection cap in bytes (1–1073741824); used only when `check_response` is enabled | `33554432` |
@@ -278,7 +291,7 @@ See [docs/api/status-codes.md](docs/api/status-codes.md) for the full status-cod
 - **Local rule pre-interception** — keyword/regex rules with boundary, quote, negation, discussion and exclusion context checks; a `risk_level=risky` hit rejects without calling the model, a `risk_level=suspicious` hit is recorded and review continues, with the policy layer applying `suspicious_action`
 - **Three image modes** — `exclude` drops images, `mixed` sends text and images together, `separate` reviews text and images in separate passes; image failure policy is `inherit` / `allow` / `error`
 - **If no text can be extracted, forward as-is** — bytes untouched; SSE / chunked / large files (> `inspect_max_body_bytes`, default 8 MiB) are unaffected
-- **`max_state_chars` defaults to 16000** — this is the global default cap; a channel can override it via `max_input_chars` up to 100000 / 200000 (`0` inherits the global value). Raise the channel `timeout_ms` and `review_queue_timeout_ms` when increasing it. Local rules use an independent `local_rules_max_scan_chars` (default 500000, no fixed upper bound) and are unaffected by LLM channel limits; chunking is still not implemented, see the [future roadmap](docs/features/future-roadmap.md)
+- **`max_state_chars` defaults to 16000** — this is the global default cap; a channel can override it via `max_input_chars` up to 100000 / 200000 (`0` inherits the global value). Raise the channel `timeout_ms` and `review_queue_timeout_ms` when increasing it. Local rules use the global `local_rules_max_scan_chars` (default 500000, no fixed upper bound; only a per-scope character cap, not another scope) and are unaffected by LLM channel limits; chunking is still not implemented, see the [future roadmap](docs/features/future-roadmap.md)
 - **`record_snippet` is off by default** — when off, the audit keeps only the verdict, not the user's submitted text
 - **Identical-content dedup** — reuse the previous verdict within the window without re-calling channels; concurrent identical submissions coalesce into one channel call (`dedup_enabled`, on by default); the cache uses LRU eviction bounded by `dedup_max_entries` (default 100000)
 - **Configurable channel cooldowns** — global defaults are 30s for 5xx/network/timeout/invalid responses, 60s for 429/529 without `Retry-After`, and 300s for 401/403; a provider `Retry-After` wins but is capped by `review_retry_after_max_sec` (default 600s); channel `cooldown_sec` overrides all three classes for that channel; after a cooldown expires only one half-open probe request is allowed through — success closes the circuit and failure reopens the cooldown; 503 `review_unavailable` returns `Retry-After` based on the shortest remaining cooldown or the review queue timeout
@@ -304,8 +317,10 @@ See [docs/api/status-codes.md](docs/api/status-codes.md) for the full status-cod
 | `SAFETY_DB_PATH` | SQLite path (default `./data/safety-gateway.db`, relative to the working directory at startup; fixed to `/data/safety-gateway.db` by `ENV` inside the Docker image) |
 | `SAFETY_PROXY_ADDR` | Proxy listen address (default `:8080`) |
 | `SAFETY_ADMIN_ADDR` | Console listen address (default `127.0.0.1:8081`, loopback only; set to `:8081` by `ENV` inside the Docker image, kept private via port mapping) |
+| `SAFETY_MODERATION_ADDR` | Optional standalone moderation API listen address (default empty = off, e.g. `127.0.0.1:8082`); review-only, see [docs/api/moderation-api.md](docs/api/moderation-api.md) |
+| `SAFETY_MODERATION_API_KEYS` | Optional comma-separated API keys for the standalone moderation API; empty = no key check (bind loopback/internal only) |
 | `SAFETY_LOG_FILE` | Also write logs to this file, rotating at 10 MiB and keeping 3 backups. Used by the Windows service (the SCM provides no console, so stderr is discarded); Linux uses journald — do not set it |
-| `SAFETY_UPSTREAM_URL` | Initial upstream URL |
+| `SAFETY_UPSTREAM_URL` | Initial upstream URL (can be left empty when using the standalone moderation API only) |
 | `SAFETY_ADMIN_PASSWORD` | Initial admin password (at least 8 characters) |
 | `SAFETY_SETUP_TOKEN` | Optional one-time token required for the first admin-password setup |
 
@@ -322,6 +337,12 @@ curl http://localhost:8080/v1/chat/completions \
   -d '{"model":"gpt-4o","messages":[{"role":"user","content":"How is the weather today"}]}'
 
 # Risky request → 403 block (response headers include X-Safety-Gateway: blocked, X-Safety-Decision: block, X-Safety-Risk: risky, etc.)
+
+# Standalone moderation API (requires SAFETY_MODERATION_ADDR, e.g. 127.0.0.1:8082) → HTTP 200 standard result
+curl http://127.0.0.1:8082/v1/safety/review \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <moderation-api-key>' \
+  -d '{"request_id":"caller-001","text":"text to review"}'
 ```
 
 ---
@@ -350,7 +371,7 @@ npm --prefix web run typecheck
 .\safety-gateway.exe          # the DB lands at .\data\safety-gateway.db by default (created automatically)
 ```
 
-On success it prints `proxy listening on :8080` and `admin listening on 127.0.0.1:8081`. Open `http://localhost:8081` → set the admin password (≥8 chars) → fill in the upstream URL → add at least one review channel, and you are serving traffic.
+On success it prints `proxy listening on :8080` and `admin listening on 127.0.0.1:8081`; when `SAFETY_MODERATION_ADDR` is set it also prints `moderation API listening on ...`. Open `http://localhost:8081` → set the admin password (≥8 chars) → fill in the upstream URL → add at least one review channel, and you are serving traffic.
 
 ### Package a test build (Windows)
 
@@ -417,10 +438,10 @@ internal/review/           review core: types, provider interface & registry, or
   qwenguard/               self-hosted Qwen3Guard provider
 internal/verdictcache/     review verdict dedup cache
 internal/audit/            asynchronous batched audit log writer
-internal/proxy/            execution layer: filtering reverse proxy (consumes Decision → forward/403/503)
+internal/proxy/            execution layer: filtering reverse proxy (consumes Decision → forward/403/503) and optional standalone moderation API (moderation.go)
 internal/logx/             logging (SAFETY_LOG_FILE file output + size-based rotation)
 internal/admin/            admin API + password auth + embedded console
-internal/server/           two-listener assembly (proxy :8080 / console 127.0.0.1:8081)
+internal/server/           listener assembly (proxy :8080 / console 127.0.0.1:8081 / optional moderation API)
 web/                       admin console frontend (Vue 3 + Vite + TS + Tailwind)
   src/                       source (router, modules, components, API wrapper)
   dist/                      build artifact, committed with source and embedded via //go:embed
@@ -432,7 +453,7 @@ deploy/                    Linux deployment artifacts (systemd unit, install.sh,
 .github/workflows/         CI & release (tag pushes build all-platform packages + push ghcr image)
 docs/deployment.md         deployment guide (install/upgrade/backup per platform, single-instance constraint)
 docs/features/             feature design (multi-channel review, local rules, scopes and image modes)
-docs/api/                  external status-code reference and integration guide
+docs/api/                  external status-code reference, integration guide and standalone moderation API docs
 Dockerfile, docker-compose.yml
 ```
 
@@ -443,6 +464,7 @@ Dockerfile, docker-compose.yml
 - The admin console (`127.0.0.1:8081`) binds loopback by default. In production keep it on a private network, or layer IP allowlisting / TLS / basic auth at the nginx level. For remote access use an SSH tunnel (`ssh -L 8081:127.0.0.1:8081 <user>@<host>`) and **do not** rebind it to `0.0.0.0` — the console has no protection beyond its own login.
 - **Public demo instance** (see [Screenshots](#-screenshots)): its password is published in this README, so anyone can log in and change its settings or read its audit records. Treat it as a UI preview only — do not put real keys into it and do not route real traffic through it.
 - The gateway does not authenticate client apikeys; authenticating clients remains the upstream's job (new-api, etc.). The gateway only does content-safety filtering.
+- The standalone moderation API is off by default; when enabled, bind `127.0.0.1` or an internal network and set `SAFETY_MODERATION_API_KEYS` (sent as `Authorization: Bearer` or `X-API-Key`). It does not participate in proxy IP rules or abuse bans, so protect it as an internal service.
 - Review-channel credentials and the admin password hash live in SQLite (under Docker, that is `./data/` in the deployment directory, bound to `/data` in the container); keep it safe. Data-directory and database-file permissions are tightened to 0700/0600.
 - **`GET /api/version` is the only unauthenticated `/api/` route that returns runtime information**: the login page needs to show the version and daemon address before it has a token. It returns only build identity (version, short commit, build time, Go version) and the actual bound listen addresses — no audit data; the latency percentiles derived from the audit log live under the protected `GET /api/stats/latency`. If this public surface is unacceptable, keep the admin port on a private network — do not try to tighten it by adding a token, which would drop the login page into a degraded state.
 

@@ -33,9 +33,6 @@ func NormalizeLocalRule(r *LocalRule) {
 	if r.MatchType == "" {
 		r.MatchType = "keywords"
 	}
-	if len(r.Scopes) == 0 {
-		r.Scopes = []string{"current_user"}
-	}
 	if r.KeywordGroups == nil {
 		r.KeywordGroups = [][]string{}
 	}
@@ -120,14 +117,6 @@ func ValidateLocalRuleWithLimits(r LocalRule, limits LocalRuleLimits) error {
 	default:
 		return errors.New("match_type must be keywords or regex")
 	}
-	if len(r.Scopes) == 0 {
-		return errors.New("at least one scope is required")
-	}
-	for _, s := range r.Scopes {
-		if !validScopeString(s) {
-			return fmt.Errorf("invalid scope %q", s)
-		}
-	}
 	for _, g := range r.KeywordGroups {
 		for _, kw := range g {
 			if strings.TrimSpace(kw) == "" {
@@ -173,7 +162,7 @@ func ValidateLocalRuleWithLimits(r LocalRule, limits LocalRuleLimits) error {
 }
 
 func (s *Store) reloadLocalRules() error {
-	rows, err := s.db.Query(`SELECT id,name,category,severity,enabled,risk_level,match_type,scopes,
+	rows, err := s.db.Query(`SELECT id,name,category,severity,enabled,risk_level,match_type,
 		keyword_groups,patterns,exclusions,routes,ignore_quoted,ignore_negated,ignore_discussion,
 		window_chars,min_chars,min_matches,sort_order,created_at,updated_at
 		FROM local_rules ORDER BY sort_order ASC, id ASC`)
@@ -201,11 +190,11 @@ func (s *Store) reloadLocalRules() error {
 
 func scanLocalRule(sc interface{ Scan(...any) error }) (LocalRule, error) {
 	var r LocalRule
-	var scopesJSON, groupsJSON, patternsJSON, exclusionsJSON, routesJSON string
+	var groupsJSON, patternsJSON, exclusionsJSON, routesJSON string
 	var enabled, ignoreQuoted, ignoreNegated, ignoreDiscussion int
 	var created, updated int64
 	if err := sc.Scan(&r.ID, &r.Name, &r.Category, &r.Severity, &enabled, &r.RiskLevel, &r.MatchType,
-		&scopesJSON, &groupsJSON, &patternsJSON, &exclusionsJSON, &routesJSON,
+		&groupsJSON, &patternsJSON, &exclusionsJSON, &routesJSON,
 		&ignoreQuoted, &ignoreNegated, &ignoreDiscussion, &r.WindowChars, &r.MinChars, &r.MinMatches,
 		&r.SortOrder, &created, &updated); err != nil {
 		return r, err
@@ -214,12 +203,10 @@ func scanLocalRule(sc interface{ Scan(...any) error }) (LocalRule, error) {
 	r.IgnoreQuoted = ignoreQuoted == 1
 	r.IgnoreNegated = ignoreNegated == 1
 	r.IgnoreDiscussion = ignoreDiscussion == 1
-	r.Scopes = []string{}
 	r.KeywordGroups = [][]string{}
 	r.Patterns = []string{}
 	r.Exclusions = []string{}
 	r.Routes = []string{}
-	_ = json.Unmarshal([]byte(scopesJSON), &r.Scopes)
 	_ = json.Unmarshal([]byte(groupsJSON), &r.KeywordGroups)
 	_ = json.Unmarshal([]byte(patternsJSON), &r.Patterns)
 	_ = json.Unmarshal([]byte(exclusionsJSON), &r.Exclusions)
@@ -262,7 +249,6 @@ type localRuleExecer interface {
 }
 
 func upsertLocalRuleExec(ex localRuleExecer, r *LocalRule, created, now int64) error {
-	scopesJSON, _ := json.Marshal(r.Scopes)
 	groupsJSON, _ := json.Marshal(r.KeywordGroups)
 	patternsJSON, _ := json.Marshal(r.Patterns)
 	exclusionsJSON, _ := json.Marshal(r.Exclusions)
@@ -281,19 +267,19 @@ func upsertLocalRuleExec(ex localRuleExecer, r *LocalRule, created, now int64) e
 		id = 1
 	}
 	_, err := ex.Exec(`INSERT INTO local_rules(
-		id,name,category,severity,enabled,risk_level,match_type,scopes,keyword_groups,patterns,
+		id,name,category,severity,enabled,risk_level,match_type,keyword_groups,patterns,
 		exclusions,routes,ignore_quoted,ignore_negated,ignore_discussion,window_chars,min_chars,
 		min_matches,sort_order,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 		name=excluded.name,category=excluded.category,severity=excluded.severity,enabled=excluded.enabled,
 		risk_level=excluded.risk_level,match_type=excluded.match_type,
-		scopes=excluded.scopes,keyword_groups=excluded.keyword_groups,patterns=excluded.patterns,
+		keyword_groups=excluded.keyword_groups,patterns=excluded.patterns,
 		exclusions=excluded.exclusions,routes=excluded.routes,ignore_quoted=excluded.ignore_quoted,
 		ignore_negated=excluded.ignore_negated,ignore_discussion=excluded.ignore_discussion,
 		window_chars=excluded.window_chars,min_chars=excluded.min_chars,min_matches=excluded.min_matches,
 		sort_order=excluded.sort_order,updated_at=excluded.updated_at`,
-		r.ID, r.Name, r.Category, r.Severity, enabled, r.RiskLevel, r.MatchType, string(scopesJSON),
+		r.ID, r.Name, r.Category, r.Severity, enabled, r.RiskLevel, r.MatchType,
 		string(groupsJSON), string(patternsJSON), string(exclusionsJSON), string(routesJSON),
 		iq, in, id, r.WindowChars, r.MinChars, r.MinMatches, r.SortOrder, created, now)
 	if err != nil {

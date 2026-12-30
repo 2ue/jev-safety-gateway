@@ -5,8 +5,10 @@
 > **配套文档**：
 > - [多渠道风险审核与本地规则前置拦截 · 功能设计文档](../features/multi-channel-review-and-local-rules.md)
 > - [接入文档](integration-guide.md)
+> - [独立审核 API（Moderation API）接入说明](moderation-api.md)
 >
 > **说明**：当前系统为未上线的新项目，对外契约直接按本说明执行，不保留旧版 `X-JEV-*` 响应头、`jev_*` 错误类型或旧错误码的兼容层。
+> 本文件主要描述**反向代理模式**的状态码与错误包络；可选的独立审核 API 审核完成统一返回 HTTP 200 标准结果，仅传输/鉴权/请求格式错误使用非 200 错误包络，详见 [独立审核 API 接入说明](moderation-api.md)。
 
 ---
 
@@ -24,6 +26,8 @@
 | 滥用临时封禁 / IP 规则封禁 | 网关生成 | 是，HTTP 429 |
 | 路径门禁（未知路径） | 网关生成 | 是，HTTP 404（不写网关指纹头） |
 | 上游不可达 / 未配置 | 网关生成 | 是，HTTP 502 |
+| 独立审核 API 审核完成（含 block / error 结果） | 网关生成（审核口） | 否，HTTP 200 标准结果 |
+| 独立审核 API 传输/鉴权/请求格式错误 | 网关生成（审核口） | 是，HTTP 400 / 401 / 404 / 405 / 413 / 503 |
 
 ### 1.2 三个核心概念
 
@@ -82,7 +86,8 @@
 | `safety_unavailable` | 审核服务不可用（fail-closed） | `review_unavailable` |
 | `safety_input_too_large` | 送审输入或请求体过大 | `input_too_long`、`request_too_large` |
 | `rate_limit_error` | 来源被限流/封禁 | `ip_temporarily_banned`、`ip_blocked_by_rule` |
-| `invalid_request_error` | 路径/请求不合法 | `not_found`、`bad_request` |
+| `invalid_request_error` | 路径/请求不合法 | `not_found`、`bad_request`、`method_not_allowed` |
+| `authentication_error` | 独立审核 API 鉴权失败 | `invalid_api_key` |
 | `api_error` | 上游或网关内部错误 | `upstream_unavailable`、`upstream_not_configured` |
 
 ### 2.2 示例：带分类的拦截响应
@@ -605,6 +610,21 @@ X-Safety-Contract-Version: 1
 
 - 该错误表示请求体未完整到达网关；调用方应检查连接/请求体后重新发送，不要原样无限重试。
 
+### 5.12 独立审核 API 的非 200 错误
+
+独立审核 API（`POST /v1/safety/review`）完成审核后统一返回 HTTP 200 标准结果（见 [独立审核 API 接入说明](moderation-api.md)）；以下传输/鉴权/请求格式错误返回统一错误包络：
+
+| HTTP | `type` | `code` | 触发条件 | `retryable` |
+| --- | --- | --- | --- | --- |
+| 400 | `invalid_request_error` | `bad_request` | JSON 无效、`text`/`body` 缺失或同时提供、字段非法、`body` 不是 JSON 对象 | false |
+| 401 | `authentication_error` | `invalid_api_key` | 配置了 `SAFETY_MODERATION_API_KEYS` 但凭据缺失或错误；响应带 `WWW-Authenticate: Bearer` | false |
+| 404 | `invalid_request_error` | `not_found` | 未知路径 | false |
+| 405 | `invalid_request_error` | `method_not_allowed` | 非 POST 访问 `/v1/safety/review`；响应带 `Allow: POST` | false |
+| 413 | `safety_input_too_large` | `request_too_large` | 请求体超过 `inspect_max_body_bytes` | false |
+| 503 | `safety_unavailable` | `review_unavailable` | 检查并发/字节预算忙；响应带 `Retry-After: 1` | true |
+
+> 审核不可用（`fail_open=false`）、输入超长（`input_overflow_policy=reject`）等在独立审核 API 中属于**审核结果**，仍返回 HTTP 200，`decision=error` 并带对应 `code`；不要与上表的传输错误混淆。
+
 ---
 
 ## 6. 风险等级与来源映射
@@ -810,3 +830,6 @@ X-Safety-Contract-Version: 1
 
 **Q10：429 封禁期间重试会延长封禁吗？**
 不会；封禁期间直接返回 429，不重新计数。封禁到期后自动恢复（永久规则除外）。
+
+**Q11：独立审核 API 为什么拦截也返回 HTTP 200？**
+独立审核 API 只负责返回审核结果，HTTP 200 表示审核已完成，调用方按 `decision` / `risk_level` / `code` 决定后续动作；只有传输、鉴权或请求格式错误才返回非 200 错误包络。详见 [独立审核 API 接入说明](moderation-api.md)。

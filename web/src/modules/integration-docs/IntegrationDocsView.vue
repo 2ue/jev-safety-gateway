@@ -9,6 +9,7 @@ const { t } = useI18n()
 
 const toc: { id: string; labelKey: MessageKey; icon: string }[] = [
   { id: 'quick', labelKey: 'docs.nav.quick', icon: 'zap' },
+  { id: 'moderation', labelKey: 'docs.nav.moderation', icon: 'server' },
   { id: 'response', labelKey: 'docs.nav.response', icon: 'shield-check' },
   { id: 'channels', labelKey: 'docs.nav.channels', icon: 'hub' },
   { id: 'rules', labelKey: 'docs.nav.rules', icon: 'rule' },
@@ -32,6 +33,38 @@ const curlAdmin = `curl -sS -X POST http://127.0.0.1:8081/api/login \\
   -d '{"password":"<admin-password>"}'
 # => {"token":"<admin-session-token>"}
 # 后续管理 API 使用 Authorization: Bearer <admin-session-token>`
+
+const curlModerationText = computed(
+  () => `curl -sS http://127.0.0.1:8082/v1/safety/review \\
+  -H 'Content-Type: application/json' \\
+  -H 'Authorization: Bearer <moderation-api-key>' \\
+  -d '{"text":"需要审核的文本","request_id":"caller-001"}'`,
+)
+
+const curlModerationBody = `curl -sS http://127.0.0.1:8082/v1/safety/review \\
+  -H 'Content-Type: application/json' \\
+  -d '{
+    "path": "/v1/chat/completions",
+    "body": {
+      "model": "gpt-4o-mini",
+      "messages": [{"role": "user", "content": "需要审核的文本"}]
+    },
+    "scopes": ["latest_turn"],
+    "image_review_mode": "exclude"
+  }'`
+
+const moderationResponse = `{
+  "request_id": "req_0123456789ab",
+  "client_request_id": "caller-001",
+  "decision": "block",
+  "risk_level": "risky",
+  "code": "content_blocked",
+  "blocked": true,
+  "retryable": false,
+  "categories": ["violence"],
+  "message": "请求内容被安全网关拦截 (blocked by safety gateway).",
+  "latency_ms": 320
+}`
 
 const errorEnvelope = `{
   "error": {
@@ -272,6 +305,7 @@ const checklist: MessageKey[] = [
   'docs.check.5',
   'docs.check.6',
   'docs.check.7',
+  'docs.check.8',
 ]
 </script>
 
@@ -304,6 +338,15 @@ const checklist: MessageKey[] = [
         >
           <Icon name="download" class="text-[16px]" />
           <span>{{ t('docs.downloadStatus') }}</span>
+        </a>
+        <a
+          href="/docs/moderation-api.md"
+          target="_blank"
+          rel="noopener"
+          class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-surface-container hover:bg-surface-container-high text-subheadline font-subheadline text-on-surface transition-all"
+        >
+          <Icon name="file-text" class="text-[16px]" />
+          <span>{{ t('docs.downloadModeration') }}</span>
         </a>
       </div>
     </div>
@@ -405,6 +448,49 @@ const checklist: MessageKey[] = [
                 </tr>
               </tbody>
             </table>
+          </div>
+        </section>
+
+        <!-- 1.5 独立审核 API -->
+        <section id="moderation" class="scroll-mt-24 flex flex-col gap-space-md p-space-lg rounded-2xl bg-surface-container border border-hairline shadow-lg">
+          <div class="flex items-center gap-space-sm">
+            <div class="w-9 h-9 rounded-xl bg-tertiary/10 flex items-center justify-center text-tertiary">
+              <Icon name="server" class="text-[18px]" />
+            </div>
+            <div class="flex flex-col">
+              <h2 class="text-headline font-headline text-on-surface">{{ t('docs.nav.moderation') }}</h2>
+              <span class="text-caption-2 font-caption-2 text-outline">{{ t('docs.moderation.sub') }}</span>
+            </div>
+          </div>
+
+          <div class="flex items-start gap-2 p-space-sm rounded-xl bg-primary/10 border border-primary/20 text-caption-1 font-caption-1 text-on-surface">
+            <Icon name="info" class="text-[16px] text-primary shrink-0 mt-0.5" />
+            <span>{{ t('docs.moderation.enable') }}</span>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-space-md">
+            <div class="flex flex-col gap-space-sm">
+              <span class="text-subheadline font-subheadline text-on-surface">{{ t('docs.moderation.textExample') }}</span>
+              <CodeBlock :code="curlModerationText" label="curl · text" />
+            </div>
+            <div class="flex flex-col gap-space-sm">
+              <span class="text-subheadline font-subheadline text-on-surface">{{ t('docs.moderation.bodyExample') }}</span>
+              <CodeBlock :code="curlModerationBody" label="curl · body" />
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-space-md">
+            <div class="flex flex-col gap-space-sm">
+              <span class="text-subheadline font-subheadline text-on-surface">{{ t('docs.moderation.response') }}</span>
+              <CodeBlock :code="moderationResponse" label="json · result" />
+            </div>
+            <div class="flex flex-col gap-space-sm p-space-sm rounded-xl bg-surface-container-low/70 shadow-inset">
+              <span class="eyebrow">HTTP / contract</span>
+              <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('docs.moderation.resultNote') }}</span>
+              <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('docs.moderation.reuse') }}</span>
+              <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('docs.moderation.authNote') }}</span>
+              <span class="text-caption-1 font-caption-1 text-on-surface-variant mono">GET /healthz</span>
+            </div>
           </div>
         </section>
 

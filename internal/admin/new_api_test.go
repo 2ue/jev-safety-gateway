@@ -415,7 +415,7 @@ func TestLocalRulesBatchAPI(t *testing.T) {
 	w = doJSON(t, h, http.MethodPost, "/api/local-rules/batch-update", token, map[string]any{
 		"ids": []string{"batch-kw", "batch-re"},
 		"patch": map[string]any{
-			"enabled": false, "risk_level": "risky", "severity": "critical", "scopes": []string{"current_user", "system"},
+			"enabled": false, "risk_level": "risky", "severity": "critical",
 		},
 	})
 	if w.Code != http.StatusOK {
@@ -429,8 +429,8 @@ func TestLocalRulesBatchAPI(t *testing.T) {
 		t.Fatalf("batch-update items = %d, want 2", len(updated.Items))
 	}
 	for _, r := range updated.Items {
-		if r.Enabled || r.RiskLevel != "risky" || r.Severity != "critical" || len(r.Scopes) != 2 {
-			t.Errorf("batch-updated %s = enabled %v risk %q severity %q scopes %v", r.ID, r.Enabled, r.RiskLevel, r.Severity, r.Scopes)
+		if r.Enabled || r.RiskLevel != "risky" || r.Severity != "critical" {
+			t.Errorf("batch-updated %s = enabled %v risk %q severity %q", r.ID, r.Enabled, r.RiskLevel, r.Severity)
 		}
 		if r.ID == "batch-re" && len(r.Patterns) != 1 {
 			t.Errorf("batch-re patterns lost: %v", r.Patterns)

@@ -36,12 +36,13 @@ func newVersionHandler(t *testing.T, info *Info) (*Handler, *config.Store) {
 // 有人顺手给它套上 h.auth，登录页会静默退回「未接入」降级态，而不会有任何报错。
 func TestVersionIsPublicAndCarriesBuildInfoAndAddresses(t *testing.T) {
 	h, _ := newVersionHandler(t, &Info{
-		Version:   "v0.4.1",
-		Commit:    "7a4ffcb",
-		BuiltAt:   "2026-09-01T00:00:00Z",
-		Go:        "go1.23.4",
-		ProxyAddr: ":8080",
-		AdminAddr: "127.0.0.1:8081",
+		Version:        "v0.4.1",
+		Commit:         "7a4ffcb",
+		BuiltAt:        "2026-09-01T00:00:00Z",
+		Go:             "go1.23.4",
+		ProxyAddr:      ":8080",
+		AdminAddr:      "127.0.0.1:8081",
+		ModerationAddr: "127.0.0.1:8082",
 	})
 
 	w := getWithToken(t, h, "/api/version", "")
@@ -53,12 +54,13 @@ func TestVersionIsPublicAndCarriesBuildInfoAndAddresses(t *testing.T) {
 		t.Fatalf("decode /api/version: %v", err)
 	}
 	want := map[string]string{
-		"version":    "v0.4.1",
-		"commit":     "7a4ffcb",
-		"built_at":   "2026-09-01T00:00:00Z",
-		"go":         "go1.23.4",
-		"proxy_addr": ":8080",
-		"admin_addr": "127.0.0.1:8081",
+		"version":         "v0.4.1",
+		"commit":          "7a4ffcb",
+		"built_at":        "2026-09-01T00:00:00Z",
+		"go":              "go1.23.4",
+		"proxy_addr":      ":8080",
+		"admin_addr":      "127.0.0.1:8081",
+		"moderation_addr": "127.0.0.1:8082",
 	}
 	for k, v := range want {
 		if got[k] != v {

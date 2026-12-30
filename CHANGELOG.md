@@ -8,6 +8,7 @@
 
 ### 新增
 
+- 独立审核 API（Moderation API，可选）：新增 `SAFETY_MODERATION_ADDR`（默认空=关闭）与 `SAFETY_MODERATION_API_KEYS`（可选，逗号分隔）环境变量，启用独立监听并提供 `POST /v1/safety/review`；支持纯文本 `text` 与原始请求体 `path` + `body` 双输入、每请求 `scopes`/`image_review_mode` 覆盖、可选 `Authorization: Bearer` 或 `X-API-Key` 鉴权；只送检不转发上游，复用本地规则/审核渠道/策略层/审计/去重缓存，审核完成统一返回 HTTP 200 标准结果（`decision`/`risk_level`/`code`/`blocked`/`retryable`/`categories`/`score`/`latency_ms` 等），传输/鉴权错误返回统一错误包络；新增 `docs/api/moderation-api.md`，并在接入文档、状态码说明、README、部署指南、功能设计文档与控制台接入文档页同步说明。
 - 可插拔多渠道审核：渠道作为 Provider 适配器接入，统一 `Name` / `Capabilities` / `NormalizeConfig` / `ValidateConfig` / `Review` 契约与注册表，内置 TypeSafe/JEV、OpenAI Moderations、阿里云 AI 安全围栏、自建 Qwen3Guard；新增 `GET /api/review-providers` 供控制台动态发现，新增渠道只需实现并注册 Provider，无需修改策略层或执行层；渠道支持优先级、权重、并发上限、超时、故障切换、冷却与测试。
 - 检测 / 策略 / 执行分层：检测层（本地规则 + 审核渠道）只输出 `RiskLevel` 风险观测；策略层（`review.Aggregate`）统一产出确定 `Decision`（`allow` / `block` / `error`）；执行层（反向代理）只消费 `Decision` 执行转发、403 与 503/413。
 - 本地规则前置拦截：关键词/正则规则支持边界、引用、否定、讨论、排除、窗口与 `min_matches`，内置 10 个默认停用的模板；规则使用独立 `enabled` 开关与 `risk_level`（`suspicious` / `risky`），不再有 `action` 字段；命中 `risky` 短路不调用模型，命中 `suspicious` 记录后继续送审并由 `suspicious_action` 统一决定。
@@ -16,7 +17,7 @@
 - 本地规则与大模型审核独立开关；`suspicious_action`、`fail_open`、`expose_review_details`、`trusted_proxies`、`log_retention_days` 等策略项。
 - 控制台新增「本地规则」页、审核渠道管理、审查范围/图片模式配置；审计页新增来源/渠道/规则/风险/分类筛选与详情展示；仪表盘与 IP 分析新增风险分布、来源分布、规则命中与渠道使用统计。
 - 本地规则批量操作：新增 `POST /api/local-rules/batch-create`、`batch-update`、`batch-delete`；控制台支持多选后批量设置风险等级（`suspicious` / `risky`）、批量启用/停用、批量修改字段、批量删除，以及按行批量新增关键词/正则规则。
-- 控制台新增「接入文档」左侧菜单页：快速接入、统一响应与状态码、可插拔审核渠道（Provider）配置与扩展说明（含阿里云 AI 安全围栏与自建 Qwen3Guard）、本地规则批量 API、审查范围/图片模式、审计排障与上线检查清单，并提供完整 Markdown 文档下载。
+- 控制台新增「接入文档」左侧菜单页：快速接入、统一响应与状态码、可插拔审核渠道（Provider）配置与扩展说明（含阿里云 AI 安全围栏与自建 Qwen3Guard）、独立审核 API、本地规则批量 API、审查范围/图片模式、审计排障与上线检查清单，并提供完整 Markdown 文档下载。
 - 审核渠道支持同一 provider 配置多个渠道；禁用状态允许先保存占位配置（如阿里云暂未填 AccessKey、自建 Qwen 暂未启动），启用时再校验完整 provider 配置。
 - 管理 API 新增 `/api/review-channels`、`/api/local-rules`（含 preview/templates/import/export）、`/api/logs/facets`、`/api/logs/export-token` 等；管理响应增加安全头、CSP、1 MiB 请求体限制、登录限速、会话上限与一次性导出 token。
 - 全局与渠道级配置抽离：全局新增 `dedup_max_entries`（默认 100000）、`review_cooldown_sec`（30）、`review_cooldown_rate_limit_sec`（60）、`review_cooldown_auth_sec`（300）、`review_retry_after_max_sec`（600）；渠道新增 `cooldown_sec`（0 继承全局，>0 覆盖常规/限流/鉴权冷却，`Retry-After` 优先）。
@@ -35,6 +36,8 @@
 
 ### 改进与修复
 
+- 统一本地规则与模型审核的审查范围：移除本地规则每规则独立的 `scopes` 字段与表单/列表/批量选择，本地规则改为按当前请求生效的 `review_scopes`（代理模式全局配置；独立审核 API 请求 `scopes` 或全局默认）扫描各作用域原始文本，默认与模型一致为 `latest_turn`（包含 `latest_turn`、`current_user`、`system`、`user_history`、`tool_results`）；`local_rules_max_scan_chars` 保留为全局每作用域字符上限并在界面/文档中明确它不是另一个范围。
+- 设置页允许 `upstream_base_url` 留空，便于仅启用独立审核 API；`GET /api/version` 新增 `moderation_addr` 返回实际绑定的审核 API 地址；Dockerfile/compose、systemd 与 `.env.example` 补充可选审核 API 端口与变量说明（默认关闭）。
 - 本地规则与渠道配置移除 `action` 语义：本地规则使用独立的 `enabled` 开关与 `risk_level`（`suspicious` / `risky`，默认 `suspicious`），渠道只输出风险观测；旧库迁移将 `local_rules.action='block'` 转为 `risk_level='risky'`、`action='observe'` 转为 `risk_level='suspicious'`、`action='off'` 转为 `enabled=0` 且 `risk_level='suspicious'`；旧 `qwen_actions` 值 `allow/observe/block` 在适配器中兼容映射为 `none/suspicious/risky`。控制台表格/表单/批量新增/批量编辑/批量操作、导入导出、模板（默认 `enabled=false`、`risk_level=suspicious`）及 API 文档同步调整。
 - Provider 配置默认值统一由 `NormalizeConfig` 产出，控制台按 `GET /api/review-providers` 动态渲染渠道表单；本地规则预览按策略层 `Aggregate` 返回 `decision` 与 `risk_level`。
 - 模块与命名中性化：Go module 改为 `safety-gateway`，入口改为 `cmd/safety-gateway`，二进制/服务名改为 `safety-gateway`，环境变量统一为 `SAFETY_*`；移除旧 `internal/jev`、`internal/scorecache` 与 JEV 密钥池。

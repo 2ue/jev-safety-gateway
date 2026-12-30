@@ -366,7 +366,6 @@ type LocalRule struct {
 	Enabled          bool       `json:"enabled"`
 	RiskLevel        string     `json:"risk_level"`
 	MatchType        string     `json:"match_type"`
-	Scopes           []string   `json:"scopes"`
 	KeywordGroups    [][]string `json:"keyword_groups"`
 	Patterns         []string   `json:"patterns"`
 	Exclusions       []string   `json:"exclusions"`

@@ -167,7 +167,6 @@ export interface LocalRule {
   enabled: boolean
   risk_level: 'suspicious' | 'risky'
   match_type: MatchType
-  scopes: string[]
   keyword_groups: string[][]
   patterns: string[]
   exclusions: string[]
@@ -397,6 +396,7 @@ export interface VersionInfo {
   go: string
   proxy_addr: string
   admin_addr: string
+  moderation_addr?: string
 }
 
 /** 与 internal/config/models.go 的 `LatencyStats` 对应。 */

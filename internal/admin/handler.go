@@ -37,8 +37,9 @@ type Info struct {
 	BuiltAt string
 	Go      string
 
-	ProxyAddr string
-	AdminAddr string
+	ProxyAddr      string
+	AdminAddr      string
+	ModerationAddr string
 }
 
 // BanSnapshot is the read-only view of the live temporary-ban state.
@@ -188,12 +189,13 @@ func (h *Handler) version(w http.ResponseWriter, r *http.Request) {
 		info = *h.info
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
-		"version":    info.Version,
-		"commit":     info.Commit,
-		"built_at":   info.BuiltAt,
-		"go":         info.Go,
-		"proxy_addr": info.ProxyAddr,
-		"admin_addr": info.AdminAddr,
+		"version":         info.Version,
+		"commit":          info.Commit,
+		"built_at":        info.BuiltAt,
+		"go":              info.Go,
+		"proxy_addr":      info.ProxyAddr,
+		"admin_addr":      info.AdminAddr,
+		"moderation_addr": info.ModerationAddr,
 	})
 }
 
@@ -649,6 +651,7 @@ func (h *Handler) localRulesPreview(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errBody("text or body is required"))
 		return
 	}
+	set := h.store.Settings()
 	scopes := make([]review.Scope, 0, len(in.Scopes))
 	for _, s := range in.Scopes {
 		sc := review.Scope(s)
@@ -657,14 +660,21 @@ func (h *Handler) localRulesPreview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(scopes) == 0 {
-		scopes = []review.Scope{review.ScopeCurrentUser}
+		for _, s := range set.ReviewScopes {
+			sc := review.Scope(s)
+			if review.ValidScope(sc) {
+				scopes = append(scopes, sc)
+			}
+		}
+	}
+	if len(scopes) == 0 {
+		scopes = []review.Scope{review.ScopeLatestTurn}
 	}
 	path := in.Path
 	if path == "" {
 		path = "/v1/chat/completions"
 	}
 	texts := map[review.Scope]string{}
-	set := h.store.Settings()
 	if strings.TrimSpace(in.Text) != "" {
 		for _, sc := range scopes {
 			texts[sc] = in.Text
@@ -686,6 +696,7 @@ func (h *Handler) localRulesPreview(w http.ResponseWriter, r *http.Request) {
 	rules, key := h.store.LocalRulesSnapshot()
 	engine := localrules.NewEngineWithKey(key, rules)
 	hits := engine.EvaluateWithOptions(texts, path, localrules.EvalOptions{
+		Scopes:          scopes,
 		MaxScanChars:    set.LocalRulesMaxScanChars,
 		MaxHits:         set.LocalRulesMaxHits,
 		MaxContextChars: set.LocalRulesMaxContextChars,
@@ -862,7 +873,7 @@ func (h *Handler) localRulesBatchCreate(w http.ResponseWriter, r *http.Request) 
 
 var localRulePatchFields = map[string]bool{
 	"name": true, "category": true, "severity": true, "enabled": true, "risk_level": true,
-	"match_type": true, "scopes": true, "keyword_groups": true, "patterns": true,
+	"match_type": true, "keyword_groups": true, "patterns": true,
 	"exclusions": true, "routes": true, "ignore_quoted": true, "ignore_negated": true,
 	"ignore_discussion": true, "window_chars": true, "min_chars": true, "min_matches": true,
 	"sort_order": true,

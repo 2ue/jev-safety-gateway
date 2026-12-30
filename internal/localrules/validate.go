@@ -20,13 +20,6 @@ func ValidateRuleWithLimits(r config.LocalRule, limits config.LocalRuleLimits) e
 	if err := config.ValidateLocalRuleWithLimits(r, limits); err != nil {
 		return err
 	}
-	for _, s := range r.Scopes {
-		switch s {
-		case "current_user", "system", "user_history", "tool_results":
-		default:
-			return fmt.Errorf("invalid local rule scope %q", s)
-		}
-	}
 	switch r.MatchType {
 	case "keywords":
 		if len(r.KeywordGroups) == 0 {

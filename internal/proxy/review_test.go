@@ -59,7 +59,7 @@ func TestLocalRuleBlockShortCircuitsModel(t *testing.T) {
 	h, store := newAuditHandler(t, set)
 	if _, err := store.UpsertLocalRule(config.LocalRule{
 		ID: "r1", Name: "Forbidden", Category: "custom", Severity: "high", Enabled: true,
-		RiskLevel: "risky", MatchType: "keywords", Scopes: []string{"current_user"},
+		RiskLevel: "risky", MatchType: "keywords",
 		KeywordGroups: [][]string{{"forbidden phrase"}}, WindowChars: 400, MinMatches: 1,
 	}); err != nil {
 		t.Fatalf("upsert rule: %v", err)
@@ -108,7 +108,7 @@ func TestLocalRuleBlockSuspiciousCode(t *testing.T) {
 	h, store := newAuditHandler(t, set)
 	_, _ = store.UpsertLocalRule(config.LocalRule{
 		ID: "r1", Name: "Suspicious", Enabled: true, RiskLevel: "suspicious", MatchType: "keywords",
-		Scopes: []string{"current_user"}, KeywordGroups: [][]string{{"suspicious phrase"}}, WindowChars: 400, MinMatches: 1,
+		KeywordGroups: [][]string{{"suspicious phrase"}}, WindowChars: 400, MinMatches: 1,
 	})
 	rec := serve(t, h, chatPayload("a suspicious phrase"))
 	if rec.Code != http.StatusForbidden {
@@ -131,7 +131,7 @@ func TestLocalRuleObserveContinuesToModel(t *testing.T) {
 	h, store := newAuditHandler(t, set)
 	_, _ = store.UpsertLocalRule(config.LocalRule{
 		ID: "r1", Name: "Watch", Enabled: true, RiskLevel: "suspicious", MatchType: "keywords",
-		Scopes: []string{"current_user"}, KeywordGroups: [][]string{{"watch phrase"}}, WindowChars: 400, MinMatches: 1,
+		KeywordGroups: [][]string{{"watch phrase"}}, WindowChars: 400, MinMatches: 1,
 	})
 	rec := serve(t, h, chatPayload("a watch phrase"))
 	if rec.Code != http.StatusOK {
@@ -168,7 +168,7 @@ func TestLocalRulesDisabledSkipsEngine(t *testing.T) {
 	h, store := newAuditHandler(t, set)
 	_, _ = store.UpsertLocalRule(config.LocalRule{
 		ID: "r1", Name: "Forbidden", Enabled: true, RiskLevel: "risky", MatchType: "keywords",
-		Scopes: []string{"current_user"}, KeywordGroups: [][]string{{"forbidden phrase"}}, WindowChars: 400, MinMatches: 1,
+		KeywordGroups: [][]string{{"forbidden phrase"}}, WindowChars: 400, MinMatches: 1,
 	})
 	rec := serve(t, h, chatPayload("forbidden phrase"))
 	if rec.Code != http.StatusOK {
@@ -186,7 +186,7 @@ func TestDisabledLocalRuleSkipped(t *testing.T) {
 	h, store := newAuditHandler(t, set)
 	if _, err := store.UpsertLocalRule(config.LocalRule{
 		ID: "r1", Name: "Disabled", Enabled: false, RiskLevel: "risky", MatchType: "keywords",
-		Scopes: []string{"current_user"}, KeywordGroups: [][]string{{"forbidden phrase"}}, WindowChars: 400, MinMatches: 1,
+		KeywordGroups: [][]string{{"forbidden phrase"}}, WindowChars: 400, MinMatches: 1,
 	}); err != nil {
 		t.Fatalf("upsert rule: %v", err)
 	}
