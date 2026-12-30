@@ -19,8 +19,7 @@ EnvironmentFile=-/etc/safety-gateway/env
 # 控制台只绑本机：它除自身登录外没有别的保护，绑 0.0.0.0 就等于放到公网。
 Environment=SAFETY_PROXY_ADDR=:8080
 Environment=SAFETY_ADMIN_ADDR=127.0.0.1:8081
-# 独立审核 API 默认关闭；需要时用 `systemctl edit safety-gateway` drop-in 增加：
-# Environment=SAFETY_MODERATION_ADDR=127.0.0.1:8082
+# 独立审核 API 默认关闭；在控制台「设置 → 独立审核 API」启用并配置监听地址/API Key，保存后热生效。
 
 # StateDirectory 让 systemd 建好 /var/lib/safety-gateway 并交给服务用户，
 # 同时在 ProtectSystem=strict 下自动把该目录列入可写集合。%S 展开为 /var/lib。

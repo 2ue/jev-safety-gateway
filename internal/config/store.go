@@ -5,13 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
@@ -22,10 +25,13 @@ type Store struct {
 	db                *sql.DB
 	mu                sync.RWMutex
 	set               Settings
+	moderationAPIKeys []string
 	channels          []ReviewChannel
 	localRules        []LocalRule
 	localRulesVersion uint64
 	ipRules           []parsedRule
+	settingsChanged   chan struct{}
+	onSettingsChanged func()
 }
 
 // Open opens (creating if needed) the SQLite database at path and initializes
@@ -44,7 +50,7 @@ func Open(path string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	_ = os.Chmod(path, 0o600)
-	s := &Store{db: db}
+	s := &Store{db: db, moderationAPIKeys: []string{}, settingsChanged: make(chan struct{}, 1)}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -118,6 +124,7 @@ func (s *Store) migrate() error {
 			enabled           INTEGER NOT NULL DEFAULT 1,
 			risk_level        TEXT NOT NULL DEFAULT 'suspicious',
 			match_type        TEXT NOT NULL DEFAULT 'keywords',
+			scopes            TEXT NOT NULL DEFAULT '["current_user"]',
 			keyword_groups    TEXT NOT NULL DEFAULT '[]',
 			patterns          TEXT NOT NULL DEFAULT '[]',
 			exclusions        TEXT NOT NULL DEFAULT '[]',
@@ -198,6 +205,7 @@ func (s *Store) migrate() error {
 		{"review_channels", "rate_limit_rps", `ALTER TABLE review_channels ADD COLUMN rate_limit_rps REAL NOT NULL DEFAULT 0`},
 		{"review_channels", "rate_limit_burst", `ALTER TABLE review_channels ADD COLUMN rate_limit_burst INTEGER NOT NULL DEFAULT 0`},
 		{"local_rules", "enabled", `ALTER TABLE local_rules ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`},
+		{"local_rules", "scopes", `ALTER TABLE local_rules ADD COLUMN scopes TEXT NOT NULL DEFAULT '["current_user"]'`},
 	}
 	for _, c := range additive {
 		has, err := s.hasColumn(c.table, c.column)
@@ -265,8 +273,21 @@ func (s *Store) load() error {
 		return fmt.Errorf("decode settings: %w", err)
 	}
 	normalizeSettings(&set)
+	keys := []string{}
+	keysRaw, err := s.getSetting("moderation_api_keys")
+	switch {
+	case err == nil:
+		if err := json.Unmarshal([]byte(keysRaw), &keys); err != nil {
+			return fmt.Errorf("decode moderation api keys: %w", err)
+		}
+	case errors.Is(err, sql.ErrNoRows):
+	default:
+		return err
+	}
+	keys = normalizeAPIKeys(keys)
 	s.mu.Lock()
 	s.set = set
+	s.moderationAPIKeys = keys
 	s.mu.Unlock()
 	return nil
 }
@@ -298,17 +319,95 @@ func (s *Store) Settings() Settings {
 }
 
 func (s *Store) saveSettings(set Settings) error {
+	return s.saveSettingsWithKeys(set, nil, false)
+}
+
+func (s *Store) saveSettingsWithKeys(set Settings, keys []string, updateKeys bool) error {
 	b, err := json.Marshal(set)
 	if err != nil {
 		return err
 	}
-	if err := s.setSetting("settings", string(b)); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(
+		`INSERT INTO settings(key,value) VALUES(?,?)
+		 ON CONFLICT(key) DO UPDATE SET value=excluded.value`, "settings", string(b)); err != nil {
+		return err
+	}
+	if updateKeys {
+		kb, err := json.Marshal(keys)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO settings(key,value) VALUES(?,?)
+			 ON CONFLICT(key) DO UPDATE SET value=excluded.value`, "moderation_api_keys", string(kb)); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	s.set = set
+	if updateKeys {
+		s.moderationAPIKeys = append([]string{}, keys...)
+	}
 	s.mu.Unlock()
+	s.notifySettingsChanged()
 	return nil
+}
+
+// SettingsChanged receives a signal whenever settings are persisted. The
+// buffered channel coalesces rapid updates; consumers re-read Settings().
+func (s *Store) SettingsChanged() <-chan struct{} {
+	return s.settingsChanged
+}
+
+// SetOnSettingsChanged installs a synchronous hook invoked after settings are
+// persisted, before the save call returns. The server uses it to reconcile the
+// moderation listener so /api/version reflects the new state immediately.
+func (s *Store) SetOnSettingsChanged(fn func()) {
+	s.mu.Lock()
+	s.onSettingsChanged = fn
+	s.mu.Unlock()
+}
+
+func (s *Store) notifySettingsChanged() {
+	s.mu.RLock()
+	hook := s.onSettingsChanged
+	s.mu.RUnlock()
+	if hook != nil {
+		hook()
+	}
+	if s.settingsChanged == nil {
+		return
+	}
+	select {
+	case s.settingsChanged <- struct{}{}:
+	default:
+	}
+}
+
+// ModerationAPIKeys returns a copy of the standalone moderation API keys.
+// Keys are stored separately from the settings JSON and are never returned by
+// the settings API in plaintext.
+func (s *Store) ModerationAPIKeys() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]string{}, s.moderationAPIKeys...)
+}
+
+// SetModerationAPIKeys replaces the moderation API key list.
+func (s *Store) SetModerationAPIKeys(keys []string) error {
+	keys = normalizeAPIKeys(keys)
+	if err := validateModerationAPIKeys(keys); err != nil {
+		return err
+	}
+	return s.saveSettingsWithKeys(s.Settings(), keys, true)
 }
 
 func normalizeSettings(set *Settings) {
@@ -409,6 +508,10 @@ func normalizeSettings(set *Settings) {
 	}
 	if set.BlockMessage == "" {
 		set.BlockMessage = DefaultSettings().BlockMessage
+	}
+	set.ModerationAPIAddr = strings.TrimSpace(set.ModerationAPIAddr)
+	if set.ModerationAPIAddr == "" {
+		set.ModerationAPIAddr = DefaultModerationAPIAddr
 	}
 	if set.PathAllowlistEnabled {
 		set.PathAllowlistPrefixes = strings.Join(set.PathPrefixList(), ",")
@@ -522,18 +625,8 @@ func validateSettings(set Settings) error {
 	default:
 		return errors.New("suspicious_action must be allow or block")
 	}
-	if len(set.ReviewScopes) == 0 {
-		return errors.New("review_scopes must contain at least one scope")
-	}
-	seen := map[string]bool{}
-	for _, sc := range set.ReviewScopes {
-		if !validScopeString(sc) {
-			return fmt.Errorf("invalid review scope %q", sc)
-		}
-		if seen[sc] {
-			return fmt.Errorf("duplicate review scope %q", sc)
-		}
-		seen[sc] = true
+	if err := validateScopeList(set.ReviewScopes, true); err != nil {
+		return fmt.Errorf("review_scopes: %w", err)
 	}
 	if set.LogRetentionDays < 0 || set.LogRetentionDays > 3650 {
 		return errors.New("log_retention_days must be between 0 and 3650")
@@ -559,6 +652,9 @@ func validateSettings(set Settings) error {
 		if err := ValidateBaseURL(set.UpstreamBaseURL); err != nil {
 			return fmt.Errorf("upstream_base_url: %w", err)
 		}
+	}
+	if err := ValidateListenAddr(set.ModerationAPIAddr); err != nil {
+		return fmt.Errorf("moderation_api_addr: %w", err)
 	}
 	prefixes := set.PathPrefixList()
 	if len(prefixes) > 64 {
@@ -599,6 +695,48 @@ func (s *Store) UpdateSettings(set Settings) error {
 // PatchSettings merges a JSON object onto the current settings and validates
 // the result. Unknown keys are rejected so a typo cannot silently do nothing.
 func (s *Store) PatchSettings(patch map[string]json.RawMessage) (Settings, error) {
+	work := make(map[string]json.RawMessage, len(patch))
+	for k, v := range patch {
+		work[k] = v
+	}
+	delete(work, "moderation_api_keys_masked")
+	delete(work, "moderation_api_key_configured")
+
+	keys := s.ModerationAPIKeys()
+	keysChanged := false
+	if raw, ok := work["clear_moderation_api_keys"]; ok {
+		var clear bool
+		if err := json.Unmarshal(raw, &clear); err != nil {
+			return Settings{}, fmt.Errorf("invalid clear_moderation_api_keys: %w", err)
+		}
+		if clear {
+			keys = []string{}
+			keysChanged = true
+		}
+		delete(work, "clear_moderation_api_keys")
+	}
+	if raw, ok := work["remove_moderation_api_keys"]; ok {
+		var remove []int
+		if err := json.Unmarshal(raw, &remove); err != nil {
+			return Settings{}, fmt.Errorf("invalid remove_moderation_api_keys: %w", err)
+		}
+		keys = removeAPIKeyIndexes(keys, remove)
+		keysChanged = true
+		delete(work, "remove_moderation_api_keys")
+	}
+	if raw, ok := work["new_moderation_api_keys"]; ok {
+		var add []string
+		if err := json.Unmarshal(raw, &add); err != nil {
+			return Settings{}, fmt.Errorf("invalid new_moderation_api_keys: %w", err)
+		}
+		keys = mergeAPIKeys(keys, add)
+		keysChanged = true
+		delete(work, "new_moderation_api_keys")
+	}
+	if err := validateModerationAPIKeys(keys); err != nil {
+		return Settings{}, err
+	}
+
 	current := s.Settings()
 	raw, err := json.Marshal(current)
 	if err != nil {
@@ -608,7 +746,7 @@ func (s *Store) PatchSettings(patch map[string]json.RawMessage) (Settings, error
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return Settings{}, err
 	}
-	for k, v := range patch {
+	for k, v := range work {
 		if _, ok := fields[k]; !ok {
 			return Settings{}, fmt.Errorf("unknown setting %q", k)
 		}
@@ -625,10 +763,35 @@ func (s *Store) PatchSettings(patch map[string]json.RawMessage) (Settings, error
 	if err := validateSettings(next); err != nil {
 		return Settings{}, err
 	}
-	if err := s.UpdateSettings(next); err != nil {
+	normalizeSettings(&next)
+	if err := s.saveSettingsWithKeys(next, keys, keysChanged); err != nil {
 		return Settings{}, err
 	}
 	return s.Settings(), nil
+}
+
+// ValidateListenAddr checks a host:port listen address (empty host is allowed,
+// e.g. :8082). Port 0 is rejected because it is not useful as persisted config.
+func ValidateListenAddr(addr string) error {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return errors.New("listen address is required")
+	}
+	if strings.IndexFunc(addr, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return errors.New("listen address must not contain whitespace or control characters")
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return errors.New("listen address must be host:port")
+	}
+	if strings.ContainsAny(host, "/\\") {
+		return errors.New("invalid listen host")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return errors.New("listen port must be between 1 and 65535")
+	}
+	return nil
 }
 
 // --- admin password ---

@@ -54,13 +54,14 @@ func TestVersionIsPublicAndCarriesBuildInfoAndAddresses(t *testing.T) {
 		t.Fatalf("decode /api/version: %v", err)
 	}
 	want := map[string]string{
-		"version":         "v0.4.1",
-		"commit":          "7a4ffcb",
-		"built_at":        "2026-09-01T00:00:00Z",
-		"go":              "go1.23.4",
-		"proxy_addr":      ":8080",
-		"admin_addr":      "127.0.0.1:8081",
-		"moderation_addr": "127.0.0.1:8082",
+		"version":          "v0.4.1",
+		"commit":           "7a4ffcb",
+		"built_at":         "2026-09-01T00:00:00Z",
+		"go":               "go1.23.4",
+		"proxy_addr":       ":8080",
+		"admin_addr":       "127.0.0.1:8081",
+		"moderation_addr":  "127.0.0.1:8082",
+		"moderation_error": "",
 	}
 	for k, v := range want {
 		if got[k] != v {

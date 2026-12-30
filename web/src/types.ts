@@ -6,7 +6,6 @@
 export type RiskLevel = 'none' | 'suspicious' | 'risky' | 'unavailable'
 export type Decision = 'allow' | 'block' | 'skip' | 'error'
 export type Scope = 'latest_turn' | 'current_user' | 'system' | 'user_history' | 'tool_results'
-export type LocalRuleScope = 'current_user' | 'system' | 'user_history' | 'tool_results'
 /** 审核渠道 provider 由后端注册表提供，前端不限制枚举，便于扩展新渠道。 */
 export type Provider = string
 export type ImageReviewMode = 'exclude' | 'mixed' | 'separate'
@@ -21,6 +20,13 @@ export interface Settings {
   upstream_base_url: string
   llm_review_enabled: boolean
   local_rules_enabled: boolean
+  moderation_api_enabled: boolean
+  moderation_api_addr: string
+  moderation_api_keys_masked?: string[]
+  moderation_api_key_configured?: boolean
+  new_moderation_api_keys?: string[]
+  remove_moderation_api_keys?: number[]
+  clear_moderation_api_keys?: boolean
   review_scopes: string[]
   image_review_mode: ImageReviewMode
   image_fail_policy: ImageFailPolicy
@@ -167,6 +173,7 @@ export interface LocalRule {
   enabled: boolean
   risk_level: 'suspicious' | 'risky'
   match_type: MatchType
+  scopes: string[]
   keyword_groups: string[][]
   patterns: string[]
   exclusions: string[]
@@ -397,6 +404,7 @@ export interface VersionInfo {
   proxy_addr: string
   admin_addr: string
   moderation_addr?: string
+  moderation_error?: string
 }
 
 /** 与 internal/config/models.go 的 `LatencyStats` 对应。 */

@@ -29,38 +29,43 @@
 
 ## 2. 启用与配置
 
-### 2.1 环境变量
+### 2.1 控制台配置（保存后热生效）
 
-| 变量 | 默认 | 说明 |
+独立审核 API 不再使用环境变量，也不需要在修改后重启进程。登录控制台打开「设置 → 独立审核 API」，配置以下项目并保存即可：
+
+| 设置字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `SAFETY_MODERATION_ADDR` | 空（关闭） | 独立审核 API 监听地址，例如 `127.0.0.1:8082`。留空则不启动该监听器。 |
-| `SAFETY_MODERATION_API_KEYS` | 空（不鉴权） | 可选，逗号分隔的 API Key 列表。配置后请求必须携带其中一个 Key；留空则不校验 Key，请只绑定回环或内网。 |
+| `moderation_api_enabled` | `false`（关闭） | 启用/停用独立审核 API 监听；保存后立即启动或停止监听。 |
+| `moderation_api_addr` | `127.0.0.1:8082` | 监听地址，格式为 `host:port`（如 `127.0.0.1:8082`）或 `:port`（如 `:8082`，容器部署常用）。修改保存后自动切换监听。 |
+| API Key 列表 | 空（不鉴权） | 通过 `new_moderation_api_keys` 追加、`remove_moderation_api_keys` 按下标移除、`clear_moderation_api_keys` 清空；`GET /api/settings` 只返回 `moderation_api_keys_masked` 与 `moderation_api_key_configured`，不返回明文 Key。配置后请求必须携带其中一个 Key；留空则不校验 Key，请只绑定回环或内网。 |
 
-示例：
+保存后无需重启：
+
+- 启用或停用开关会立即启动/关闭监听器；修改监听地址会关闭旧监听并绑定新地址。
+- 新增/移除 API Key 立即对下一次请求生效，不需要重建监听器。
+- 如果新地址绑定失败（例如端口被占用），旧监听会继续工作，同时记录 `moderation_error`，可在设置页或 `GET /api/version` 查看。
+- 日志会输出 `moderation API listening on ...`；`GET /api/version` 返回实际绑定地址 `moderation_addr`（未监听为空字符串）和最近一次监听错误 `moderation_error`。
+
+也可以直接通过管理 API 配置（示例为部分合并）：
 
 ```bash
-SAFETY_MODERATION_ADDR=127.0.0.1:8082 \
-SAFETY_MODERATION_API_KEYS=key-for-sub2api,key-for-kiro \
-./safety-gateway
+curl -sS -X PUT http://127.0.0.1:8081/api/settings \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "moderation_api_enabled": true,
+    "moderation_api_addr": "127.0.0.1:8082",
+    "new_moderation_api_keys": ["key-for-sub2api", "key-for-kiro"]
+  }'
 ```
 
-启动后日志会输出：
-
-```text
-moderation API listening on 127.0.0.1:8082
-```
-
-`GET /api/version` 返回的 `moderation_addr` 为实际绑定的审核 API 地址；未启用时为空字符串。
-
-Docker 示例：
+Docker 部署时保留端口映射即可，不需要额外环境变量；在控制台启用独立审核 API，并把监听地址设为 `:8082`（与容器端口映射一致）：
 
 ```bash
 docker run -d --name safety-gateway \
   -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:8081:8081 \
   -p 127.0.0.1:8082:8082 \
-  -e SAFETY_MODERATION_ADDR=:8082 \
-  -e SAFETY_MODERATION_API_KEYS=key-for-sub2api \
   -v ./data:/data \
   ghcr.io/2ue/jev-safety-gateway:latest
 ```
@@ -85,7 +90,9 @@ docker run -d --name safety-gateway \
 | `record_snippet` | 是否把送检摘要写入审计 |
 | `dedup_enabled` / `dedup_window_sec` | 相同送审内容的模型观测复用窗口 |
 
-> 审核 API 不读取 `upstream_base_url`，也不参与代理模式的路径白名单门禁、IP 规则封禁与滥用自动封禁；它的访问控制由 `SAFETY_MODERATION_API_KEYS` 和监听地址负责。
+> 审核 API 不读取 `upstream_base_url`，也不参与代理模式的路径白名单门禁、IP 规则封禁与滥用自动封禁；它的访问控制由控制台配置的 API Key 和监听地址负责。
+>
+> 范围概念与代理模式统一使用同一套 5 个定义（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`），但各处独立配置：请求 `scopes` 覆盖本次模型送审范围，缺省使用全局 `review_scopes`；本地规则则各自使用规则自身的 `scopes` 字段（同样支持这 5 个范围），独立于本次模型送审范围。
 
 ---
 
@@ -102,7 +109,7 @@ docker run -d --name safety-gateway \
 
 ### 3.2 鉴权
 
-当 `SAFETY_MODERATION_API_KEYS` 非空时，支持以下任一方式：
+当控制台配置了 API Key 时，支持以下任一方式：
 
 ```http
 Authorization: Bearer <moderation-api-key>
@@ -173,16 +180,16 @@ X-API-Key: <moderation-api-key>
 | --- | --- | --- | --- |
 | `request_id` | string | 否 | 调用方关联 ID，最多 128 字符，仅允许 `[A-Za-z0-9._:-]`；响应中以 `client_request_id` 回显 |
 | `text` | string | 二选一 | 纯文本模式；与 `body` 互斥；空白字符串无效 |
-| `path` | string | 否 | 原始请求路径，默认 `/v1/chat/completions`；必须以 `/` 开头、无空白/控制字符、≤512 字节；用于提取、局部规则路由匹配和审计 `detail.target_path` |
+| `path` | string | 否 | 原始请求路径，默认 `/v1/chat/completions`；必须以 `/` 开头、无空白/控制字符、≤512 字节；用于提取、本地规则路由匹配和审计 `detail.target_path` |
 | `body` | object | 二选一 | 原始 JSON 请求体；与 `text` 互斥 |
 | `scopes` | []string | 否 | 本次审核的文本作用域，可选 `latest_turn` / `current_user` / `system` / `user_history` / `tool_results`；不传则使用全局 `review_scopes` |
 | `image_review_mode` | string | 否 | `exclude` / `mixed` / `separate`；不传则使用全局 `image_review_mode` |
 
 #### 输入处理语义
 
-- **纯文本模式**：文本会按与代理模式相同的规则净化（剥离客户端注入的 `<system-reminder>` 等上下文；`expand_base64=true` 时展开 base64 段）；本地规则与模型渠道均只检查本次生效的 `scopes`（请求 `scopes` 或全局 `review_scopes`，默认 `latest_turn`）。
-- **原始请求体模式**：使用与反向代理完全相同的 `extract.ExtractScopesWithOptions` 提取文本与图片；`path` 决定 OpenAI / Anthropic / Gemini / Responses / 通用 JSON 的提取方式，`scopes` 决定送审范围，`image_review_mode` 决定图片处理方式。
-- **本地规则**：规则与模型审核共用本次生效的 `scopes`，匹配基于这些作用域的原始文本（与代理模式一致）；规则 `routes` 配置仍然生效，`path` 会参与路由前缀匹配。
+- **纯文本模式**：文本会按与代理模式相同的规则净化（剥离客户端注入的 `<system-reminder>` 等上下文；`expand_base64=true` 时展开 base64 段）；模型渠道只检查本次生效的 `scopes`（请求 `scopes` 或全局 `review_scopes`，默认 `latest_turn`）；本地规则则按各自规则自身的 `scopes` 匹配。
+- **原始请求体模式**：使用与反向代理完全相同的 `extract.ExtractScopesWithOptions` 提取文本与图片；`path` 决定 OpenAI / Anthropic / Gemini / Responses / 通用 JSON 的提取方式，`scopes` 决定模型送审范围，`image_review_mode` 决定图片处理方式。
+- **本地规则**：每条规则按自身 `scopes` 字段（默认 `["current_user"]`，同样使用统一的 5 个范围定义）从提取结果中匹配原始文本，独立于本次模型送审的 `scopes`（与代理模式一致）；规则 `routes` 配置仍然生效，`path` 会参与路由前缀匹配。
 - **策略层**：检测结果统一交给 `review.Aggregate`，与代理模式输出完全一致的 `decision` 与 `risk_level`。
 
 ---
@@ -347,7 +354,7 @@ curl -sS http://127.0.0.1:8082/v1/safety/review \
 
 在业务系统中增加一个通用 HTTP 审核渠道适配器：
 
-1. 把网关审核地址（例如 `http://127.0.0.1:8082/v1/safety/review`）和 `SAFETY_MODERATION_API_KEYS` 中配置的 Key 填入渠道配置；
+1. 把网关审核地址（例如 `http://127.0.0.1:8082/v1/safety/review`）和控制台配置的 API Key 填入渠道配置；
 2. 在业务系统自己的审核时机调用 `POST /v1/safety/review`：
    - 已有待审核文本时用纯文本模式；
    - 已有完整 LLM 请求体时用原始请求体模式，把 `path` 和 `body` 原样传入；
@@ -367,3 +374,4 @@ curl -sS http://127.0.0.1:8082/v1/safety/review \
 - **如何让调用方看到“审核不可用”？** `fail_open=true` 时返回 `decision=allow` + `risk_level=unavailable`；调用方可据此自行决定降级。若希望直接返回 `decision=error`，将全局 `fail_open` 设为 `false`。
 - **为什么 `categories` 总是返回？** 审核 API 面向已授权的业务调用方，返回分类是标准审核结果的一部分（无分类时为空数组 `[]`）；不会返回规则名、渠道名、模型名或分数来源等内部细节。
 - **为什么有些字段如 `local_rules_enabled` 是全局的？** 审核 API 与代理模式共用同一套检测与策略配置，避免两套规则产生不一致结果。
+- **修改监听地址或 API Key 需要重启吗？** 不需要。在控制台设置页保存后立即热生效；监听地址变更会自动重绑，API Key 变更立即对后续请求生效。

@@ -49,23 +49,30 @@ type BanSnapshot interface {
 
 // Handler is the admin HTTP handler (API + static UI).
 type Handler struct {
-	store        *config.Store
-	sess         *sessions
-	exportTokens *exportTokens
-	limiter      *loginLimiter
-	ui           http.Handler
-	mux          *http.ServeMux
-	info         *Info
-	bans         BanSnapshot
-	geo          config.GeoResolver
-	reviewer     *review.Service
-	auditStats   func() (dropped int64, queueLen, queueCap int)
-	csp          string
+	store            *config.Store
+	sess             *sessions
+	exportTokens     *exportTokens
+	limiter          *loginLimiter
+	ui               http.Handler
+	mux              *http.ServeMux
+	info             *Info
+	bans             BanSnapshot
+	geo              config.GeoResolver
+	reviewer         *review.Service
+	auditStats       func() (dropped int64, queueLen, queueCap int)
+	moderationStatus func() (addr, errMsg string)
+	csp              string
 }
 
 // SetAuditStats wires the async audit queue snapshot provider.
 func (h *Handler) SetAuditStats(fn func() (dropped int64, queueLen, queueCap int)) {
 	h.auditStats = fn
+}
+
+// SetModerationStatus wires the live moderation listener status provider.
+// It is called by the server so /api/version reflects hot listener changes.
+func (h *Handler) SetModerationStatus(fn func() (addr, errMsg string)) {
+	h.moderationStatus = fn
 }
 
 // New builds the admin handler. reviewer may be nil in tests; channel health
@@ -188,14 +195,19 @@ func (h *Handler) version(w http.ResponseWriter, r *http.Request) {
 	if h.info != nil {
 		info = *h.info
 	}
+	moderationAddr, moderationErr := info.ModerationAddr, ""
+	if h.moderationStatus != nil {
+		moderationAddr, moderationErr = h.moderationStatus()
+	}
 	writeJSON(w, http.StatusOK, map[string]string{
-		"version":         info.Version,
-		"commit":          info.Commit,
-		"built_at":        info.BuiltAt,
-		"go":              info.Go,
-		"proxy_addr":      info.ProxyAddr,
-		"admin_addr":      info.AdminAddr,
-		"moderation_addr": info.ModerationAddr,
+		"version":          info.Version,
+		"commit":           info.Commit,
+		"built_at":         info.BuiltAt,
+		"go":               info.Go,
+		"proxy_addr":       info.ProxyAddr,
+		"admin_addr":       info.AdminAddr,
+		"moderation_addr":  moderationAddr,
+		"moderation_error": moderationErr,
 	})
 }
 
@@ -335,7 +347,7 @@ func (h *Handler) getState(w http.ResponseWriter, r *http.Request) {
 		dropped, queueLen, queueCap = h.auditStats()
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"settings":          h.store.Settings(),
+		"settings":          h.settingsView(h.store.Settings()),
 		"channels":          h.channelViews(),
 		"local_rules_count": len(h.store.LocalRules()),
 		"stats24h":          st,
@@ -350,10 +362,29 @@ func (h *Handler) getState(w http.ResponseWriter, r *http.Request) {
 
 // --- settings ---
 
+type settingsView struct {
+	config.Settings
+	ModerationAPIKeysMasked    []string `json:"moderation_api_keys_masked"`
+	ModerationAPIKeyConfigured bool     `json:"moderation_api_key_configured"`
+}
+
+func (h *Handler) settingsView(set config.Settings) settingsView {
+	keys := h.store.ModerationAPIKeys()
+	masked := make([]string, 0, len(keys))
+	for _, k := range keys {
+		masked = append(masked, config.MaskSecret(k))
+	}
+	return settingsView{
+		Settings:                   set,
+		ModerationAPIKeysMasked:    masked,
+		ModerationAPIKeyConfigured: len(keys) > 0,
+	}
+}
+
 func (h *Handler) settings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, http.StatusOK, h.store.Settings())
+		writeJSON(w, http.StatusOK, h.settingsView(h.store.Settings()))
 	case http.MethodPut, http.MethodPost:
 		var patch map[string]json.RawMessage
 		if !decodeJSON(w, r, &patch) {
@@ -364,7 +395,7 @@ func (h *Handler) settings(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
 			return
 		}
-		writeJSON(w, http.StatusOK, next)
+		writeJSON(w, http.StatusOK, h.settingsView(next))
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
 	}
@@ -660,15 +691,7 @@ func (h *Handler) localRulesPreview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(scopes) == 0 {
-		for _, s := range set.ReviewScopes {
-			sc := review.Scope(s)
-			if review.ValidScope(sc) {
-				scopes = append(scopes, sc)
-			}
-		}
-	}
-	if len(scopes) == 0 {
-		scopes = []review.Scope{review.ScopeLatestTurn}
+		scopes = []review.Scope{review.ScopeCurrentUser}
 	}
 	path := in.Path
 	if path == "" {
@@ -696,7 +719,6 @@ func (h *Handler) localRulesPreview(w http.ResponseWriter, r *http.Request) {
 	rules, key := h.store.LocalRulesSnapshot()
 	engine := localrules.NewEngineWithKey(key, rules)
 	hits := engine.EvaluateWithOptions(texts, path, localrules.EvalOptions{
-		Scopes:          scopes,
 		MaxScanChars:    set.LocalRulesMaxScanChars,
 		MaxHits:         set.LocalRulesMaxHits,
 		MaxContextChars: set.LocalRulesMaxContextChars,
@@ -873,7 +895,7 @@ func (h *Handler) localRulesBatchCreate(w http.ResponseWriter, r *http.Request) 
 
 var localRulePatchFields = map[string]bool{
 	"name": true, "category": true, "severity": true, "enabled": true, "risk_level": true,
-	"match_type": true, "keyword_groups": true, "patterns": true,
+	"match_type": true, "scopes": true, "keyword_groups": true, "patterns": true,
 	"exclusions": true, "routes": true, "ignore_quoted": true, "ignore_negated": true,
 	"ignore_discussion": true, "window_chars": true, "min_chars": true, "min_matches": true,
 	"sort_order": true,

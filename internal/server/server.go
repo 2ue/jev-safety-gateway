@@ -22,24 +22,22 @@ import (
 	_ "safety-gateway/internal/review/typesafe"
 )
 
-// Options holds the listener addresses and optional moderation API
-// credentials. ModerationAddr empty disables the standalone moderation
-// listener.
+// Options holds the fixed proxy and admin listener addresses. The optional
+// standalone moderation API listener is configured in the console settings and
+// reconciled dynamically at runtime.
 type Options struct {
-	ProxyAddr         string
-	AdminAddr         string
-	ModerationAddr    string
-	ModerationAPIKeys []string
+	ProxyAddr string
+	AdminAddr string
 }
 
 // Server holds the HTTP listeners.
 type Server struct {
-	store         *config.Store
-	proxySrv      *http.Server
-	adminSrv      *http.Server
-	moderationSrv *http.Server
-	proxy         *proxy.Handler
-	info          *admin.Info
+	store      *config.Store
+	proxySrv   *http.Server
+	adminSrv   *http.Server
+	moderation *moderationManager
+	proxy      *proxy.Handler
+	info       *admin.Info
 }
 
 // New constructs the HTTP servers. info may be nil; when it is not, Run
@@ -57,13 +55,16 @@ func New(store *config.Store, webFS fs.FS, opts Options, info *admin.Info, geo c
 	})
 	proxyMux.Handle("/", proxyHandler)
 
+	moderation := newModerationManager(proxy.NewModerationHandler(proxyHandler))
 	adminHandler := admin.New(store, webFS, info, proxyHandler.Abuse(), geo, reviewer)
 	adminHandler.SetAuditStats(proxyHandler.AuditStats)
+	adminHandler.SetModerationStatus(moderation.Status)
 
 	s := &Server{
-		store: store,
-		proxy: proxyHandler,
-		info:  info,
+		store:      store,
+		proxy:      proxyHandler,
+		moderation: moderation,
+		info:       info,
 		proxySrv: &http.Server{
 			Addr:              opts.ProxyAddr,
 			Handler:           proxyMux,
@@ -81,17 +82,6 @@ func New(store *config.Store, webFS fs.FS, opts Options, info *admin.Info, geo c
 			MaxHeaderBytes:    64 << 10,
 		},
 	}
-	if opts.ModerationAddr != "" {
-		s.moderationSrv = &http.Server{
-			Addr:              opts.ModerationAddr,
-			Handler:           proxy.NewModerationHandler(proxyHandler, opts.ModerationAPIKeys),
-			ReadHeaderTimeout: 15 * time.Second,
-			ReadTimeout:       30 * time.Second,
-			WriteTimeout:      5 * time.Minute,
-			IdleTimeout:       120 * time.Second,
-			MaxHeaderBytes:    64 << 10,
-		}
-	}
 	return s
 }
 
@@ -106,26 +96,16 @@ func (s *Server) Run(ctx context.Context) error {
 		_ = proxyLn.Close()
 		return err
 	}
-	var moderationLn net.Listener
-	if s.moderationSrv != nil {
-		moderationLn, err = net.Listen("tcp", s.moderationSrv.Addr)
-		if err != nil {
-			_ = proxyLn.Close()
-			_ = adminLn.Close()
-			return err
-		}
-	}
 	if s.info != nil {
 		s.info.ProxyAddr = displayAddr(proxyLn.Addr())
 		s.info.AdminAddr = displayAddr(adminLn.Addr())
-		if moderationLn != nil {
-			s.info.ModerationAddr = displayAddr(moderationLn.Addr())
-		}
 	}
+	s.store.SetOnSettingsChanged(s.reconcileModeration)
+	s.reconcileModeration()
 
 	go s.retentionLoop(ctx)
 
-	errc := make(chan error, 3)
+	errc := make(chan error, 2)
 	go func() {
 		log.Printf("proxy listening on %s", proxyLn.Addr())
 		if err := s.proxySrv.Serve(proxyLn); err != nil && err != http.ErrServerClosed {
@@ -138,15 +118,6 @@ func (s *Server) Run(ctx context.Context) error {
 			errc <- err
 		}
 	}()
-	if s.moderationSrv != nil {
-		go func() {
-			log.Printf("moderation API listening on %s", moderationLn.Addr())
-			if err := s.moderationSrv.Serve(moderationLn); err != nil && err != http.ErrServerClosed {
-				errc <- err
-			}
-		}()
-	}
-
 	select {
 	case <-ctx.Done():
 	case err := <-errc:
@@ -157,11 +128,15 @@ func (s *Server) Run(ctx context.Context) error {
 	defer cancel()
 	_ = s.proxySrv.Shutdown(shutCtx)
 	_ = s.adminSrv.Shutdown(shutCtx)
-	if s.moderationSrv != nil {
-		_ = s.moderationSrv.Shutdown(shutCtx)
-	}
+	s.store.SetOnSettingsChanged(nil)
+	s.moderation.Close()
 	s.proxy.Close()
 	return nil
+}
+
+func (s *Server) reconcileModeration() {
+	set := s.store.Settings()
+	s.moderation.Reconcile(set.ModerationAPIEnabled, set.ModerationAPIAddr)
 }
 
 func (s *Server) retentionLoop(ctx context.Context) {

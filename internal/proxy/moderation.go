@@ -19,30 +19,24 @@ import (
 )
 
 // ModerationPath is the standalone moderation API endpoint served by the
-// optional moderation listener (SAFETY_MODERATION_ADDR).
+// optional moderation listener configured in the console settings.
 const ModerationPath = "/v1/safety/review"
 
 // ModerationHandler exposes the review pipeline without forwarding to an
 // upstream. Callers decide when to ask for a verdict and what to do with it.
+// API keys are read from the live store settings on every request so console
+// changes apply without restarting the listener.
 type ModerationHandler struct {
-	h         *Handler
-	keyHashes [][32]byte
+	h *Handler
 }
 
-// NewModerationHandler builds the standalone moderation handler. apiKeys is
-// optional: when empty the endpoint has no authentication (bind it to loopback
-// or an internal network); when set, callers must present one of the keys as
-// Authorization: Bearer <key> or X-API-Key: <key>.
-func NewModerationHandler(h *Handler, apiKeys []string) *ModerationHandler {
-	m := &ModerationHandler{h: h}
-	for _, key := range apiKeys {
-		key = strings.TrimSpace(key)
-		if key == "" {
-			continue
-		}
-		m.keyHashes = append(m.keyHashes, sha256.Sum256([]byte(key)))
-	}
-	return m
+// NewModerationHandler builds the standalone moderation handler. API keys are
+// configured in the console settings; when the key list is empty the endpoint
+// has no authentication (bind it to loopback or an internal network), and when
+// non-empty callers must present one of the keys as Authorization: Bearer
+// <key> or X-API-Key: <key>.
+func NewModerationHandler(h *Handler) *ModerationHandler {
+	return &ModerationHandler{h: h}
 }
 
 type moderationRequest struct {
@@ -191,7 +185,8 @@ func (m *ModerationHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *ModerationHandler) authorized(r *http.Request) bool {
-	if len(m.keyHashes) == 0 {
+	keys := m.h.store.ModerationAPIKeys()
+	if len(keys) == 0 {
 		return true
 	}
 	token := bearerToken(r.Header.Get("Authorization"))
@@ -203,7 +198,8 @@ func (m *ModerationHandler) authorized(r *http.Request) bool {
 	}
 	sum := sha256.Sum256([]byte(token))
 	ok := 0
-	for _, want := range m.keyHashes {
+	for _, key := range keys {
+		want := sha256.Sum256([]byte(key))
 		ok |= subtle.ConstantTimeCompare(sum[:], want[:])
 	}
 	return ok == 1
@@ -266,8 +262,8 @@ func (m *ModerationHandler) moderationScopes(in []string, set config.Settings) (
 }
 
 // textScopesResult turns a plain-text submission into the same ScopesResult
-// shape produced by request extraction. All scopes carry the text so local
-// rules scanning the request's effective scopes find it, while AssembleText
+// shape produced by request extraction. All scopes carry the text so every
+// local rule finds it regardless of its configured scopes, while AssembleText
 // only sends the caller-selected scopes to the LLM review.
 func textScopesResult(text string, expandBase64 bool, maxChars int) extract.ScopesResult {
 	if maxChars <= 0 {

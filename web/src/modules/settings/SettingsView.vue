@@ -3,15 +3,16 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import Icon from '../../components/Icon.vue'
 import HintTip from '../../components/HintTip.vue'
+import ScopePicker from '../../components/ScopePicker.vue'
 import SelectMenu from '../../components/SelectMenu.vue'
 import * as api from '../../api'
 import { confirmDialog } from '../../confirm'
 import { useConsole } from '../../console'
-import { durationOf, providerBadge, providerLabel, riskStyle } from '../../format'
+import { durationOf, providerBadge, providerLabel, riskStyle, scopeLabel } from '../../format'
 import { useI18n } from '../../i18n'
 import { useBodyScrollLock } from '../../scrollLock'
 import type { MessageKey } from '../../i18n/zh'
-import type { ChannelHealth, ChannelTestResult, Provider, ReviewChannel, Settings } from '../../types'
+import type { ChannelHealth, ChannelTestResult, Provider, ReviewChannel, Settings, VersionInfo } from '../../types'
 
 /**
  * 网关与安全策略配置。
@@ -24,32 +25,68 @@ const { t } = useI18n()
 const maxApiKeys = computed(() => Math.max(1, Number(settings.value.review_channel_max_api_keys) || 20))
 
 function cloneSettings(s: Settings): Settings {
-  return { ...s, review_scopes: [...(s.review_scopes ?? [])] }
+  return {
+    ...s,
+    review_scopes: [...(s.review_scopes ?? [])],
+    moderation_api_keys_masked: [...(s.moderation_api_keys_masked ?? [])],
+  }
 }
 
 const form = ref<Settings>(cloneSettings(settings.value))
+const moderationNewKeysText = ref('')
+const moderationKeptKeys = ref<{ index: number; masked: string }[]>([])
+const moderationVersion = ref<VersionInfo | null>(null)
+
+function syncModerationKeys(s: Settings): void {
+  moderationNewKeysText.value = ''
+  moderationKeptKeys.value = (s.moderation_api_keys_masked ?? []).map((masked, index) => ({ index, masked }))
+}
+
 watch(
   settings,
   (s) => {
     form.value = cloneSettings(s)
+    syncModerationKeys(s)
   },
+  { immediate: true },
 )
 
-const dirty = computed(() => JSON.stringify(form.value) !== JSON.stringify(settings.value))
+const moderationNewKeys = computed(() =>
+  moderationNewKeysText.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+)
+const moderationRemovedKeyIndexes = computed(() => {
+  const kept = new Set(moderationKeptKeys.value.map((k) => k.index))
+  return (settings.value.moderation_api_keys_masked ?? [])
+    .map((_, i) => i)
+    .filter((i) => !kept.has(i))
+})
+const moderationKeysDirty = computed(
+  () => moderationNewKeys.value.length > 0 || moderationRemovedKeyIndexes.value.length > 0,
+)
+
+const dirty = computed(() => JSON.stringify(form.value) !== JSON.stringify(settings.value) || moderationKeysDirty.value)
+
+function removeModerationKeptKey(index: number): void {
+  moderationKeptKeys.value = moderationKeptKeys.value.filter((k) => k.index !== index)
+}
+
+function clearModerationKeptKeys(): void {
+  moderationKeptKeys.value = []
+}
+
+async function refreshModerationVersion(): Promise<void> {
+  try {
+    moderationVersion.value = await api.getVersion()
+  } catch {
+    /* 状态刷新失败不阻塞设置页 */
+  }
+}
 
 const saving = ref(false)
 const saveError = ref('')
 const saveOk = ref('')
 
 // --- 选项 ---
-
-const SCOPE_OPTIONS: { value: string; labelKey: MessageKey }[] = [
-  { value: 'latest_turn', labelKey: 'scope.latest_turn' },
-  { value: 'current_user', labelKey: 'scope.current_user' },
-  { value: 'system', labelKey: 'scope.system' },
-  { value: 'user_history', labelKey: 'scope.user_history' },
-  { value: 'tool_results', labelKey: 'scope.tool_results' },
-]
 
 const suspiciousOptions = computed(() => [
   { value: 'allow', label: t('settings.suspiciousAllow') },
@@ -67,13 +104,6 @@ const imageFailOptions = computed(() => [
   { value: 'allow', label: t('settings.imageFail.allow') },
   { value: 'error', label: t('settings.imageFail.error') },
 ])
-
-function toggleScope(scope: string): void {
-  const list = form.value.review_scopes
-  const i = list.indexOf(scope)
-  if (i >= 0) list.splice(i, 1)
-  else list.push(scope)
-}
 
 // --- 校验与保存 ---
 
@@ -151,6 +181,8 @@ const validationError = computed(() => {
     if (form.value.abuse_max_harmful < 1 || form.value.abuse_max_harmful > 1000) return t('settings.err.number')
     if (form.value.abuse_ban_sec < 1 || form.value.abuse_ban_sec > 2592000) return t('settings.err.number')
   }
+  if (!form.value.moderation_api_addr.trim()) return t('settings.err.moderationAddr')
+  if (moderationNewKeys.value.some((k) => [...k].length > 512 || /\s/.test(k))) return t('settings.err.apiKeyInvalid')
   return ''
 })
 
@@ -163,7 +195,7 @@ async function save(): Promise<void> {
   }
   saving.value = true
   try {
-    const payload: Settings = {
+    const payload: Partial<Settings> = {
       ...form.value,
       max_state_chars: Number(form.value.max_state_chars) || 0,
       review_max_concurrency: Number(form.value.review_max_concurrency) || 0,
@@ -201,10 +233,23 @@ async function save(): Promise<void> {
       abuse_max_harmful: Number(form.value.abuse_max_harmful) || 0,
       abuse_ban_sec: Number(form.value.abuse_ban_sec) || 0,
     }
+    delete payload.moderation_api_keys_masked
+    delete payload.moderation_api_key_configured
+    delete payload.new_moderation_api_keys
+    delete payload.remove_moderation_api_keys
+    delete payload.clear_moderation_api_keys
+    if (moderationRemovedKeyIndexes.value.length) {
+      payload.remove_moderation_api_keys = [...moderationRemovedKeyIndexes.value]
+    }
+    if (moderationNewKeys.value.length) {
+      payload.new_moderation_api_keys = [...moderationNewKeys.value]
+    }
     const updated = await api.saveSettings(payload)
     form.value = cloneSettings(updated)
+    syncModerationKeys(updated)
     saveOk.value = t('settings.saved')
     await applySettings(updated)
+    await refreshModerationVersion()
     window.setTimeout(() => (saveOk.value = ''), 2500)
   } catch (e) {
     saveError.value = e instanceof Error ? e.message : String(e)
@@ -215,6 +260,7 @@ async function save(): Promise<void> {
 
 function reset(): void {
   form.value = cloneSettings(settings.value)
+  syncModerationKeys(settings.value)
   saveError.value = ''
   saveOk.value = ''
 }
@@ -613,13 +659,6 @@ function closeChannelModal(): void {
   modalOpen.value = false
 }
 
-function toggleChannelScope(scope: string): void {
-  const list = channelForm.value.scopes
-  const i = list.indexOf(scope)
-  if (i >= 0) list.splice(i, 1)
-  else list.push(scope)
-}
-
 function parseCategoryThresholds(text: string): Record<string, number> | null {
   const raw = text.trim()
   if (!raw) return {}
@@ -770,6 +809,7 @@ async function loadProviders(): Promise<void> {
 
 onMounted(() => {
   void loadProviders()
+  void refreshModerationVersion()
   clockTimer = window.setInterval(() => (nowMs.value = Date.now()), 5000)
 })
 onBeforeUnmount(() => {
@@ -920,20 +960,7 @@ onBeforeUnmount(() => {
             {{ t('settings.reviewScopes') }}
             <HintTip :text="t('settings.reviewScopesTip')" />
           </span>
-          <div class="flex items-center gap-space-xs flex-wrap">
-            <button
-              v-for="s in SCOPE_OPTIONS"
-              :key="s.value"
-              type="button"
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-caption-1 font-caption-1 transition-colors"
-              :class="form.review_scopes.includes(s.value) ? 'bg-primary/15 text-primary font-semibold' : 'bg-surface-container-high text-on-surface-variant hover:bg-surface-container-highest'"
-              :aria-pressed="form.review_scopes.includes(s.value)"
-              @click="toggleScope(s.value)"
-            >
-              <Icon :name="form.review_scopes.includes(s.value) ? 'check-circle' : 'plus'" class="text-[14px]" />
-              <span>{{ t(s.labelKey) }}</span>
-            </button>
-          </div>
+          <ScopePicker v-model="form.review_scopes" :aria-label="t('settings.reviewScopes')" />
           <span class="text-caption-2 font-caption-2 text-outline">{{ t('settings.reviewScopesHint') }}</span>
         </div>
 
@@ -952,6 +979,119 @@ onBeforeUnmount(() => {
             </span>
             <SelectMenu v-model="form.image_fail_policy" :options="imageFailOptions" :aria-label="t('settings.imageFailPolicy')" />
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 分组 1.5：独立审核 API -->
+    <section class="flex flex-col rounded-2xl bg-surface-container shadow-lg border border-hairline overflow-hidden">
+      <div class="px-space-lg py-space-md border-b border-hairline flex items-center justify-between flex-wrap gap-space-sm">
+        <div class="flex items-center gap-space-sm">
+          <div class="w-9 h-9 rounded-xl bg-primary/10 flex items-center justify-center text-primary">
+            <Icon name="shield-lock" class="text-[18px]" />
+          </div>
+          <div class="flex flex-col">
+            <span class="text-headline font-headline text-on-surface">{{ t('settings.groupModeration') }}</span>
+            <span class="text-caption-2 font-caption-2 text-outline">{{ t('settings.moderationSub') }}</span>
+          </div>
+        </div>
+        <span
+          v-if="moderationVersion?.moderation_addr"
+          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-code-badge font-code-badge bg-secondary-container/30 text-secondary"
+        >
+          <span class="h-1.5 w-1.5 rounded-full bg-secondary"></span>
+          {{ t('settings.moderationListening', { addr: moderationVersion.moderation_addr }) }}
+        </span>
+      </div>
+
+      <div class="px-space-lg py-space-md flex flex-col gap-space-md">
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-space-md">
+          <label class="flex items-start gap-space-sm p-space-sm rounded-xl bg-surface-container-low/70 cursor-pointer">
+            <input v-model="form.moderation_api_enabled" type="checkbox" class="mt-0.5 h-4 w-4 accent-primary" />
+            <span class="flex flex-col gap-0.5">
+              <span class="inline-flex items-center gap-1.5 text-subheadline font-subheadline text-on-surface">
+                {{ t('settings.moderationEnable') }}
+                <HintTip :text="t('settings.moderationEnableTip')" />
+              </span>
+              <span class="text-caption-2 font-caption-2 text-outline">{{ t('settings.moderationEnableHint') }}</span>
+            </span>
+          </label>
+
+          <label class="flex flex-col gap-1.5">
+            <span class="inline-flex items-center gap-1.5 text-caption-1 font-caption-1 text-on-surface-variant">
+              {{ t('settings.moderationAddr') }}
+              <HintTip :text="t('settings.moderationAddrTip')" />
+            </span>
+            <input
+              v-model.trim="form.moderation_api_addr"
+              type="text"
+              spellcheck="false"
+              placeholder="127.0.0.1:8082"
+              class="w-full px-3 py-2.5 rounded-xl bg-surface-container-high text-on-surface font-code-body text-code-body focus:outline-none focus:bg-surface-container-highest transition-colors shadow-inset mono"
+            />
+            <span class="text-caption-2 font-caption-2 text-outline">{{ t('settings.moderationAddrHint') }}</span>
+          </label>
+        </div>
+
+        <div
+          v-if="moderationVersion?.moderation_error"
+          class="flex items-center gap-2 px-space-md py-2.5 rounded-xl bg-error-container/20 border border-error/40 text-error"
+        >
+          <Icon name="alert-circle" class="text-[16px] shrink-0" />
+          <span class="text-caption-1 font-caption-1 break-all">{{ t('settings.moderationError', { msg: moderationVersion.moderation_error }) }}</span>
+        </div>
+        <div
+          v-else-if="form.moderation_api_enabled && moderationVersion?.moderation_addr"
+          class="flex items-center gap-2 px-space-md py-2.5 rounded-xl bg-secondary/10 border border-secondary/30 text-secondary"
+        >
+          <Icon name="check-circle" class="text-[16px] shrink-0" />
+          <span class="text-caption-1 font-caption-1 break-all">{{ t('settings.moderationLive', { addr: moderationVersion.moderation_addr }) }}</span>
+        </div>
+
+        <div class="flex flex-col gap-space-sm p-space-md rounded-xl bg-surface-container-low/70 shadow-inset">
+          <span class="inline-flex items-center gap-1.5 text-caption-1 font-caption-1 text-on-surface-variant">
+            {{ t('settings.moderationKeys') }}
+            <HintTip :text="t('settings.moderationKeysTip')" />
+          </span>
+          <span class="text-caption-2 font-caption-2 text-outline">{{ t('settings.moderationKeysHint') }}</span>
+          <div v-if="moderationKeptKeys.length" class="flex items-center gap-space-xs flex-wrap">
+            <span
+              v-for="k in moderationKeptKeys"
+              :key="k.index"
+              class="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-surface-container-high text-caption-2 font-caption-2 text-on-surface-variant"
+            >
+              <span class="mono">{{ k.masked }}</span>
+              <button
+                type="button"
+                class="text-outline hover:text-error transition-colors"
+                :aria-label="t('settings.moderationKeyRemove')"
+                @click="removeModerationKeptKey(k.index)"
+              >
+                ×
+              </button>
+            </span>
+          </div>
+          <span v-else class="text-caption-2 font-caption-2 text-outline">{{ t('settings.moderationKeysEmpty') }}</span>
+          <div v-if="moderationKeptKeys.length" class="flex items-center">
+            <button
+              type="button"
+              class="px-2 py-1 rounded-lg bg-surface-container-high hover:bg-error-container/40 text-caption-2 font-caption-2 text-on-surface-variant hover:text-error transition-colors"
+              @click="clearModerationKeptKeys"
+            >
+              {{ t('settings.moderationKeysClear') }}
+            </button>
+          </div>
+          <label class="flex flex-col gap-1.5">
+            <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('settings.moderationNewKeys') }}</span>
+            <textarea
+              v-model="moderationNewKeysText"
+              rows="3"
+              spellcheck="false"
+              :placeholder="t('settings.moderationNewKeysPlaceholder')"
+              class="w-full px-3 py-2.5 rounded-xl bg-surface-container-high text-on-surface text-code-body font-code-body leading-relaxed focus:outline-none focus:bg-surface-container-highest shadow-inset resize-y mono"
+            ></textarea>
+          </label>
+          <span class="text-caption-2 font-caption-2 text-outline">{{ t('settings.moderationKeyNote') }}</span>
         </div>
       </div>
     </section>
@@ -1045,7 +1185,7 @@ onBeforeUnmount(() => {
             <div class="flex items-center gap-space-md flex-wrap text-caption-2 font-caption-2 text-on-surface-variant">
               <span>{{ t('settings.channel.priority') }} <span class="mono text-on-surface">{{ ch.priority }}</span></span>
               <span>{{ t('settings.channel.weight') }} <span class="mono text-on-surface">{{ ch.weight }}</span></span>
-              <span v-if="ch.scopes?.length">{{ t('settings.channel.scopes') }} <span class="mono text-on-surface">{{ ch.scopes.join(', ') }}</span></span>
+              <span v-if="ch.scopes?.length">{{ t('settings.channel.scopes') }} <span class="text-on-surface">{{ ch.scopes.map(scopeLabel).join(', ') }}</span></span>
               <span v-if="ch.supports_images" class="text-secondary">{{ t('settings.channel.supportsImages') }}</span>
               <template v-if="healthOf(ch)">
                 <span>{{ t('settings.channel.healthActive', { n: healthOf(ch)!.active }) }}</span>
@@ -2078,20 +2218,7 @@ onBeforeUnmount(() => {
 
               <div class="flex flex-col gap-space-sm">
                 <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('settings.channel.scopes') }}</span>
-                <div class="flex items-center gap-space-xs flex-wrap">
-                  <button
-                    v-for="s in SCOPE_OPTIONS"
-                    :key="s.value"
-                    type="button"
-                    class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-caption-1 font-caption-1 transition-colors"
-                    :class="channelForm.scopes.includes(s.value) ? 'bg-primary/15 text-primary font-semibold' : 'bg-surface-container-high text-on-surface-variant hover:bg-surface-container-highest'"
-                    :aria-pressed="channelForm.scopes.includes(s.value)"
-                    @click="toggleChannelScope(s.value)"
-                  >
-                    <Icon :name="channelForm.scopes.includes(s.value) ? 'check-circle' : 'plus'" class="text-[14px]" />
-                    <span>{{ t(s.labelKey) }}</span>
-                  </button>
-                </div>
+                <ScopePicker v-model="channelForm.scopes" :aria-label="t('settings.channel.scopes')" />
                 <span class="text-caption-2 font-caption-2 text-outline">{{ t('settings.channel.scopesHint') }}</span>
               </div>
 

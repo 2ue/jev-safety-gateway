@@ -24,13 +24,18 @@ func newModerationTestHandler(t *testing.T, set config.Settings, keys []string, 
 	if err := store.UpdateSettings(set); err != nil {
 		t.Fatalf("update settings: %v", err)
 	}
+	if len(keys) > 0 {
+		if err := store.SetModerationAPIKeys(keys); err != nil {
+			t.Fatalf("set moderation api keys: %v", err)
+		}
+	}
 	for _, ch := range chs {
 		if _, err := store.UpsertReviewChannel(ch); err != nil {
 			t.Fatalf("upsert channel: %v", err)
 		}
 	}
 	h := New(store, review.NewService(store), audit.NewSync(store))
-	return NewModerationHandler(h, keys), h, store
+	return NewModerationHandler(h), h, store
 }
 
 func moderationCall(m *ModerationHandler, method, path, authHeader, apiKeyHeader, body string) *httptest.ResponseRecorder {
@@ -243,7 +248,7 @@ func TestModerationAuth(t *testing.T) {
 	set.UpstreamBaseURL = ""
 	set.LLMReviewEnabled = false
 	set.LocalRulesEnabled = false
-	m, _, _ := newModerationTestHandler(t, set, []string{"key-one", "key-two"})
+	m, _, store := newModerationTestHandler(t, set, []string{"key-one", "key-two"})
 	body := mustJSON(t, map[string]any{"text": "hello"})
 
 	for _, tc := range []struct {
@@ -281,9 +286,22 @@ func TestModerationAuth(t *testing.T) {
 		})
 	}
 
+	// Key changes take effect immediately without recreating the handler.
+	if err := store.SetModerationAPIKeys([]string{"key-rotated"}); err != nil {
+		t.Fatalf("rotate keys: %v", err)
+	}
+	rec := moderationCall(m, http.MethodPost, ModerationPath, "Bearer key-one", "", body)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("old key after rotation = %d, want 401", rec.Code)
+	}
+	rec = moderationCall(m, http.MethodPost, ModerationPath, "Bearer key-rotated", "", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rotated key status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
 	// Empty key list disables authentication.
 	mNoAuth, _, _ := newModerationTestHandler(t, set, nil)
-	rec := moderationCall(mNoAuth, http.MethodPost, ModerationPath, "", "", body)
+	rec = moderationCall(mNoAuth, http.MethodPost, ModerationPath, "", "", body)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("no-auth status = %d, body = %s", rec.Code, rec.Body.String())
 	}
@@ -456,18 +474,32 @@ func TestModerationPerRequestScopesAndImageMode(t *testing.T) {
 	}
 }
 
-func TestModerationLocalRulesFollowRequestScopes(t *testing.T) {
+func TestModerationLocalRulesUsePerRuleScopes(t *testing.T) {
 	set := config.DefaultSettings()
 	set.UpstreamBaseURL = ""
 	set.LLMReviewEnabled = false
 	set.LocalRulesEnabled = true
 	m, _, _ := newModerationTestHandler(t, set, nil)
-	if _, err := m.h.store.UpsertLocalRule(config.LocalRule{
-		ID: "r-scope", Name: "System secret", Category: "custom", Severity: "high", Enabled: true,
-		RiskLevel: "risky", MatchType: "keywords",
-		KeywordGroups: [][]string{{"system secret"}}, WindowChars: 400, MinMatches: 1,
-	}); err != nil {
-		t.Fatalf("upsert rule: %v", err)
+	for _, rule := range []config.LocalRule{
+		{
+			ID: "r-system", Name: "System secret", Category: "custom", Severity: "high", Enabled: true,
+			RiskLevel: "risky", MatchType: "keywords", Scopes: []string{"system"},
+			KeywordGroups: [][]string{{"system secret"}}, WindowChars: 400, MinMatches: 1,
+		},
+		{
+			ID: "r-current", Name: "Current user secret", Category: "custom", Severity: "high", Enabled: true,
+			RiskLevel: "risky", MatchType: "keywords", Scopes: []string{"current_user"},
+			KeywordGroups: [][]string{{"current secret"}}, WindowChars: 400, MinMatches: 1,
+		},
+		{
+			ID: "r-latest", Name: "Latest turn secret", Category: "custom", Severity: "high", Enabled: true,
+			RiskLevel: "risky", MatchType: "keywords", Scopes: []string{"latest_turn"},
+			KeywordGroups: [][]string{{"latest secret"}}, WindowChars: 400, MinMatches: 1,
+		},
+	} {
+		if _, err := m.h.store.UpsertLocalRule(rule); err != nil {
+			t.Fatalf("upsert rule %s: %v", rule.ID, err)
+		}
 	}
 	body := map[string]any{
 		"path": "/v1/chat/completions",
@@ -478,16 +510,45 @@ func TestModerationLocalRulesFollowRequestScopes(t *testing.T) {
 			},
 		},
 	}
-	// Default review scope is latest_turn, which is the user message; the system text is not scanned.
+	// Request scopes only control model review; each local rule scans its own scopes.
 	rec := moderationCall(m, http.MethodPost, ModerationPath, "", "", mustJSON(t, body))
-	if resp := decodeModerationResponse(t, rec); rec.Code != http.StatusOK || resp.Decision != review.DecisionAllow {
-		t.Fatalf("default latest_turn response = %d %+v", rec.Code, resp)
-	}
-	// Selecting the system scope makes local rules and model review use the same scope.
-	body["scopes"] = []string{"system"}
-	rec = moderationCall(m, http.MethodPost, ModerationPath, "", "", mustJSON(t, body))
 	if resp := decodeModerationResponse(t, rec); rec.Code != http.StatusOK || resp.Decision != review.DecisionBlock || resp.RiskLevel != review.RiskRisky {
-		t.Fatalf("system scope response = %d %+v", rec.Code, resp)
+		t.Fatalf("system rule response = %d %+v", rec.Code, resp)
+	}
+	row := auditRows(t, m.h.store)[0]
+	if row.RuleID != "r-system" || !strings.Contains(row.Detail, `"scope":"system"`) {
+		t.Fatalf("system rule audit = %+v", row)
+	}
+	// Even when the request scopes exclude system, the rule scoped to system still fires.
+	body["scopes"] = []string{"latest_turn"}
+	rec = moderationCall(m, http.MethodPost, ModerationPath, "", "", mustJSON(t, body))
+	if resp := decodeModerationResponse(t, rec); rec.Code != http.StatusOK || resp.Decision != review.DecisionBlock {
+		t.Fatalf("per-rule system scope with latest_turn request = %d %+v", rec.Code, resp)
+	}
+	// A rule scoped to current_user matches the current user message.
+	body2 := map[string]any{
+		"path": "/v1/chat/completions",
+		"body": map[string]any{
+			"messages": []map[string]string{{"role": "user", "content": "current secret"}},
+		},
+	}
+	rec = moderationCall(m, http.MethodPost, ModerationPath, "", "", mustJSON(t, body2))
+	if resp := decodeModerationResponse(t, rec); rec.Code != http.StatusOK || resp.Decision != review.DecisionBlock {
+		t.Fatalf("current_user rule response = %d %+v", rec.Code, resp)
+	}
+	// A rule scoped to latest_turn matches the latest turn (here the tool result after the user).
+	body3 := map[string]any{
+		"path": "/v1/chat/completions",
+		"body": map[string]any{
+			"messages": []map[string]string{
+				{"role": "user", "content": "hello"},
+				{"role": "tool", "content": "latest secret"},
+			},
+		},
+	}
+	rec = moderationCall(m, http.MethodPost, ModerationPath, "", "", mustJSON(t, body3))
+	if resp := decodeModerationResponse(t, rec); rec.Code != http.StatusOK || resp.Decision != review.DecisionBlock {
+		t.Fatalf("latest_turn rule response = %d %+v", rec.Code, resp)
 	}
 }
 

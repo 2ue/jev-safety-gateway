@@ -184,10 +184,8 @@ func ValidateReviewChannelWithLimit(ch ReviewChannel, maxAPIKeys int) error {
 	if err := validateAPIKeyList(ch.NewAPIKeys, maxAPIKeys); err != nil {
 		return err
 	}
-	for _, s := range ch.Scopes {
-		if !validScopeString(s) {
-			return fmt.Errorf("invalid scope %q", s)
-		}
+	if err := validateScopeList(ch.Scopes, false); err != nil {
+		return err
 	}
 	if ch.BaseURL != "" {
 		if err := ValidateBaseURL(ch.BaseURL); err != nil {
@@ -225,6 +223,38 @@ func validScopeString(s string) bool {
 		return true
 	}
 	return false
+}
+
+func validateScopeList(scopes []string, required bool) error {
+	if len(scopes) == 0 {
+		if required {
+			return errors.New("at least one scope is required")
+		}
+		return nil
+	}
+	seen := map[string]bool{}
+	for _, s := range scopes {
+		if !validScopeString(s) {
+			return fmt.Errorf("invalid scope %q", s)
+		}
+		if seen[s] {
+			return fmt.Errorf("duplicate scope %q", s)
+		}
+		seen[s] = true
+	}
+	return nil
+}
+
+func validateModerationAPIKeys(keys []string) error {
+	for _, k := range keys {
+		if len([]rune(k)) > 512 {
+			return errors.New("moderation api key must be at most 512 characters")
+		}
+		if strings.IndexFunc(k, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+			return errors.New("moderation api key must not contain whitespace or control characters")
+		}
+	}
+	return nil
 }
 
 // reloadReviewChannels rebuilds the in-memory channel cache from SQLite.

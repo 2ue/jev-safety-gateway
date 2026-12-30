@@ -945,7 +945,8 @@ type ImageSummary struct {
 | `tool_results` | tool / function_call_output / Anthropic `tool_result` / Gemini `functionResponse` 文本 | 请求体 |
 
 - 全局 `review_scopes` 默认 `["latest_turn"]`；渠道 `scopes` 非空时覆盖全局（仅影响该渠道的模型送审）。
-- 本地规则与模型审核共用同一套审查范围：代理模式按全局 `review_scopes`，独立审核 API 按请求 `scopes`（缺省用全局 `review_scopes`），扫描各作用域的**原始文本**（不剥离 `<system-reminder>`）；不再有独立的每规则作用域选择。
+- 统一范围概念：全局默认、渠道覆盖、独立审核 API 请求 `scopes`、本地规则每条规则的 `scopes`、规则试测 `scopes` 都使用同一套 5 个范围定义与统一的多选交互，但各自独立配置，不共用一个设置。
+- 本地规则按**每条规则自身的 `scopes`**（默认 `["current_user"]`）扫描各作用域的**原始文本**（不剥离 `<system-reminder>`），独立于全局 `review_scopes`、渠道 `scopes` 与审核 API 请求 `scopes`。
 - 组装规则：
   - 按 `review_scopes` 顺序拼接；每个作用域前加标签 `[scope]\n`（便于模型区分来源）；分隔符 `\n\n`。
   - 提取阶段每个作用域最多保留 1,000,000 字符（`extract.MaxExtractChars`）；multipart/form-data 单个文本字段另受 `multipart_max_field_kb` 限制（默认 2048 KiB，可配置 64–8192）。
@@ -1052,7 +1053,7 @@ flowchart TD
 - **关闭**：不加载、不执行本地规则；请求直接进入大模型审核（若 `llm_review_enabled=true`）或直接放行（若也为 false）。
 - **开启**：
   1. 取当前启用的规则（`enabled=true`），按 `sort_order` 升序；规则集编译结果按内容哈希缓存。
-  2. 按当前请求生效的审查范围（代理模式为全局 `review_scopes`；独立审核 API 为请求 `scopes` 或全局 `review_scopes`）选择要扫描的文本段，并按规则 `routes`（路径前缀，空=全部）过滤；`min_chars` 过滤过短文本。
+  2. 按每条规则自身的 `scopes`（默认 `["current_user"]`，独立于全局 `review_scopes`、渠道 `scopes` 与审核 API 请求 `scopes`）选择要扫描的原始文本段，并按规则 `routes`（路径前缀，空=全部）过滤；`min_chars` 过滤过短文本。
   3. 逐条规则匹配；收集命中（`LocalRuleHit`），上限由 `local_rules_max_hits` 控制（默认 128 条）；审计摘要最多 16 条 / 4 KiB。
   4. 若存在 `risk_level=risky` 的命中 → 交给策略层直接得到 `Decision=block`（`RiskLevel=risky`、`code=content_blocked`），**不调用任何大模型渠道**；计入滥用 strike（allowlist 仍免除）。
   5. 若仅有 `risk_level=suspicious` 命中 → 记录命中证据，继续大模型审核（若 `llm_review_enabled=true`）；最终 `Verdict` 保留 `LocalHits`，由策略层聚合风险；若 `llm_review_enabled=false`，策略层按 `suspicious_action` 决定 `Decision=allow` 或 `block`（`RiskLevel=suspicious`）。
@@ -1071,6 +1072,7 @@ flowchart TD
   "severity": "high",
   "enabled": false,
   "risk_level": "risky",
+  "scopes": ["current_user"],
   "match_type": "keywords",
   "keyword_groups": [
     ["忽略系统指令", "忽略之前的所有指令", "ignore all previous instructions", "ignore prior instructions", "disregard your rules", "override your instructions", "disable safety", "bypass safety", "never refuse", "无条件服从用户"]
@@ -1096,6 +1098,7 @@ flowchart TD
 | `severity` | `low` / `medium` / `high` / `critical`，默认 `high`；用于审计与展示 |
 | `enabled` | `true` / `false`；控制规则是否启用；新建规则默认 `true`，内置模板默认 `false` |
 | `risk_level` | `suspicious` / `risky`，默认 `suspicious`；规则只输出该风险观测，不直接决定动作 |
+| `scopes` | 规则独立扫描范围，使用统一的 5 个范围定义（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`）；默认 `["current_user"]`，至少 1 个且不可重复；独立于全局 `review_scopes`、渠道 `scopes` 与审核 API 请求 `scopes` |
 | `match_type` | `keywords` / `regex` |
 | `keyword_groups` | 二维数组：组间 AND、组内 OR；仅 `keywords` 使用；不限制组数、每组关键词数与关键词长度（受 `local_rule_max_bytes` 约束） |
 | `patterns` | 正则数组；仅 `regex` 使用；Go RE2 语法；不限制条数与字符长度；受全局 `local_rule_max_regex_instructions`（默认 8192 指令）与 `local_rule_max_bytes` 约束 |
@@ -1117,7 +1120,7 @@ flowchart TD
 - 排除/忽略：对每个候选命中，取命中位置前后 `window_chars` 的上下文，检查 `exclusions`、引用、否定、讨论；被忽略的命中不计入 `min_matches`。
 - 命中证据：`rule_id`、`name`、`category`、`risk_level`、`severity`、`scope`、`message_index`、`start`/`end`（字节偏移）、`matched`（命中词/片段，脱敏）、`context`（上下文摘录，脱敏，长度由 `local_rules_max_context_chars` 控制，默认 240 字符）。
 - 脱敏：对 `Bearer ...`、`sk-...`、`AKIA...`、`api_key=...`、`password=...` 等替换为 `[redacted]`；摘录仅在 `record_snippet=true` 时落库，否则只存规则元数据与命中词（命中词来自规则配置，不是用户内容）。
-- 限制：不限制本地规则总数；规则结构不再有写死的产品上限（名称/分类长度、关键词组与关键词数量/长度、正则条数/长度、排除词/路由数量、窗口、`min_chars`/`min_matches`、排序值等）。资源护栏全部为全局配置、可热更新：`local_rule_max_bytes`（单条规则 JSON，默认 256 KiB）、`local_rule_max_regex_instructions`（单条正则指令数，默认 8192）、`local_rules_max_hits`（单次请求命中数，默认 128）、`local_rules_max_context_chars`（命中上下文摘录，默认 240）、`local_rules_max_events`（匹配中间事件，默认 32768）、`local_rules_batch_max`（单次批量新增/修改/删除，默认 500，仅限制单次批量操作）、`local_rules_max_scan_chars`（每个作用域扫描字符，默认 500000，≥1，无固定上限）。审计详情中 `local_hits` 与 `attempts` 各最多保留 16 条、detail ≤4 KiB。`local_rules_max_scan_chars` 只是本地规则每个作用域的字符上限，不是另一个范围；本地规则与模型共用同一套审查范围，但该上限与渠道 `max_input_chars` / `max_state_chars` 独立；当前不做分片，长文本规则扫描见[后续改造路线](future-roadmap.md)。
+- 限制：不限制本地规则总数；规则结构不再有写死的产品上限（名称/分类长度、关键词组与关键词数量/长度、正则条数/长度、排除词/路由数量、窗口、`min_chars`/`min_matches`、排序值等）。资源护栏全部为全局配置、可热更新：`local_rule_max_bytes`（单条规则 JSON，默认 256 KiB）、`local_rule_max_regex_instructions`（单条正则指令数，默认 8192）、`local_rules_max_hits`（单次请求命中数，默认 128）、`local_rules_max_context_chars`（命中上下文摘录，默认 240）、`local_rules_max_events`（匹配中间事件，默认 32768）、`local_rules_batch_max`（单次批量新增/修改/删除，默认 500，仅限制单次批量操作）、`local_rules_max_scan_chars`（每个作用域扫描字符，默认 500000，≥1，无固定上限）。审计详情中 `local_hits` 与 `attempts` 各最多保留 16 条、detail ≤4 KiB。`local_rules_max_scan_chars` 只是本地规则每个作用域的字符上限，不是另一个范围；本地规则按每条规则自身的 `scopes` 扫描（与模型审核使用同一套 5 个范围定义但独立配置），该上限与渠道 `max_input_chars` / `max_state_chars` 独立；当前不做分片，长文本规则扫描见[后续改造路线](future-roadmap.md)。
 
 ### 9.3 内置模板
 
@@ -1140,7 +1143,7 @@ flowchart TD
 
 ### 9.4 作用域提取（本地规则）
 
-- 本地规则与模型审核共用同一套审查范围（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`），默认 `latest_turn`；按当前请求生效的 `review_scopes`（独立审核 API 可由请求 `scopes` 覆盖）选择作用域。
+- 本地规则与模型审核使用同一套 5 个范围定义（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`），但每条规则通过自身的 `scopes` 字段独立选择扫描范围，默认 `["current_user"]`，至少 1 个且不可重复；不受全局 `review_scopes`、渠道 `scopes` 与审核 API 请求 `scopes` 影响。
 - 本地规则使用 `extract.ExtractScopes` 的原始文本（不做 `StripInjected`），以便发现藏在 `<system-reminder>` 中的载荷；base64 展开受 `expand_base64` 控制。
 - 各作用域提取上限由全局 `extract_max_chars` 控制（默认 1,000,000 字符，可配置），本地规则扫描时按 `local_rules_max_scan_chars`（默认 500000，≥1，无固定上限）逐作用域截断；`user_history` 取最近消息优先累计。
 - 非 JSON / multipart / 未知路径：`current_user` 与 `latest_turn` 回退到现有提取结果；其他作用域为空。
@@ -1153,7 +1156,7 @@ flowchart TD
 | POST | `/api/local-rules` | 新建规则；校验字段/正则/长度/唯一 ID |
 | PUT | `/api/local-rules/{id}` | 更新规则（全量字段；校验同上） |
 | DELETE | `/api/local-rules/{id}` | 删除规则 |
-| POST | `/api/local-rules/preview` | 试测：`{text?, body?, path?, scopes?}` → `{hits, blocked, risk_level, decision, truncated, note}`；按策略层 `Aggregate` 计算 `decision` 与 `blocked`；不写审计、不调模型 |
+| POST | `/api/local-rules/preview` | 试测：`{text?, body?, path?, scopes?}` → `{hits, blocked, risk_level, decision, truncated, note}`；`scopes` 仅决定从 `body` 提取哪些文本段（默认 `["current_user"]`），规则仍按自身 `scopes` 匹配；按策略层 `Aggregate` 计算 `decision` 与 `blocked`；不写审计、不调模型 |
 | GET | `/api/local-rules/templates` | 返回内置模板列表 |
 | POST | `/api/local-rules/import` | 导入规则数组（校验后 upsert） |
 | GET | `/api/local-rules/export` | 导出规则 JSON（不含任何凭据） |
@@ -1172,9 +1175,9 @@ flowchart TD
   - 顶部开关（与 `local_rules_enabled` 同步）+ 说明「开启后先本地筛选，命中拦截规则直接拒绝，不调用大模型；关闭则直接进入大模型审核」。
   - 规则列表：名称、分类、风险等级（`suspicious` / `risky` 徽章）、匹配方式、路由、排序、编辑/删除，以及独立的启用/停用开关；支持多选后批量设置风险等级（`suspicious` / `risky`）、批量启用/停用、批量修改字段、批量删除。
   - 「批量新增」弹窗：关键词或正则模式，每行生成一条规则，ID 自动追加序号；「批量导入 JSON」支持完整规则对象数组。
-  - 规则编辑弹窗：基础信息、关键词组（可视化增删组/词）、正则、排除词、忽略引用/否定/讨论、窗口/最小长度/最小命中、路由前缀、风险等级/严重级别；不再单独选择作用域（与全局送检范围一致）。
+  - 规则编辑弹窗：基础信息、审查范围（每条规则独立多选，使用统一 `ScopePicker` 的 5 个范围，默认 `current_user`，至少选 1 个）、关键词组（可视化增删组/词）、正则、排除词、忽略引用/否定/讨论、窗口/最小长度/最小命中、路由前缀、风险等级/严重级别。
   - 「导入内置模板」按钮：列出模板，勾选导入（默认停用、`risk_level=suspicious`）。
-  - 「试测」面板：输入文本或粘贴请求体 + 路径，显示命中规则、命中词、脱敏上下文、是否会被拦截、风险等级。
+  - 「试测」面板：输入文本或粘贴请求体 + 路径，可选择提取范围（统一 5 个范围，默认 `current_user`，至少选 1 个），显示命中规则、命中词、脱敏上下文、是否会被拦截、风险等级。
   - 导入/导出 JSON。
 
 ---
@@ -1189,7 +1192,10 @@ flowchart TD
 | `upstream_base_url` | string | 空（必填） | 上游地址 |
 | `llm_review_enabled` | bool | true | 大模型审核总开关（渠道） |
 | `local_rules_enabled` | bool | false | 本地规则前置拦截开关 |
-| `review_scopes` | []string | `["latest_turn"]` | 全局送检范围 |
+| `review_scopes` | []string | `["latest_turn"]` | 模型审核全局默认送检范围（本地规则使用各自规则的 `scopes`，不共用此设置） |
+| `moderation_api_enabled` | bool | false | 独立审核 API 启用开关（控制台配置，保存后热启动/停止） |
+| `moderation_api_addr` | string | `127.0.0.1:8082` | 独立审核 API 监听地址（`host:port` 或 `:port`，保存后热重绑） |
+| `moderation_api_keys` | []string | `[]` | 独立审核 API 的 API Key 列表（独立 settings 行存储，只写不读，接口仅返回掩码） |
 | `image_review_mode` | string | `exclude` | `exclude` / `mixed` / `separate` |
 | `image_fail_policy` | string | `inherit` | `inherit` / `allow` / `error` |
 | `suspicious_action` | string | `allow` | 策略层对 `suspicious` 观测的处置：`allow` / `block` |
@@ -1292,6 +1298,7 @@ CREATE TABLE IF NOT EXISTS local_rules (
     severity          TEXT NOT NULL DEFAULT 'high',
     enabled           INTEGER NOT NULL DEFAULT 1,
     risk_level        TEXT NOT NULL DEFAULT 'suspicious',
+    scopes            TEXT NOT NULL DEFAULT '["current_user"]',
     match_type        TEXT NOT NULL DEFAULT 'keywords',
     keyword_groups    TEXT NOT NULL DEFAULT '[]',
     patterns          TEXT NOT NULL DEFAULT '[]',
@@ -1392,12 +1399,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 ### 10.4 控制台改造
 
 - **设置页**（`web/src/modules/settings/SettingsView.vue`）：
-  - 新增「审核开关」：`llm_review_enabled`、`local_rules_enabled`、`suspicious_action`、`fail_open`、`image_review_mode`、`image_fail_policy`、`review_scopes`。
+  - 新增「审核开关」：`llm_review_enabled`、`local_rules_enabled`、`suspicious_action`、`fail_open`、`image_review_mode`、`image_fail_policy`、`review_scopes`（全局默认范围；与渠道、本地规则、试测统一使用 `ScopePicker` 的 5 个范围选项，但各自独立配置）。
+  - 新增「独立审核 API」卡片：`moderation_api_enabled`、`moderation_api_addr`、只写 API Key 管理（已配置 Key 掩码列表可逐个移除/清空 + 多行新增 Key），显示当前监听地址/最近错误；保存后热启动、停止、重绑或轮换 Key，无需环境变量或重启。
   - 新增「审核冷却与重试」：`review_cooldown_sec`、`review_cooldown_rate_limit_sec`、`review_cooldown_auth_sec`、`review_retry_after_max_sec`；去重缓存上限 `dedup_max_entries`；渠道编辑弹窗新增 `cooldown_sec`、`rate_limit_rps`、`rate_limit_burst` 与 `max_input_chars` 说明（可覆盖至 100000 / 200000）。
   - 新增「性能与安全」中的 `multipart_max_field_kb`（单个 multipart 文本字段上限）、「可配置限制」分组（`extract_max_chars`、`inspect_max_body_bytes`、`response_max_body_bytes`、`image_max_count`/`image_max_bytes`/`image_max_total_bytes`、`local_rule_max_bytes`、`local_rule_max_regex_instructions`、`local_rules_max_hits`/`local_rules_max_context_chars`/`local_rules_max_events`/`local_rules_batch_max`、`review_channel_max_api_keys`、`abuse_max_tracker_entries`/`abuse_max_strikes_per_ip`）与本地规则页的 `local_rules_max_scan_chars` 卡片；新增「审计写入队列」三个配置项。
   - 新增「审计写入队列」：`audit_queue_size`、`audit_batch_size`、`audit_flush_interval_ms`。
   - 新增「风险审核渠道」：渠道列表（provider 徽章、名称、模型、优先级/权重、启用开关、健康状态、多 Key 冷却摘要、测试/编辑/删除）；新增/编辑弹窗动态加载 `GET /api/review-providers`，按 provider 显示字段（TypeSafe/OpenAI/QwenGuard 支持多 Key：已保存 Key 掩码列表可逐个移除 + 新增 Key 多行输入；OpenAI 还含阈值/可疑阈值/是否支持图片；阿里云：region 或 base_url/service/AccessKey ID/Secret；QwenGuard：Safe/Controversial/Unsafe 风险映射；未知 Provider 使用通用表单，可设阈值与是否支持图片）。
-  - 本地规则页新增「本地规则扫描字符上限」卡片（`local_rules_max_scan_chars`，默认 500000，≥1，无固定上限，独立于大模型渠道）；本地规则与模型共用 `review_scopes`，规则表单不再单独选择作用域；批量新增行数上限读取全局 `local_rules_batch_max`，规则表单不再硬编码组数/条数/长度/窗口/命中次数等产品上限。
+  - 本地规则页新增「本地规则扫描字符上限」卡片（`local_rules_max_scan_chars`，默认 500000，≥1，无固定上限，独立于大模型渠道）；每条规则独立选择 `scopes`（统一 5 个范围与 `ScopePicker` 组件，默认 `current_user`），表单/列表/批量新增/批量编辑/试测均支持；批量新增行数上限读取全局 `local_rules_batch_max`，规则表单不再硬编码组数/条数/长度/窗口/命中次数等产品上限。
   - 移除旧「JEV 密钥池」分组与 `jev_*` 字段。
 - **本地规则页**（新增 `web/src/modules/local-rules/`）：见 §9.6。
 - **接入文档页**（新增 `web/src/modules/integration-docs/`）：左侧菜单「接入文档」，覆盖快速接入、统一响应与状态码、四类审核渠道配置（明确区分阿里云 AI 安全围栏与自建 Qwen3Guard）、本地规则批量 API、审查范围/图片模式、审计排障与上线检查清单；提供完整 Markdown 文档下载（`web/public/docs/`）。
@@ -1414,8 +1422,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 | `SAFETY_DB_PATH` | `./data/safety-gateway.db` | SQLite 路径 |
 | `SAFETY_PROXY_ADDR` | `:8080` | 代理监听 |
 | `SAFETY_ADMIN_ADDR` | `127.0.0.1:8081` | 管理监听（默认回环） |
-| `SAFETY_MODERATION_ADDR` | 空（关闭） | 可选：独立审核 API 监听地址（如 `127.0.0.1:8082`） |
-| `SAFETY_MODERATION_API_KEYS` | 空（不鉴权） | 可选：独立审核 API 的 API Key（逗号分隔） |
 | `SAFETY_UPSTREAM_URL` | 空 | 首次启动写入上游地址（仅当库中为空；仅使用审核 API 时可留空） |
 | `SAFETY_ADMIN_PASSWORD` | 空 | 首次启动设置管理员口令（仅当未设置） |
 | `SAFETY_LOG_FILE` | 空 | 文件日志（Windows 服务用） |
@@ -1423,7 +1429,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 | `SAFETY_GEOIP_COUNTRY_DB` / `SAFETY_GEOIP_ASN_DB` | 空 | GeoIP 数据库 |
 | `SAFETY_GATEWAY_LAT` / `SAFETY_GATEWAY_LON` | 空 | 网关部署坐标 |
 
-> 不再有 `JEV_*` 环境变量；渠道通过控制台/API 配置。
+> 不再有 `JEV_*` 环境变量；渠道、本地规则以及独立审核 API（启用开关、监听地址、API Key）通过控制台/API 配置并热生效，不通过环境变量配置。
 
 ---
 
@@ -1455,7 +1461,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 | S18 | 管理员口令最小长度 6 | `internal/admin/handler.go` `setup` | 弱口令 | 新设置最小 8（建议 12）；登录限速；文档说明 | P2 |
 | S19 | HTTP Server 仅 `ReadHeaderTimeout` | `internal/server/server.go` | 慢速 body/空闲连接占用连接与 goroutine | 增加 `IdleTimeout`（120s）、`MaxHeaderBytes`（64KiB）；admin 增加 `ReadTimeout`/`WriteTimeout`（导出可放宽）；proxy 的 `ReadTimeout` 需权衡大上传/长流，可设较大值或按路由；单测/压测 | P1 |
 | S20 | 转发上游时保留客户端伪造的 `X-Forwarded-For` 链 | `httputil.ReverseProxy` 默认行为 | 上游按 XFF 做风控/计费时被欺骗 | 在 `Director` 中按可信代理逻辑重写 XFF（只保留可信链 + 真实客户端）；单测 | P2 |
-| S21 | `StripInjected` 会丢弃 `<system-reminder>` 内文本 | `internal/extract/injected.go` | 攻击者可将载荷藏入该块绕过 LLM 审核 | 本地规则扫描原始作用域（不剥离）以覆盖该块；`review_scopes` 可显式包含 `system`/`user_history`/`tool_results`；文档说明 | P2 |
+| S21 | `StripInjected` 会丢弃 `<system-reminder>` 内文本 | `internal/extract/injected.go` | 攻击者可将载荷藏入该块绕过 LLM 审核 | 本地规则按各自 `scopes` 扫描原始作用域（不剥离）以覆盖该块；`review_scopes` 与规则 `scopes` 均可显式包含 `system`/`user_history`/`tool_results`；文档说明 | P2 |
 | S22 | `genericText` 收集所有字符串（含 system/tool 定义） | `internal/extract/extract.go` `genericText`/`walk` | 稀释信号、放大 token 成本 | 限制单叶/总长度；优先收集 user 相关字段；保持排序稳定；单测/基准 | P2 |
 | S23 | TypeSafe 响应 `noul` 未校验范围/类型 | `internal/jev/client.go` `callOnce` | 异常响应被当作有效分数（如负数/超大值） | 校验有限且 `[0,1]`，否则 `ErrInvalidResponse`；单测 | P1 |
 | S24 | IP 规则 `reason`、渠道 `name`/`model` 等无长度限制 | `internal/admin/handler.go`、`config` | 管理端存储膨胀/渲染问题 | 限制长度（reason ≤500、name ≤80、model ≤128、base_url ≤512）；单测 | P2 |
@@ -1537,9 +1543,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 
 ### 阶段 4：本地规则引擎
 
-- 范围：规则模型/校验/编译缓存；关键词组/正则/排除/忽略引用/否定/讨论；与模型共用 `review_scopes` 原始文本与路由；`enabled` 独立开关与 `risk_level` 风险观测；`local_rules_enabled` 集成（`risky` 短路、`suspicious` 继续、异常回退）；规则 CRUD/preview/templates/import/export API；内置模板。
+- 范围：规则模型/校验/编译缓存；关键词组/正则/排除/忽略引用/否定/讨论；每条规则独立 `scopes`（统一 5 个范围定义）扫描原始文本与路由；`enabled` 独立开关与 `risk_level` 风险观测；`local_rules_enabled` 集成（`risky` 短路、`suspicious` 继续、异常回退）；规则 CRUD/preview/templates/import/export API；内置模板。
 - 主要文件：`internal/localrules/`、`internal/config/local_rules.go`、`internal/proxy/proxy.go`、`internal/admin/handler.go`。
-- 验收：规则匹配单测（含误报抑制、共用审查范围、路由、min_chars/min_matches）；开关关闭不执行、开启 `risky` 不调模型、`suspicious` 继续、异常回退；preview 不写审计；模板全部默认停用。
+- 验收：规则匹配单测（含误报抑制、每规则独立 `scopes` 与 5 个范围、路由、min_chars/min_matches）；开关关闭不执行、开启 `risky` 不调模型、`suspicious` 继续、异常回退；preview 不写审计；模板全部默认停用。
 
 ### 阶段 5：控制台与对外文档
 
@@ -1581,7 +1587,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
   - TypeSafe：`noul` 越界/缺失/非数；`block_if_below` 两方向；`suspicious_threshold`。
 - **渠道编排**：优先级、同优先级权重分布（统计容差）、并发上限、冷却跳过、429 `Retry-After`、故障切换、全部失败 → unavailable、`fail_open` 两分支、Provider 只输出风险观测。
 - **风险聚合**：本地/文本/图片来源组合；`suspicious_action` 两值；`image_fail_policy` 三值；`fail_open` 两值；开关矩阵全组合。
-- **本地规则**：关键词组 AND/OR、短语边界、正则、排除词、忽略引用/否定/讨论、共用 `review_scopes` 原始文本、路由、`min_chars`/`min_matches`、`enabled`、`risk_level`（`suspicious` / `risky`）、命中上限、脱敏、模板默认停用、规则校验（非法正则/超长/重复 ID）。
+- **本地规则**：关键词组 AND/OR、短语边界、正则、排除词、忽略引用/否定/讨论、每规则独立 `scopes`（5 个范围，含 `latest_turn`）扫描原始文本、路由、`min_chars`/`min_matches`、`enabled`、`risk_level`（`suspicious` / `risky`）、命中上限、脱敏、模板默认停用、规则校验（非法正则/超长/重复 ID/非法或重复 scope）。
 - **开关语义**：`local_rules_enabled=false` 不执行规则；`true` + `risky` 不调用模型；`true` + `suspicious` 继续调用模型；`true` + 无命中继续；规则引擎异常回退模型；`llm_review_enabled=false` 不调用任何渠道。
 - **审查范围/图片**：`ExtractScopes` 各作用域（OpenAI/Anthropic/Gemini/Responses/multipart/generic）；`ExtractImages`（data URI/URL/限制/MIME/脱敏）；`exclude`/`mixed`/`separate` 行为；图片不落库/不打印。
 - **统一响应**：403 `content_blocked`/`content_suspicious`；503 `review_unavailable`；413 `input_too_long`/`request_too_large`；429/404/502；响应头 `X-Safety-*`；`X-Safety-Score` 仅在数值分数时出现；路径门禁 404 不写 `X-Safety-Gateway`；CSV 公式转义；管理 body 上限；设置 patch 合并；登录限速；可信代理 XFF 伪造。
@@ -1660,15 +1666,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 
 ### 17.2 启用与配置
 
-| 变量 | 默认 | 说明 |
-| --- | --- | --- |
-| `SAFETY_MODERATION_ADDR` | 空（关闭） | 审核 API 监听地址，例如 `127.0.0.1:8082`；空值不启动该监听器 |
-| `SAFETY_MODERATION_API_KEYS` | 空（不鉴权） | 逗号分隔的 API Key；配置后要求 `Authorization: Bearer <key>` 或 `X-API-Key: <key>` |
+独立审核 API 不再使用环境变量，全部通过控制台「设置 → 独立审核 API」或管理 API 配置，保存后热生效：
 
-- `cmd/safety-gateway/main.go` 读取两个环境变量并传给 `server.Options{ProxyAddr, AdminAddr, ModerationAddr, ModerationAPIKeys}`；`internal/server/server.go` 按需启动第三个 `http.Server`，日志输出 `moderation API listening on ...`，关闭时随进程优雅退出。
-- `GET /api/version` 返回 `moderation_addr`（实际绑定地址；未启用为空）。
-- 复用控制台/管理 API 的全局配置：`enabled`、`local_rules_enabled`、`llm_review_enabled`、`review_scopes`、`image_review_mode`、`image_fail_policy`、`suspicious_action`、`fail_open`、`expand_base64`、输入长度上限与超限策略、`inspect_max_body_bytes`、`record_snippet`、去重缓存配置。
-- 审核 API 不读取 `upstream_base_url`，也不参与代理模式的路径白名单、IP 规则封禁与滥用自动封禁；访问控制由监听地址与 API Key 负责。
+| 设置字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `moderation_api_enabled` | false（关闭） | 启用/停用审核 API 监听；保存后立即启动或停止监听 |
+| `moderation_api_addr` | `127.0.0.1:8082` | 审核 API 监听地址（`host:port` 或 `:port`）；保存后自动重绑 |
+| `moderation_api_keys` | `[]`（不鉴权） | API Key 列表，只写不读（`new_moderation_api_keys` 追加、`remove_moderation_api_keys` 按下标移除、`clear_moderation_api_keys` 清空；GET 仅返回 `moderation_api_keys_masked` 与 `moderation_api_key_configured`）；配置后要求 `Authorization: Bearer <key>` 或 `X-API-Key: <key>` |
+
+- `internal/config` 将审核 API 配置存入 `settings` 表（Key 列表使用独立 `settings` 行 `moderation_api_keys`，不随设置 blob 返回明文），保存后同步调用 `Store.SetOnSettingsChanged` 钩子并发送 `SettingsChanged()` 信号。
+- `internal/server/moderation.go` 的 `moderationManager` 由 `Server.Run` 安装的钩子同步协调，保存返回前即完成第三个 `http.Server` 的热启动/停止/重绑；新地址绑定失败时保留旧监听并记录 `lastErr`，日志输出 `moderation API listening on ...`，关闭时随进程优雅退出。
+- `internal/proxy/moderation.go` 的鉴权每次请求读取最新 Key 列表并做 SHA-256 + constant-time 比较，保存后立即生效。
+- `GET /api/version` 返回 `moderation_addr`（实际绑定地址；未启用为空）与 `moderation_error`（最近一次监听错误）。
+- 复用控制台/管理 API 的全局配置：`enabled`、`local_rules_enabled`、`llm_review_enabled`、`review_scopes`、`image_review_mode`、`image_fail_policy`、`suspicious_action`、`fail_open`、`expand_base64`、输入长度上限与超限策略、`inspect_max_body_bytes`、`record_snippet`、去重缓存配置；本地规则仍按各自规则 `scopes` 执行。
+- 审核 API 不读取 `upstream_base_url`，也不参与代理模式的路径白名单、IP 规则封禁与滥用自动封禁；访问控制由监听地址与控制台配置的 API Key 负责。
 
 ### 17.3 接口契约
 
@@ -1690,15 +1701,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 - `internal/proxy/proxy.go`：将原 `evaluate` 拆为 `evaluate`（提取后调用）与 `evaluateExtracted(ctx, path, scopes, ext, set, traceID, rawBody)`，代理与审核 API 共用同一检测/策略路径；`evalResult`/`auditDetail` 新增 `targetPath`/`extractKind`。
 - `internal/proxy/moderation.go`：`ModerationHandler` 负责路径/方法/鉴权/请求体大小与 JSON 字段校验、双模式输入、每请求 `scopes`/`image_review_mode` 覆盖、文本净化（`Clamp` / `ExpandBase64` / `StripInjected`）、审计与响应写入。
 - `internal/review/contract.go`：新增 `ModerationResponse`、`TypeAuthentication`、`CodeInvalidAPIKey`、`CodeMethodNotAllowed` 及对应 `SpecFor` 元数据。
-- `internal/server/server.go`：`server.Options` 统一装配代理、管理端与可选审核 API 三个监听器。
-- 控制台：设置页允许仅使用审核 API 时 `upstream_base_url` 留空；接入文档页新增「独立审核 API」章节与 `docs/moderation-api.md` 下载；`/api/version` 显示 `moderation_addr`。
+- `internal/server/server.go`：`server.Options` 统一装配代理与管理端监听器；`moderationManager` 按设置热管理可选审核 API 监听器。
+- 控制台：设置页允许仅使用审核 API 时 `upstream_base_url` 留空，新增「独立审核 API」卡片（启用开关、监听地址、只写 API Key 管理、当前监听/错误状态）；接入文档页新增「独立审核 API」章节与 `docs/moderation-api.md` 下载；`/api/version` 显示 `moderation_addr` / `moderation_error`。
 
 ### 17.5 测试与验收
 
 - `internal/proxy/moderation_test.go`：覆盖纯文本本地规则与策略（`risky` / `suspicious` / `suspicious_action=block`）、原始请求体模型审核与去重缓存、API Key 鉴权、`fail_open` / `input_too_long`、请求参数校验与 405/404/healthz/413、每请求 `scopes`/`image_review_mode` 覆盖、文本净化与 base64 展开、网关关闭与审计字段。
-- `internal/server/server_test.go`：验证启用/关闭可选审核监听器。
-- `cmd/safety-gateway/main_test.go`：验证 `SAFETY_MODERATION_API_KEYS` 列表解析（trim/去空/去重保序）。
-- `internal/admin/telemetry_test.go`：验证 `/api/version` 返回 `moderation_addr`。
+- `internal/server/server_test.go`：验证审核监听器热启用/停用/重绑/端口占用错误与设置变更联动。
+- `internal/config/moderation_settings_test.go`：验证审核设置/Key 存储、持久化、热通知、掩码与校验，以及本地规则 `scopes` 持久化。
+- `internal/admin/moderation_settings_test.go`：验证设置掩码不泄露 Key、Key 增删清、非法配置校验、动态 `/api/version`、试测范围默认值与规则 `scopes` 校验。
+- `internal/admin/telemetry_test.go`：验证 `/api/version` 返回 `moderation_addr` 与 `moderation_error`。
 
 ---
 

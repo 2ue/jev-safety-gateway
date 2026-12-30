@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"syscall"
 
 	"safety-gateway/internal/config"
@@ -37,8 +36,6 @@ func serve(ctx context.Context) error {
 	dbPath := env("SAFETY_DB_PATH", "./data/safety-gateway.db")
 	proxyAddr := env("SAFETY_PROXY_ADDR", ":8080")
 	adminAddr := env("SAFETY_ADMIN_ADDR", "127.0.0.1:8081")
-	moderationAddr := env("SAFETY_MODERATION_ADDR", "")
-	moderationAPIKeys := splitList(os.Getenv("SAFETY_MODERATION_API_KEYS"))
 
 	logx.Debug = truthy(os.Getenv("SAFETY_DEBUG"))
 	if logx.Debug {
@@ -62,10 +59,8 @@ func serve(ctx context.Context) error {
 
 	info := buildInfo()
 	srv := server.New(store, web.FS(), server.Options{
-		ProxyAddr:         proxyAddr,
-		AdminAddr:         adminAddr,
-		ModerationAddr:    moderationAddr,
-		ModerationAPIKeys: moderationAPIKeys,
+		ProxyAddr: proxyAddr,
+		AdminAddr: adminAddr,
 	}, &info, geo)
 	return srv.Run(ctx)
 }
@@ -103,22 +98,6 @@ func env(key, def string) string {
 		return v
 	}
 	return def
-}
-
-// splitList parses a comma-separated environment list, trimming whitespace,
-// dropping empty entries and de-duplicating while preserving order.
-func splitList(raw string) []string {
-	out := make([]string, 0)
-	seen := map[string]bool{}
-	for _, part := range strings.Split(raw, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" || seen[part] {
-			continue
-		}
-		seen[part] = true
-		out = append(out, part)
-	}
-	return out
 }
 
 func gatewayLocation() (lat, lon float64, ok bool) {

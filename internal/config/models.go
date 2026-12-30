@@ -31,6 +31,7 @@ const (
 	DefaultLocalRulesMaxEvents   = 32768
 	DefaultLocalRulesBatchMax    = 500
 	DefaultReviewChannelMaxKeys  = 20
+	DefaultModerationAPIAddr     = "127.0.0.1:8082"
 	DefaultImageMaxCount         = 8
 	DefaultImageMaxBytes         = 5 << 20
 	DefaultImageMaxTotalBytes    = 20 << 20
@@ -64,7 +65,16 @@ type Settings struct {
 	// LocalRulesEnabled turns the local-rule pre-interception stage on/off.
 	LocalRulesEnabled bool `json:"local_rules_enabled"`
 
-	// ReviewScopes selects which parts of a request are sent to LLM channels.
+	// ModerationAPIEnabled starts/stops the standalone moderation API listener
+	// at runtime; no process restart or environment variable is required.
+	ModerationAPIEnabled bool `json:"moderation_api_enabled"`
+
+	// ModerationAPIAddr is the listen address for the standalone moderation API.
+	ModerationAPIAddr string `json:"moderation_api_addr"`
+
+	// ReviewScopes selects which parts of a request are sent to LLM channels by
+	// default. Channels with non-empty scopes override it, and moderation API
+	// requests can override it per call.
 	ReviewScopes []string `json:"review_scopes"`
 
 	// ImageReviewMode is exclude | mixed | separate.
@@ -210,6 +220,8 @@ func DefaultSettings() Settings {
 		UpstreamBaseURL:               "",
 		LLMReviewEnabled:              true,
 		LocalRulesEnabled:             false,
+		ModerationAPIEnabled:          false,
+		ModerationAPIAddr:             DefaultModerationAPIAddr,
 		ReviewScopes:                  []string{"latest_turn"},
 		ImageReviewMode:               "exclude",
 		ImageFailPolicy:               "inherit",
@@ -366,6 +378,7 @@ type LocalRule struct {
 	Enabled          bool       `json:"enabled"`
 	RiskLevel        string     `json:"risk_level"`
 	MatchType        string     `json:"match_type"`
+	Scopes           []string   `json:"scopes"`
 	KeywordGroups    [][]string `json:"keyword_groups"`
 	Patterns         []string   `json:"patterns"`
 	Exclusions       []string   `json:"exclusions"`

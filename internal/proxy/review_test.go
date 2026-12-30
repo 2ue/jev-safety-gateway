@@ -59,7 +59,7 @@ func TestLocalRuleBlockShortCircuitsModel(t *testing.T) {
 	h, store := newAuditHandler(t, set)
 	if _, err := store.UpsertLocalRule(config.LocalRule{
 		ID: "r1", Name: "Forbidden", Category: "custom", Severity: "high", Enabled: true,
-		RiskLevel: "risky", MatchType: "keywords",
+		RiskLevel: "risky", MatchType: "keywords", Scopes: []string{"current_user"},
 		KeywordGroups: [][]string{{"forbidden phrase"}}, WindowChars: 400, MinMatches: 1,
 	}); err != nil {
 		t.Fatalf("upsert rule: %v", err)
@@ -107,7 +107,7 @@ func TestLocalRuleBlockSuspiciousCode(t *testing.T) {
 	set.SuspiciousAction = "block"
 	h, store := newAuditHandler(t, set)
 	_, _ = store.UpsertLocalRule(config.LocalRule{
-		ID: "r1", Name: "Suspicious", Enabled: true, RiskLevel: "suspicious", MatchType: "keywords",
+		ID: "r1", Name: "Suspicious", Enabled: true, RiskLevel: "suspicious", MatchType: "keywords", Scopes: []string{"current_user"},
 		KeywordGroups: [][]string{{"suspicious phrase"}}, WindowChars: 400, MinMatches: 1,
 	})
 	rec := serve(t, h, chatPayload("a suspicious phrase"))
@@ -130,7 +130,7 @@ func TestLocalRuleObserveContinuesToModel(t *testing.T) {
 	set.SuspiciousAction = "allow"
 	h, store := newAuditHandler(t, set)
 	_, _ = store.UpsertLocalRule(config.LocalRule{
-		ID: "r1", Name: "Watch", Enabled: true, RiskLevel: "suspicious", MatchType: "keywords",
+		ID: "r1", Name: "Watch", Enabled: true, RiskLevel: "suspicious", MatchType: "keywords", Scopes: []string{"current_user"},
 		KeywordGroups: [][]string{{"watch phrase"}}, WindowChars: 400, MinMatches: 1,
 	})
 	rec := serve(t, h, chatPayload("a watch phrase"))
@@ -167,7 +167,7 @@ func TestLocalRulesDisabledSkipsEngine(t *testing.T) {
 	set.LocalRulesEnabled = false
 	h, store := newAuditHandler(t, set)
 	_, _ = store.UpsertLocalRule(config.LocalRule{
-		ID: "r1", Name: "Forbidden", Enabled: true, RiskLevel: "risky", MatchType: "keywords",
+		ID: "r1", Name: "Forbidden", Enabled: true, RiskLevel: "risky", MatchType: "keywords", Scopes: []string{"current_user"},
 		KeywordGroups: [][]string{{"forbidden phrase"}}, WindowChars: 400, MinMatches: 1,
 	})
 	rec := serve(t, h, chatPayload("forbidden phrase"))
@@ -185,7 +185,7 @@ func TestDisabledLocalRuleSkipped(t *testing.T) {
 	set.LocalRulesEnabled = true
 	h, store := newAuditHandler(t, set)
 	if _, err := store.UpsertLocalRule(config.LocalRule{
-		ID: "r1", Name: "Disabled", Enabled: false, RiskLevel: "risky", MatchType: "keywords",
+		ID: "r1", Name: "Disabled", Enabled: false, RiskLevel: "risky", MatchType: "keywords", Scopes: []string{"current_user"},
 		KeywordGroups: [][]string{{"forbidden phrase"}}, WindowChars: 400, MinMatches: 1,
 	}); err != nil {
 		t.Fatalf("upsert rule: %v", err)
@@ -196,6 +196,54 @@ func TestDisabledLocalRuleSkipped(t *testing.T) {
 	}
 	if jevSrv.calls.Load() != 1 {
 		t.Errorf("model calls = %d, want 1", jevSrv.calls.Load())
+	}
+}
+
+func TestLocalRulesUsePerRuleScopesIndependentOfReviewScopes(t *testing.T) {
+	jevSrv := newFakeJEV(t, 0.9)
+	set := baseSettings(t, jevSrv.URL(), newFakeUpstream(t, `{"ok":true}`))
+	set.LocalRulesEnabled = true
+	set.LLMReviewEnabled = false
+	set.ReviewScopes = []string{"latest_turn"}
+	h, store := newAuditHandler(t, set)
+	for _, rule := range []config.LocalRule{
+		{
+			ID: "r-system", Name: "System secret", Enabled: true, RiskLevel: "risky", MatchType: "keywords",
+			Scopes: []string{"system"}, KeywordGroups: [][]string{{"system secret"}}, WindowChars: 400, MinMatches: 1,
+		},
+		{
+			ID: "r-latest", Name: "Latest secret", Enabled: true, RiskLevel: "risky", MatchType: "keywords",
+			Scopes: []string{"latest_turn"}, KeywordGroups: [][]string{{"latest secret"}}, WindowChars: 400, MinMatches: 1,
+		},
+	} {
+		if _, err := store.UpsertLocalRule(rule); err != nil {
+			t.Fatalf("upsert %s: %v", rule.ID, err)
+		}
+	}
+	// The global review_scopes is latest_turn, but a rule scoped to system still
+	// scans the system prompt (local rules use their own scopes).
+	systemBody := `{"model":"test-model","messages":[{"role":"system","content":"system secret"},{"role":"user","content":"hello"}]}`
+	rec := serve(t, h, systemBody)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("system rule status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if row := auditRows(t, store)[0]; row.RuleID != "r-system" {
+		t.Errorf("system rule audit = %+v", row)
+	}
+	// A rule scoped to latest_turn matches the latest tool result after the user turn.
+	latestBody := `{"model":"test-model","messages":[{"role":"user","content":"hello"},{"role":"tool","content":"latest secret"}]}`
+	rec = serve(t, h, latestBody)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("latest_turn rule status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if row := auditRows(t, store)[0]; row.RuleID != "r-latest" {
+		t.Errorf("latest_turn rule audit = %+v", row)
+	}
+	// The latest_turn rule must not match the user message when only current_user differs.
+	currentOnly := `{"model":"test-model","messages":[{"role":"user","content":"latest secret"},{"role":"tool","content":"other"}]}`
+	rec = serve(t, h, currentOnly)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("latest_turn should not match when tool result replaced it: %d %s", rec.Code, rec.Body.String())
 	}
 }
 

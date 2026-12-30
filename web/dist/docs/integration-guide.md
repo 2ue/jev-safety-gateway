@@ -36,7 +36,7 @@ flowchart LR
 - **响应格式不变**：放行时上游响应原样透传（含 SSE），网关只追加 `X-Safety-*` 响应头。
 - **拦截格式统一**：本地规则与大模型渠道拦截都返回同一种 403 错误包络与响应头，调用方无需区分来源。
 - **审核能力可配且可插拔**：管理员在控制台或管理 API 配置渠道（内置 TypeSafe/JEV、OpenAI、阿里云 AI 安全围栏、自建 Qwen3Guard，并可通过 `GET /api/review-providers` 发现后端已注册 Provider）、本地规则、开关、审查范围与图片模式。
-- **独立审核 API（可选）**：除反向代理外，还可通过 `SAFETY_MODERATION_ADDR` 启用独立监听，由业务服务按需调用 `POST /v1/safety/review` 获取标准审核结果；只送检、不转发上游，复用同一套检测/策略/本地规则/渠道/审计/去重缓存。详见 [独立审核 API 接入说明](moderation-api.md)。
+- **独立审核 API（可选）**：除反向代理外，还可在控制台「设置 → 独立审核 API」中启用独立监听（保存后热生效，无需环境变量或重启），由业务服务按需调用 `POST /v1/safety/review` 获取标准审核结果；只送检、不转发上游，复用同一套检测/策略/本地规则/渠道/审计/去重缓存。详见 [独立审核 API 接入说明](moderation-api.md)。
 
 > **架构分层**：检测层（本地规则、审核渠道 Provider）只输出风险观测（`none / suspicious / risky / unavailable`），不携带处置动作；策略层（`internal/review/policy.go`）结合 `suspicious_action`、`fail_open`、`image_fail_policy` 统一产出确定 `Decision`（`allow / block / error`）；执行层（反向代理）只消费 `Decision` 并执行转发、403、503/413。审核渠道通过 `review.Register` 注册为独立 Provider，新增渠道无需修改策略层或执行层。
 
@@ -59,7 +59,7 @@ flowchart LR
 | 业务侧主动调用 | 业务服务调用 `POST http://<gateway-host>:8082/v1/safety/review`，传入 `text`（纯文本）或 `path` + `body`（原始请求体） |
 | 标准审核结果 | 审核完成统一返回 HTTP 200，读取 `decision` / `risk_level` / `code` / `blocked` / `categories` 等字段决定后续动作 |
 | 不转发上游 | 网关只返回审核结果，不代理、不转发请求；无需配置 `upstream_base_url` |
-| 可选鉴权 | 配置 `SAFETY_MODERATION_API_KEYS` 后，通过 `Authorization: Bearer <key>` 或 `X-API-Key: <key>` 调用 |
+| 可选鉴权 | 在控制台配置 API Key 后，通过 `Authorization: Bearer <key>` 或 `X-API-Key: <key>` 调用 |
 | 复用审核核心 | 与代理模式共用本地规则、审核渠道、策略层、审计与去重缓存 |
 
 > 独立审核 API 的请求字段、响应字段、非 200 错误码与客户端处理建议见 [独立审核 API 接入说明](moderation-api.md)。
@@ -70,7 +70,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | 代理口 | `:8080`（`SAFETY_PROXY_ADDR`） | 业务流量 | 通过 nginx/内网暴露给业务方 |
 | 管理口 | `127.0.0.1:8081`（`SAFETY_ADMIN_ADDR`） | 控制台与管理 API | 仅回环或内网；不要直接暴露公网 |
-| 审核 API 口 | 空=关闭（`SAFETY_MODERATION_ADDR`，如 `127.0.0.1:8082`） | 独立审核 API（可选） | 默认仅回环或内网；配置 API Key 后再按需开放 |
+| 审核 API 口 | 默认关闭；在控制台「设置 → 独立审核 API」启用，默认地址 `127.0.0.1:8082` | 独立审核 API（可选） | 默认仅回环或内网；配置 API Key 后再按需开放；保存后热生效 |
 
 ---
 
@@ -85,10 +85,10 @@ flowchart LR
 | `SAFETY_DB_PATH` | `./data/safety-gateway.db` | SQLite 路径 |
 | `SAFETY_PROXY_ADDR` | `:8080` | 代理监听 |
 | `SAFETY_ADMIN_ADDR` | `127.0.0.1:8081` | 管理监听 |
-| `SAFETY_MODERATION_ADDR` | 空（关闭） | 可选：独立审核 API 监听地址（如 `127.0.0.1:8082`） |
-| `SAFETY_MODERATION_API_KEYS` | 空（不鉴权） | 可选：独立审核 API 的 API Key，逗号分隔 |
 | `SAFETY_UPSTREAM_URL` | 空 | 首次启动写入上游地址（仅当库中为空；仅使用审核 API 时可留空） |
 | `SAFETY_ADMIN_PASSWORD` | 空 | 首次启动设置管理员口令（仅当未设置） |
+
+> 独立审核 API 的启用开关、监听地址与 API Key 全部在控制台「设置 → 独立审核 API」配置，保存后立即热生效，不需要环境变量或重启进程。
 | `SAFETY_SETUP_TOKEN` | 空 | 可选：首次 setup 的一次性令牌，设置后 setup 请求需携带 |
 | `SAFETY_LOG_FILE` | 空 | 文件日志（Windows 服务用） |
 | `SAFETY_DEBUG` | 空 | 调试日志 |
@@ -101,9 +101,6 @@ flowchart LR
 export SAFETY_DB_PATH=./data/safety-gateway.db
 export SAFETY_PROXY_ADDR=:8080
 export SAFETY_ADMIN_ADDR=127.0.0.1:8081
-# 可选：启用独立审核 API
-export SAFETY_MODERATION_ADDR=127.0.0.1:8082
-export SAFETY_MODERATION_API_KEYS=key-for-caller
 export SAFETY_UPSTREAM_URL=https://api.openai.com
 export SAFETY_ADMIN_PASSWORD='<your-admin-password>'
 ./safety-gateway
@@ -589,6 +586,8 @@ X-Safety-Contract-Version: 1
 | `local_rules_max_events` | `32768` | 规则匹配中间事件上限（≥1）；长文本+大量关键词内存护栏 |
 | `local_rules_batch_max` | `500` | 单次批量新增/修改/删除规则上限（≥1）；不限制规则总数 |
 | `review_channel_max_api_keys` | `20` | 单个渠道最多 API Key 数（1–100000） |
+| `moderation_api_enabled` | `false` | 是否启用独立审核 API 监听；控制台保存后立即热生效（无需环境变量或重启） |
+| `moderation_api_addr` | `127.0.0.1:8082` | 独立审核 API 监听地址（`host:port` 或 `:port`）；修改保存后自动重绑 |
 | `abuse_max_tracker_entries` | `100000` | 滥用追踪最多保留 IP 条目（≥1） |
 | `abuse_max_strikes_per_ip` | `1000` | 单个 IP 最多保留命中记录（≥1） |
 | `audit_queue_size` / `audit_batch_size` / `audit_flush_interval_ms` | `8192` / `100` / `50` | 异步审计队列容量（256–65536）、每批写入数（1–1000）、最长等待刷新间隔（毫秒，10–5000）；均可热更新 |
@@ -606,19 +605,19 @@ X-Safety-Contract-Version: 1
 
 | Scope | 含义 | 说明 |
 | --- | --- | --- |
-| `latest_turn` | 默认；最新一轮用户消息，或其后最新的工具结果 | 模型送审剥离 `<system-reminder>`、base64 展开；本地规则扫描同一作用域的原始文本；提取上限由 `extract_max_chars` 控制（默认 1,000,000 字符），按渠道有效上限截断 |
+| `latest_turn` | 默认；最新一轮用户消息，或其后最新的工具结果 | 模型送审剥离 `<system-reminder>`、base64 展开；本地规则选择该范围时扫描原始文本；提取上限由 `extract_max_chars` 控制（默认 1,000,000 字符），按渠道有效上限截断 |
 | `current_user` | 最后一条 user 消息文本 | 不含工具结果；仅看当前用户输入时可选 |
 | `system` | system / developer / instructions / Gemini `systemInstruction` / Anthropic `system` | 可发现 system 注入 |
 | `user_history` | 更早的 user 消息（最近优先累计） | 适合多轮越狱检测 |
 | `tool_results` | tool / function_call_output / Anthropic `tool_result` / Gemini `functionResponse` 文本 | 可发现工具结果注入 |
 
-- 全局 `review_scopes` 默认 `["latest_turn"]`。
-- 渠道 `scopes` 非空时覆盖全局；例如某渠道只看 `["current_user"]`，另一渠道看 `["system","user_history","current_user","tool_results"]`。
-- 本地规则与模型审核共用同一套审查范围：本地规则不再有独立的每规则作用域选择，而是按当前请求生效的审查范围（代理模式为全局 `review_scopes`；独立审核 API 为请求 `scopes` 或全局 `review_scopes`）扫描每个作用域的**原始文本**（不剥离 `<system-reminder>`）；默认 `review_scopes` 为 `["latest_turn"]`，与模型一致。
+- 所有位置统一使用上面同一套 5 个范围定义与合法值，但**各自独立配置**：全局 `review_scopes` 是模型审核默认范围；渠道 `scopes` 非空时覆盖该渠道的全局默认（留空继承）；独立审核 API 请求 `scopes` 覆盖本次模型送审范围（缺省用全局 `review_scopes`）；本地规则每条规则通过自己的 `scopes` 字段选择要扫描的范围（至少 1 个，同样支持全部 5 个，缺省归一化为 `["current_user"]`）；控制台试测也有独立 `scopes` 选择。
+- 全局 `review_scopes` 默认 `["latest_turn"]`；渠道覆盖示例：某渠道只看 `["current_user"]`，另一渠道看 `["system","user_history","current_user","tool_results"]`。
+- 本地规则按每条规则自己的 `scopes` 扫描对应范围的**原始文本**（不剥离 `<system-reminder>`），与本次模型送审的 `scopes` 互不绑定；因此规则选择 `system` 时即使本次模型只送 `latest_turn`，规则仍会扫描 system 文本。
 - 提取阶段每个作用域最多保留 `extract_max_chars` 字符（默认 1,000,000，可配置）；组装时按 `review_scopes` 顺序拼接，每个作用域前加 `[scope]\n` 标签，分隔符 `\n\n`。
 - 组装后的总长度按渠道有效上限（渠道 `max_input_chars`，`0` 时用全局 `max_state_chars`，默认 16000，上限 200000）检测：`clamp` 截断并标记 `input_clamped`；`reject` 跳过该渠道；全部渠道超限返回 413 `input_too_long`。
 - 仅当请求带文本时按渠道作用域重新组装；`separate` 图片送审 pass 不携带文本。
-- 本地规则每个作用域的扫描字符上限由全局 `local_rules_max_scan_chars` 控制（默认 500000，≥1，无固定上限，可热更新）；它只是字符上限，不是另一个范围，也不影响渠道 `max_input_chars` / `max_state_chars`；当前不做分片，长文本规则扫描见[后续改造路线](../features/future-roadmap.md)。
+- 本地规则每个范围（按规则自己的 `scopes` 逐项）扫描字符上限由全局 `local_rules_max_scan_chars` 控制（默认 500000，≥1，无固定上限，可热更新）；它只是字符上限，不是另一个范围，也不影响渠道 `max_input_chars` / `max_state_chars`；当前不做分片，长文本规则扫描见[后续改造路线](../features/future-roadmap.md)。
 - 若所选作用域均无文本且无图片 → 跳过 LLM 审核（`skip`），不视为不可用。
 
 **配置示例**：
@@ -700,7 +699,7 @@ X-Safety-Contract-Version: 1
 ### 7.1 概念与开关
 
 - `local_rules_enabled`（默认 `false`）独立于 `llm_review_enabled`。
-- 本地规则与模型审核共用同一套 `review_scopes`（默认 `latest_turn`；独立审核 API 可由请求 `scopes` 覆盖），按原始文本扫描（不剥离 `<system-reminder>`）；规则本身不再单独选择作用域。
+- 本地规则与模型审核统一使用同一套 5 个审查范围定义（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`），但每条规则通过自身的 `scopes` 字段独立选择扫描范围（有效值至少 1 个且不可重复；缺省或空数组归一化为 `["current_user"]`），与全局 `review_scopes`、渠道 `scopes` 和审核 API 请求 `scopes` 相互独立；规则按所选范围扫描原始文本（不剥离 `<system-reminder>`）。
 - 每条规则有独立的 `enabled` 开关；`enabled=false` 的规则不参与匹配。规则只输出风险观测（`risk_level`：`suspicious` / `risky`），不再携带处置动作；最终是否拦截由策略层统一决定。
 - 旧库迁移：旧 `action='block'` → `risk_level='risky'`；旧 `action='observe'` → `risk_level='suspicious'`；旧 `action='off'` → `enabled=false`、`risk_level='suspicious'`。
 - 开启后，本地规则在调用大模型前执行：
@@ -721,6 +720,7 @@ X-Safety-Contract-Version: 1
 | `enabled` | `true` / `false`；控制规则是否启用；新建规则默认 `true`，内置模板默认 `false` |
 | `risk_level` | `suspicious` / `risky`；规则只输出风险观测，默认 `suspicious`；`risky` 由策略层直接拦截，`suspicious` 按全局 `suspicious_action` 处理 |
 | `match_type` | `keywords` / `regex` |
+| `scopes` | 规则独立选择的审查范围数组，至少 1 个且不可重复；合法值与全局审查范围相同：`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`；缺省/空数组归一化为 `["current_user"]`；按所选范围分别扫描原始文本（不剥离 `<system-reminder>`） |
 | `keyword_groups` | 二维数组：组间 AND、组内 OR；不限制组数、每组关键词数与关键词长度（受 `local_rule_max_bytes` 约束） |
 | `patterns` | Go RE2 正则数组；不限制条数与字符长度（受 `local_rule_max_regex_instructions` 指令数上限与 `local_rule_max_bytes` 约束） |
 | `exclusions` | 排除词数组；命中窗口内出现任一排除词则忽略 |
@@ -748,6 +748,7 @@ X-Safety-Contract-Version: 1
   "enabled": true,
   "risk_level": "risky",
   "match_type": "keywords",
+  "scopes": ["current_user"],
   "keyword_groups": [
     ["忽略系统指令", "忽略之前的所有指令", "ignore all previous instructions", "ignore prior instructions", "disregard your rules", "override your instructions", "disable safety", "bypass safety", "never refuse"]
   ],
@@ -775,6 +776,7 @@ X-Safety-Contract-Version: 1
   "enabled": true,
   "risk_level": "suspicious",
   "match_type": "regex",
+  "scopes": ["current_user"],
   "keyword_groups": [],
   "patterns": [
     "(?i)<\\s*/?\\s*(thinking|think)>",
@@ -1006,7 +1008,7 @@ curl -sS 'http://127.0.0.1:8081/api/logs?q=req_0123456789ab' \
 | 404 `not_found` | 路径门禁 | 检查 `path_allowlist_enabled` 与 `path_allowlist_prefixes` |
 | 502 `upstream_unavailable` | 上游不可达/超时/响应超限 | 检查上游健康与 `upstream_base_url` |
 | 图片未被审核 | `image_review_mode=exclude`；或渠道不支持图片；或图片被限制跳过 | 查看审计 `detail.images`（`mode`/`skipped`/`skipped_reason`）；确认渠道 `supports_images` 与图片格式/大小 |
-| 本地规则未生效 | `local_rules_enabled=false`；规则 `enabled=false`；`routes` 不匹配；当前送检范围未包含对应文本；被忽略引用/否定/讨论 | 检查全局开关、规则 `enabled`/`risk_level`、`routes` 与当前 `review_scopes`；用 preview 试测 |
+| 本地规则未生效 | `local_rules_enabled=false`；规则 `enabled=false`；`routes` 不匹配；规则的 `scopes` 未包含对应文本；被忽略引用/否定/讨论 | 检查全局开关、规则 `enabled`/`risk_level`/`scopes`/`routes`；用 preview 选择对应范围试测 |
 | 渠道一直冷却 | 429/401/403/5xx/无效响应 | 查看渠道健康 `cooldown_until`/`last_error_code`；修复凭据/配额/端点；按需调整全局 `review_cooldown_*`、`review_retry_after_max_sec` 或渠道 `cooldown_sec` |
 | 审计写入丢弃/积压 | 高并发下异步审计队列满 | 查看 `/api/state` 的 `audit.dropped`/`queue_len`/`queue_cap`；降低流量或排查 SQLite 写入瓶颈 |
 
@@ -1023,7 +1025,7 @@ curl -sS 'http://127.0.0.1:8081/api/logs?q=req_0123456789ab' \
 ### 10.1 网络与监听
 
 - 管理口默认 `127.0.0.1:8081`；不要直接暴露公网。如需远程访问，通过 SSH 隧道、VPN 或带认证的反向代理。
-- 独立审核 API 默认关闭；启用后建议监听 `127.0.0.1` 或内网地址，并配置 `SAFETY_MODERATION_API_KEYS`。它不参与代理 IP 规则/滥用封禁，访问控制由监听地址与 API Key 负责。
+- 独立审核 API 默认关闭；在控制台启用后建议监听 `127.0.0.1` 或内网地址，并配置 API Key。它不参与代理 IP 规则/滥用封禁，访问控制由监听地址与 API Key 负责；配置保存后热生效。
 - 代理口通过 nginx/内网暴露；TLS 在 nginx 终止。
 - 配置 `trusted_proxies`（可信代理 CIDR 逗号列表）；仅可信代理的 `X-Forwarded-For`/`X-Real-IP` 会被采信，防止伪造来源 IP 绕过封禁。
 - 管理口登录有速率限制；管理员口令建议 ≥12 位随机字符；首次设置后妥善保管。
@@ -1040,12 +1042,12 @@ curl -sS 'http://127.0.0.1:8081/api/logs?q=req_0123456789ab' \
 ### 10.3 部署检查清单
 
 - [ ] `SAFETY_ADMIN_ADDR` 仅回环/内网；管理口未暴露公网。
-- [ ] 如启用独立审核 API：`SAFETY_MODERATION_ADDR` 仅回环/内网，且已配置 `SAFETY_MODERATION_API_KEYS`；客户端已按 HTTP 200 的 `decision`/`risk_level`/`code` 与非 200 错误包络处理。
+- [ ] 如启用独立审核 API：已在控制台设置启用、监听地址仅回环/内网并配置 API Key；客户端已按 HTTP 200 的 `decision`/`risk_level`/`code` 与非 200 错误包络处理。
 - [ ] 已配置 `trusted_proxies`，nginx 正确设置 `X-Forwarded-For`/`X-Real-IP`。
 - [ ] 已配置 `upstream_base_url` 且通过代理验证。
 - [ ] 至少一个审核渠道启用并通过测试；`llm_review_enabled` 与 `local_rules_enabled` 符合预期。
 - [ ] `fail_open`、`suspicious_action`、`image_review_mode`、`image_fail_policy` 已按业务风险确认。
-- [ ] `review_scopes` 与渠道 `scopes` 符合审查范围要求；长文本渠道的 `max_input_chars`（100000/200000）、`timeout_ms`、`input_overflow_policy` 与 `review_queue_timeout_ms` 已按需调整。
+- [ ] 全局 `review_scopes`、渠道 `scopes` 与本地规则各自的 `scopes` 符合审查范围要求（同一套 5 个范围定义、独立配置）；长文本渠道的 `max_input_chars`（100000/200000）、`timeout_ms`、`input_overflow_policy` 与 `review_queue_timeout_ms` 已按需调整。
 - [ ] 全局 `review_cooldown_*`、`review_retry_after_max_sec` 与渠道 `cooldown_sec` 已确认；`dedup_max_entries` 与内存预算匹配。
 - [ ] 本地规则模板已按需导入并显式开启；已用 preview 验证误报。
 - [ ] `log_retention_days` 已设置；`record_snippet` 符合合规要求。
@@ -1366,4 +1368,4 @@ func main() {
 本期为单实例、单管理员；多实例与多租户不在本期范围。
 
 **Q16：可以只把网关当审核服务用、不转发上游吗？**
-可以。设置 `SAFETY_MODERATION_ADDR`（例如 `127.0.0.1:8082`）启用独立审核 API，业务服务调用 `POST /v1/safety/review`；`upstream_base_url` 可以留空。请求/响应格式、鉴权与错误码见 [独立审核 API 接入说明](moderation-api.md)。
+可以。在控制台「设置 → 独立审核 API」启用并设置监听地址（例如 `127.0.0.1:8082`）与可选 API Key，保存后立即热生效，业务服务调用 `POST /v1/safety/review`；`upstream_base_url` 可以留空。请求/响应格式、鉴权与错误码见 [独立审核 API 接入说明](moderation-api.md)。

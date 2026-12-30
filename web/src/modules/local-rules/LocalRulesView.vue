@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from '../../components/Icon.vue'
 import HintTip from '../../components/HintTip.vue'
+import ScopePicker from '../../components/ScopePicker.vue'
 import SelectMenu from '../../components/SelectMenu.vue'
 import * as api from '../../api'
 import { confirmDialog } from '../../confirm'
@@ -9,7 +10,6 @@ import { useConsole } from '../../console'
 import { riskStyle, scopeLabel, severityLabel } from '../../format'
 import { useI18n } from '../../i18n'
 import { useBodyScrollLock } from '../../scrollLock'
-import type { MessageKey } from '../../i18n/zh'
 import type {
   LocalRule,
   LocalRulePreviewResponse,
@@ -231,6 +231,8 @@ const batchEdit = ref({
   category: '',
   setEnabled: false,
   enabled: true,
+  setScopes: false,
+  scopes: ['current_user'],
   setSort: false,
   sort_order: 100,
 })
@@ -247,6 +249,8 @@ function openBatchEdit(): void {
     category: '',
     setEnabled: false,
     enabled: true,
+    setScopes: false,
+    scopes: ['current_user'],
     setSort: false,
     sort_order: 100,
   }
@@ -273,6 +277,13 @@ async function saveBatchEdit(): Promise<void> {
     patch.category = category
   }
   if (b.setEnabled) patch.enabled = b.enabled
+  if (b.setScopes) {
+    if (!b.scopes.length) {
+      batchEditError.value = t('rules.form.err.scopes')
+      return
+    }
+    patch.scopes = [...b.scopes]
+  }
   if (b.setSort) {
     if (!Number.isSafeInteger(b.sort_order)) {
       batchEditError.value = t('rules.form.err.number')
@@ -311,6 +322,7 @@ const batchAdd = ref({
   severity: 'high' as Severity,
   enabled: true,
   risk_level: 'risky' as 'suspicious' | 'risky',
+  scopes: ['current_user'],
   text: '',
 })
 
@@ -339,6 +351,7 @@ function openBatchAdd(): void {
     severity: 'high',
     enabled: true,
     risk_level: 'risky',
+    scopes: ['current_user'],
     text: '',
   }
   batchAddOpen.value = true
@@ -363,6 +376,10 @@ async function saveBatchAdd(): Promise<void> {
     return
   }
   const category = b.category.trim() || 'custom'
+  if (!b.scopes.length) {
+    batchAddError.value = t('rules.form.err.scopes')
+    return
+  }
   const lines = batchAddLines.value
   if (!lines.length) {
     batchAddError.value = t('rules.batch.err.lines')
@@ -386,6 +403,7 @@ async function saveBatchAdd(): Promise<void> {
     enabled: b.enabled,
     risk_level: b.risk_level,
     match_type: b.mode,
+    scopes: [...b.scopes],
     keyword_groups: b.mode === 'keywords' ? [[line]] : [],
     patterns: b.mode === 'regex' ? [line] : [],
     exclusions: [],
@@ -414,14 +432,6 @@ async function saveBatchAdd(): Promise<void> {
 
 // --- 选项 ---
 
-const SCOPE_OPTIONS: { value: string; labelKey: MessageKey }[] = [
-  { value: 'latest_turn', labelKey: 'scope.latest_turn' },
-  { value: 'current_user', labelKey: 'scope.current_user' },
-  { value: 'system', labelKey: 'scope.system' },
-  { value: 'user_history', labelKey: 'scope.user_history' },
-  { value: 'tool_results', labelKey: 'scope.tool_results' },
-]
-
 const severityOptions = computed(() => [
   { value: 'low', label: t('severity.low') },
   { value: 'medium', label: t('severity.medium') },
@@ -449,6 +459,7 @@ interface RuleForm {
   enabled: boolean
   risk_level: 'suspicious' | 'risky'
   match_type: MatchType
+  scopes: string[]
   keyword_groups: string[][]
   patterns_text: string
   exclusions_text: string
@@ -471,6 +482,7 @@ function emptyRuleForm(): RuleForm {
     enabled: true,
     risk_level: 'risky',
     match_type: 'keywords',
+    scopes: ['current_user'],
     keyword_groups: [[]],
     patterns_text: '',
     exclusions_text: '',
@@ -511,6 +523,7 @@ function openEditRule(rule: LocalRule): void {
     enabled: rule.enabled,
     risk_level: rule.risk_level || 'risky',
     match_type: rule.match_type || 'keywords',
+    scopes: [...(rule.scopes ?? ['current_user'])],
     keyword_groups: (rule.keyword_groups ?? []).map((g) => [...g]),
     patterns_text: (rule.patterns ?? []).join('\n'),
     exclusions_text: (rule.exclusions ?? []).join('\n'),
@@ -566,6 +579,7 @@ function validateRuleForm(): string {
   const f = form.value
   if (!editingId.value && !/^[a-zA-Z0-9_-]{1,64}$/.test(f.id.trim())) return t('rules.form.err.id')
   if (!f.name.trim()) return t('rules.form.err.name')
+  if (!f.scopes.length) return t('rules.form.err.scopes')
   if (f.match_type === 'keywords') {
     const groups = f.keyword_groups.map((g) => g.map((k) => k.trim()).filter(Boolean)).filter((g) => g.length > 0)
     if (!groups.length) return t('rules.form.err.keywords')
@@ -601,6 +615,7 @@ async function saveRule(): Promise<void> {
     enabled: f.enabled,
     risk_level: f.risk_level,
     match_type: f.match_type,
+    scopes: [...f.scopes],
     keyword_groups: keywordGroups,
     patterns,
     exclusions: linesOf(f.exclusions_text),
@@ -680,6 +695,7 @@ function templateToRule(tpl: LocalRuleTemplate): LocalRule {
     enabled: tpl.enabled ?? false,
     risk_level: tpl.risk_level || 'risky',
     match_type: tpl.match_type || 'keywords',
+    scopes: [...(tpl.scopes ?? ['current_user'])],
     keyword_groups: (tpl.keyword_groups ?? []).map((g) => [...g]),
     patterns: [...(tpl.patterns ?? [])],
     exclusions: [...(tpl.exclusions ?? [])],
@@ -718,25 +734,12 @@ const previewMode = ref<'text' | 'body'>('text')
 const previewText = ref('')
 const previewBody = ref('')
 const previewPath = ref('/v1/chat/completions')
-const previewScopes = ref<string[]>(['latest_turn'])
-watch(
-  () => settings.value.review_scopes,
-  (v) => {
-    previewScopes.value = [...(v?.length ? v : ['latest_turn'])]
-  },
-  { immediate: true },
-)
+const previewScopes = ref<string[]>(['current_user'])
 const previewing = ref(false)
 const previewError = ref('')
 const previewResult = ref<LocalRulePreviewResponse | null>(null)
 
 const previewHits = computed(() => previewResult.value?.hits ?? [])
-
-function togglePreviewScope(scope: string): void {
-  const i = previewScopes.value.indexOf(scope)
-  if (i >= 0) previewScopes.value.splice(i, 1)
-  else previewScopes.value.push(scope)
-}
 
 async function runPreview(): Promise<void> {
   previewError.value = ''
@@ -750,13 +753,17 @@ async function runPreview(): Promise<void> {
     previewError.value = t('rules.preview.err.empty')
     return
   }
+  if (!previewScopes.value.length) {
+    previewError.value = t('rules.form.err.scopes')
+    return
+  }
   previewing.value = true
   try {
     previewResult.value = await api.previewLocalRules({
       text: previewMode.value === 'text' ? previewText.value : undefined,
       body: previewMode.value === 'body' ? previewBody.value : undefined,
       path: previewPath.value.trim() || undefined,
-      scopes: previewScopes.value.length ? [...previewScopes.value] : undefined,
+      scopes: [...previewScopes.value],
     })
   } catch (e) {
     previewError.value = t('rules.preview.err.failed', { msg: e instanceof Error ? e.message : String(e) })
@@ -1067,19 +1074,7 @@ onBeforeUnmount(() => {
             </label>
             <div class="flex flex-col gap-1.5">
               <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('rules.preview.scopesLabel') }}</span>
-              <div class="flex items-center gap-space-xs flex-wrap">
-                <button
-                  v-for="s in SCOPE_OPTIONS"
-                  :key="s.value"
-                  type="button"
-                  class="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-caption-2 font-caption-2 transition-colors"
-                  :class="previewScopes.includes(s.value) ? 'bg-primary/15 text-primary font-semibold' : 'bg-surface-container-high text-on-surface-variant hover:bg-surface-container-highest'"
-                  :aria-pressed="previewScopes.includes(s.value)"
-                  @click="togglePreviewScope(s.value)"
-                >
-                  {{ t(s.labelKey) }}
-                </button>
-              </div>
+              <ScopePicker v-model="previewScopes" compact :aria-label="t('rules.preview.scopesLabel')" />
             </div>
           </div>
 
@@ -1264,6 +1259,7 @@ onBeforeUnmount(() => {
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('rules.col.category') }}</th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('rules.col.risk') }}</th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('rules.col.matchType') }}</th>
+              <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('rules.col.scopes') }}</th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('rules.col.routes') }}</th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('rules.col.sort') }}</th>
               <th class="px-space-sm py-2.5 font-medium text-right">{{ t('rules.col.actions') }}</th>
@@ -1300,6 +1296,13 @@ onBeforeUnmount(() => {
               </td>
               <td class="px-space-sm py-2.5 whitespace-nowrap">
                 <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ r.match_type === 'regex' ? t('matchType.regex') : t('matchType.keywords') }}</span>
+              </td>
+              <td class="px-space-sm py-2.5">
+                <div class="flex items-center gap-1 flex-wrap">
+                  <span v-for="s in r.scopes" :key="s" class="inline-flex px-1.5 py-0.5 rounded bg-surface-container-high text-caption-2 font-caption-2 text-on-surface-variant">
+                    {{ scopeLabel(s) }}
+                  </span>
+                </div>
               </td>
               <td class="px-space-sm py-2.5">
                 <div class="flex items-center gap-1 flex-wrap">
@@ -1432,6 +1435,12 @@ onBeforeUnmount(() => {
                 <input v-model="form.enabled" type="checkbox" class="h-4 w-4 accent-primary" />
                 <span class="text-caption-1 font-caption-1 text-on-surface">{{ t('rules.form.enabled') }}</span>
               </label>
+            </div>
+
+            <div class="flex flex-col gap-1.5">
+              <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('rules.form.scopes') }}</span>
+              <ScopePicker v-model="form.scopes" :aria-label="t('rules.form.scopes')" />
+              <span class="text-caption-2 font-caption-2 text-outline">{{ t('rules.form.scopesHint') }}</span>
             </div>
 
             <!-- 关键词组 -->
@@ -1883,6 +1892,11 @@ onBeforeUnmount(() => {
               </label>
             </div>
 
+            <div class="flex flex-col gap-1.5">
+              <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('rules.form.scopes') }}</span>
+              <ScopePicker v-model="batchAdd.scopes" :aria-label="t('rules.form.scopes')" />
+            </div>
+
             <label class="flex flex-col gap-1.5">
               <span class="text-caption-1 font-caption-1 text-on-surface-variant">
                 {{ batchAdd.mode === 'regex' ? t('rules.batch.linesRegex') : t('rules.batch.linesKeywords') }}
@@ -2018,6 +2032,13 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
+            <div class="flex flex-col gap-space-sm p-space-md rounded-xl bg-surface-container-low/70 shadow-inset">
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input v-model="batchEdit.setScopes" type="checkbox" class="h-4 w-4 accent-primary" />
+                <span class="text-caption-1 font-caption-1 text-on-surface">{{ t('rules.form.scopes') }}</span>
+              </label>
+              <ScopePicker v-model="batchEdit.scopes" :disabled="!batchEdit.setScopes" :aria-label="t('rules.form.scopes')" />
+            </div>
           </div>
 
           <div class="shrink-0 px-space-lg py-space-md border-t border-hairline flex items-center justify-end gap-space-sm">

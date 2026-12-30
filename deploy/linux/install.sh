@@ -136,8 +136,7 @@ fi
 cat <<EOF
   代理监听：:8080        （把客户端流量或 nginx 指到这里）
   管理控制台：127.0.0.1:8081  （只绑本机；远程访问请走 SSH 隧道或内网 nginx）
-  独立审核 API：默认关闭  （需要时用 systemd drop-in 设置 SAFETY_MODERATION_ADDR=127.0.0.1:8082，
-                           并在 /etc/safety-gateway/env 配置 SAFETY_MODERATION_API_KEYS）
+  独立审核 API：默认关闭  （在控制台「设置 → 独立审核 API」启用并配置监听地址与 API Key，保存后热生效）
 
   下一步：
     1. 编辑 ${CONF_DIR}/env 填上游地址（审核渠道在控制台配置），然后 systemctl restart ${BIN_NAME}

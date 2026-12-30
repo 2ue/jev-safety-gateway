@@ -689,7 +689,7 @@ const checklist: MessageKey[] = [
               <table class="w-full text-left border-collapse">
                 <thead class="bg-surface-container-high">
                   <tr class="text-caption-2 font-caption-2 text-on-surface-variant">
-                    <th class="px-space-sm py-2 font-medium">review_scopes</th>
+                    <th class="px-space-sm py-2 font-medium">scope</th>
                     <th class="px-space-sm py-2 font-medium">{{ t('docs.scopes.desc') }}</th>
                   </tr>
                 </thead>

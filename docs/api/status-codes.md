@@ -395,7 +395,7 @@ X-Safety-Contract-Version: 1
 - 不重试：相同内容重试仍会超限；调用方可缩短内容、调整 `review_scopes`，或由管理员提高渠道 `max_input_chars` / 改为 `input_overflow_policy=clamp`。
 - 默认策略为 `clamp`（截断到上限并记录 `input_clamped`），不会返回此错误。
 - 当前不对超长文本自动分片；分片与消息级缓存计划见 [后续改造路线](../features/future-roadmap.md)。
-- 本地规则扫描上限由全局 `local_rules_max_scan_chars` 单独控制（默认 500000，≥1，无固定上限，可配置），与大模型渠道上限无关，也不会触发 413 `input_too_long`；它只决定本地规则查看多长的文本。
+- 本地规则按每条规则自己的 `scopes` 分别扫描，每个范围的上限由全局 `local_rules_max_scan_chars` 单独控制（默认 500000，≥1，无固定上限，可配置），与大模型渠道上限无关，也不会触发 413 `input_too_long`；它只是字符上限，不是范围设置。
 
 ### 5.6 413 `request_too_large`（请求体超限）
 
@@ -617,7 +617,7 @@ X-Safety-Contract-Version: 1
 | HTTP | `type` | `code` | 触发条件 | `retryable` |
 | --- | --- | --- | --- | --- |
 | 400 | `invalid_request_error` | `bad_request` | JSON 无效、`text`/`body` 缺失或同时提供、字段非法、`body` 不是 JSON 对象 | false |
-| 401 | `authentication_error` | `invalid_api_key` | 配置了 `SAFETY_MODERATION_API_KEYS` 但凭据缺失或错误；响应带 `WWW-Authenticate: Bearer` | false |
+| 401 | `authentication_error` | `invalid_api_key` | 控制台配置了 API Key 但凭据缺失或错误；响应带 `WWW-Authenticate: Bearer` | false |
 | 404 | `invalid_request_error` | `not_found` | 未知路径 | false |
 | 405 | `invalid_request_error` | `method_not_allowed` | 非 POST 访问 `/v1/safety/review`；响应带 `Allow: POST` | false |
 | 413 | `safety_input_too_large` | `request_too_large` | 请求体超过 `inspect_max_body_bytes` | false |
@@ -833,3 +833,6 @@ X-Safety-Contract-Version: 1
 
 **Q11：独立审核 API 为什么拦截也返回 HTTP 200？**
 独立审核 API 只负责返回审核结果，HTTP 200 表示审核已完成，调用方按 `decision` / `risk_level` / `code` 决定后续动作；只有传输、鉴权或请求格式错误才返回非 200 错误包络。详见 [独立审核 API 接入说明](moderation-api.md)。
+
+**Q12：独立审核 API 的启用、监听地址和 API Key 怎么配置？**
+在控制台「设置 → 独立审核 API」中配置并保存，立即热生效，不需要环境变量或重启进程；监听地址变更会自动重绑，API Key 变更立即对后续请求生效。

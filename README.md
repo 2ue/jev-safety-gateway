@@ -39,7 +39,7 @@ flowchart LR
 ## ✨ 核心特性
 
 - ✅ **透明反向代理** — 判定通过后原样转发到上游，客户端无感知，完整支持流式（SSE）响应
-- ✅ **独立审核 API（可选）** — 通过 `SAFETY_MODERATION_ADDR` 启用独立监听，业务服务按需调用 `POST /v1/safety/review`（纯文本或 `path` + `body` 原始请求体）获取标准审核结果；只送检、不转发上游，统一返回 HTTP 200 + `decision` / `risk_level` / `code` / `categories`，可选 API Key 鉴权，复用本地规则、渠道、策略、审计与去重缓存；无需配置 `upstream_base_url` 也能单独使用，详见 [独立审核 API 接入说明](docs/api/moderation-api.md)
+- ✅ **独立审核 API（可选）** — 在控制台「设置 → 独立审核 API」启用并配置监听地址与 API Key，保存后立即热生效（无需环境变量或重启）；业务服务按需调用 `POST /v1/safety/review`（纯文本或 `path` + `body` 原始请求体）获取标准审核结果；只送检、不转发上游，统一返回 HTTP 200 + `decision` / `risk_level` / `code` / `categories`，可选 API Key 鉴权，复用本地规则、渠道、策略、审计与去重缓存；无需配置 `upstream_base_url` 也能单独使用，详见 [独立审核 API 接入说明](docs/api/moderation-api.md)
 - ✅ **多协议格式 · 多语种** — 兼容 OpenAI、Anthropic、Gemini 三种主流 API 协议格式；送检与语种无关，中文 / 英文 / 日语 / 韩语 / 西班牙语 / 维吾尔语等多语种内容统一交由审核渠道判定
 - ✅ **多路径字段解析** — 自动识别并从不同接口取出用户输入
   - `/v1/chat/completions`（OpenAI，`messages[].content`，兼容多模态 text 分片）
@@ -49,7 +49,7 @@ flowchart LR
   - 未知路径回退到通用文本收集，尽量不漏检
 - ✅ **对抗绕过防护（送检前净化）** — 剥离客户端注入的 `<system-reminder>` 等上下文，并就地解码 base64 段后再送检，避免安全信号被稀释或被编码绕过（base64 解码送检默认开启，可在控制台关闭）
 - ✅ **可插拔多渠道审核** — 渠道是可插拔的 Provider 适配器：后端注册表统一管理能力声明、默认配置与校验，内置 TypeSafe/JEV、OpenAI Moderations、阿里云 AI 安全围栏、自建 Qwen3Guard；同一 provider 可添加多个渠道，支持优先级、权重、并发上限、超时、故障切换与冷却，可在控制台增删、启停与测试；新增渠道只需实现并注册 Provider，无需修改策略层或执行层
-- ✅ **本地规则前置拦截** — 与模型审核共用同一套「送检范围」（默认最新轮次，按原始文本扫描，不剥离 `<system-reminder>`）；关键词 / 正则规则支持边界、引用、否定、讨论、排除等上下文判断，可独立开关；支持单条与批量新增、批量修改、批量删除；规则只输出风险观测（`suspicious` / `risky`），命中 `risky` 由策略层直接拦截且不调用模型，命中 `suspicious` 记录后继续送审并按 `suspicious_action` 处理
+- ✅ **本地规则前置拦截** — 每条规则独立选择审查范围（与模型审核统一使用同一套 5 个范围定义：最新轮次 / 当前用户 / 系统提示 / 用户历史 / 工具输出，默认当前用户，按所选范围扫描原始文本、不剥离 `<system-reminder>`）；关键词 / 正则规则支持边界、引用、否定、讨论、排除等上下文判断，可独立开关；支持单条与批量新增、批量修改、批量删除；规则只输出风险观测（`suspicious` / `risky`），命中 `risky` 由策略层直接拦截且不调用模型，命中 `suspicious` 记录后继续送审并按 `suspicious_action` 处理
 - ✅ **检测 / 策略 / 执行分层** — 检测层（本地规则 + 审核渠道）只输出 `none / suspicious / risky / unavailable` 风险观测；策略层统一产出确定 `Decision`（`allow / block / error`）；执行层（反向代理）只消费决策并执行转发、403、503/413；对外契约统一 JSON 包络与 `X-Safety-*` 响应头，支持 `suspicious_action`、`fail_open`、`image_fail_policy`
 - ✅ **审查范围与图片模式** — 可配置送审范围（最新一轮 / 当前用户 / 系统提示 / 用户历史 / 工具输出）；图片支持 `exclude`（剔除）、`mixed`（混检）、`separate`（单独送检）三种模式
 - ✅ **独立开关** — 本地规则与大模型审核可分别开关；总开关关闭时全部直接转发
@@ -65,7 +65,7 @@ flowchart LR
 | 模式 | 调用链 | 适用场景 |
 | --- | --- | --- |
 | 反向代理模式（默认） | 业务客户端 → 网关 `:8080` → 审核 → 上游业务服务 | 无侵入接管完整 LLM 流量，只改 base URL；拦截返回 403，审核不可用按 `fail_open` 放行或 503 |
-| 独立审核 API 模式（可选） | 业务服务 → 网关审核口（`SAFETY_MODERATION_ADDR`）→ 返回标准审核结果 → 业务自行决定是否调用上游 | 把网关作为外部审核渠道接入现有业务系统（如 sub2api、kiro.rs 等）；只送检不转发，审核完成统一返回 HTTP 200 标准结果 |
+| 独立审核 API 模式（可选） | 业务服务 → 网关审核口（控制台配置的监听地址）→ 返回标准审核结果 → 业务自行决定是否调用上游 | 把网关作为外部审核渠道接入现有业务系统（如 sub2api、kiro.rs 等）；只送检不转发，审核完成统一返回 HTTP 200 标准结果 |
 
 两种模式共用同一套检测层、策略层、本地规则、审核渠道、审计与去重缓存，可同时启用、互不影响。独立审核 API 的启用方式、请求/响应格式、错误码与调用示例见 [docs/api/moderation-api.md](docs/api/moderation-api.md)。
 
@@ -126,10 +126,10 @@ docker run -d --name safety-gateway --restart unless-stopped \
 > 两个端口都只发布到 `127.0.0.1`：代理口由本机 nginx 反代（见 `nginx/gateway.conf`），控制台走 SSH 隧道。
 > 直接把 `8080` 发布到公网会让扫描器绕过 nginx、并让客户端能伪造来源 IP——理由见 [docs/deployment.md](docs/deployment.md#公网加固防端口扫描)。
 >
-> 需要独立审核 API 时，额外发布审核口并启用监听（建议仅本机/内网并配置 API Key）：
-> `docker run ... -p 127.0.0.1:8082:8082 -e SAFETY_MODERATION_ADDR=:8082 -e SAFETY_MODERATION_API_KEYS=<your-key> ...`。只送检不转发，详见 [docs/api/moderation-api.md](docs/api/moderation-api.md)。
+> 需要独立审核 API 时，额外发布审核口（建议仅本机/内网），然后在控制台「设置 → 独立审核 API」启用、填写与端口映射一致的监听地址（如 `:8082`）并按需配置 API Key，保存后立即热生效，无需环境变量或重启：
+> `docker run ... -p 127.0.0.1:8082:8082 ...`。只送检不转发，详见 [docs/api/moderation-api.md](docs/api/moderation-api.md)。
 
-- 过滤代理监听 `:8080`（nginx 转发到这里；compose 只把它发布到 `127.0.0.1`，公网必须先过 nginx），管理控制台 `127.0.0.1:8081`（**只绑本机**）；独立审核 API 默认关闭，设置 `SAFETY_MODERATION_ADDR`（如 `127.0.0.1:8082`）后额外监听
+- 过滤代理监听 `:8080`（nginx 转发到这里；compose 只把它发布到 `127.0.0.1`，公网必须先过 nginx），管理控制台 `127.0.0.1:8081`（**只绑本机**）；独立审核 API 默认关闭，在控制台「设置 → 独立审核 API」启用并设置监听地址（默认 `127.0.0.1:8082`）后立即监听，修改/停用同样保存即生效
 - `./data/` 是数据库目录（`.db` / `-wal` / `-shm` 三件套都在里面，**备份就是打包它，里面任何一个文件都不要单独删**）
 - `./geoip/` 放自备的 MaxMind 库，放进去即生效；空目录则该维度关闭
 - 容器以非 root 的 uid 10001 运行，而绑定挂载用的是宿主目录的属主——Linux 上不改 `./data` 属主就起不来，日志报 `open store: … permission denied` 并反复重启（Docker Desktop 一般不用改）
@@ -213,7 +213,10 @@ sudo ./install.sh
 | `upstream_base_url` | 安全请求转发目标 | 空（必填） |
 | `llm_review_enabled` | 大模型审核总开关（渠道） | `true` |
 | `local_rules_enabled` | 本地规则前置拦截开关 | `false` |
-| `review_scopes` | 送审范围（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`） | `["latest_turn"]` |
+| `review_scopes` | 模型审核全局默认送审范围（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`）；本地规则使用各自规则的 `scopes`，不共用此设置 | `["latest_turn"]` |
+| `moderation_api_enabled` | 独立审核 API 启用开关（控制台配置，保存后热启动/停止） | `false` |
+| `moderation_api_addr` | 独立审核 API 监听地址（`host:port` 或 `:port`，保存后热重绑） | `127.0.0.1:8082` |
+| `moderation_api_keys` | 独立审核 API 的 API Key 列表（只写不读；控制台按需添加/移除，留空不鉴权） | `[]` |
 | `image_review_mode` | 图片处理模式：`exclude` 剔除 / `mixed` 混检 / `separate` 单独送检 | `exclude` |
 | `image_fail_policy` | 图片审核不可用策略：`inherit` 跟随 `fail_open` / `allow` 跳过并放行 / `error` 返回 503 | `inherit` |
 | `suspicious_action` | 策略层对 `suspicious` 风险观测的处置：`allow` 放行 / `block` 拦截 | `allow` |
@@ -228,7 +231,7 @@ sudo ./install.sh
 | `inspect_max_concurrency` | 请求体检查并发上限 | `32` |
 | `inspect_max_bytes` | 请求体检查总字节预算 | `67108864` |
 | `multipart_max_field_kb` | multipart/form-data 单个文本字段上限（KiB，64–8192）；只影响文本字段提取，文件上传本身不送审；整个请求体仍受 `inspect_max_body_bytes`（默认 8 MiB，可配置）检查上限 | `2048` |
-| `local_rules_max_scan_chars` | 本地规则每个作用域的扫描字符上限（rune 计，≥1，默认 500000，无固定上限）；只是字符上限，不是另一个范围，本地规则与模型共用 `review_scopes`；独立于大模型渠道上限 | `500000` |
+| `local_rules_max_scan_chars` | 本地规则每个作用域的扫描字符上限（rune 计，≥1，默认 500000，无固定上限）；只是字符上限，不是另一个范围；本地规则按各规则的 `scopes` 扫描，独立于模型 `review_scopes` 与大模型渠道上限 | `500000` |
 | `extract_max_chars` | 提取阶段每个作用域的字符上限（≥1）；超出部分不送审也不参与本地规则 | `1000000` |
 | `inspect_max_body_bytes` | 请求体检查上限（字节，1–1073741824）；超过时按 `reject_oversize_body` 原样转发或 413 | `8388608` |
 | `response_max_body_bytes` | 响应体检查上限（字节，1–1073741824）；仅 `check_response` 使用 | `33554432` |
@@ -322,14 +325,12 @@ sudo ./install.sh
 | `SAFETY_DB_PATH` | SQLite 路径（默认 `./data/safety-gateway.db`，相对启动时的工作目录；Docker 镜像内由 `ENV` 固定为 `/data/safety-gateway.db`） |
 | `SAFETY_PROXY_ADDR` | 代理监听地址（默认 `:8080`） |
 | `SAFETY_ADMIN_ADDR` | 控制台监听地址（默认 `127.0.0.1:8081`，只绑本机；Docker 镜像内由 `ENV` 设为 `:8081`，靠端口映射保持私密） |
-| `SAFETY_MODERATION_ADDR` | 可选：独立审核 API 监听地址（默认空=关闭，例如 `127.0.0.1:8082`）；仅送检不转发，详见 [docs/api/moderation-api.md](docs/api/moderation-api.md) |
-| `SAFETY_MODERATION_API_KEYS` | 可选：独立审核 API 的 API Key 列表（逗号分隔）；留空则不校验 Key，仅建议绑定回环/内网 |
 | `SAFETY_LOG_FILE` | 把日志同时写入该文件并按 10 MiB 轮转、保留 3 份。Windows 服务用（SCM 不提供控制台，stderr 会被丢弃）；Linux 走 journald，不要设 |
 | `SAFETY_UPSTREAM_URL` | 初始上游地址（仅使用独立审核 API 时可留空） |
 | `SAFETY_ADMIN_PASSWORD` | 初始管理员口令（至少 8 位） |
 | `SAFETY_SETUP_TOKEN` | 可选：首次设置管理员口令时的一次性令牌，防抢注 |
 
-审核渠道与本地规则在控制台或管理 API 中配置，不再通过环境变量初始化。
+审核渠道、本地规则以及独立审核 API（启用开关、监听地址、API Key）均在控制台或管理 API 中配置并热生效，不再通过环境变量配置。
 
 ---
 
@@ -343,7 +344,7 @@ curl http://localhost:8080/v1/chat/completions \
 
 # 有风险请求 → 403 拦截（响应头含 X-Safety-Gateway: blocked、X-Safety-Decision: block、X-Safety-Risk: risky 等）
 
-# 独立审核 API（需先设置 SAFETY_MODERATION_ADDR，例如 127.0.0.1:8082）→ 统一 HTTP 200 标准结果
+# 独立审核 API（先在控制台启用并配置监听地址，例如 127.0.0.1:8082）→ 统一 HTTP 200 标准结果
 curl http://127.0.0.1:8082/v1/safety/review \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer <moderation-api-key>' \
@@ -376,7 +377,7 @@ npm --prefix web run typecheck
 .\safety-gateway.exe          # 数据库默认落在 .\data\safety-gateway.db（自动创建）
 ```
 
-启动成功会打印 `proxy listening on :8080` 与 `admin listening on 127.0.0.1:8081`；设置 `SAFETY_MODERATION_ADDR` 后还会打印 `moderation API listening on ...`。浏览器打开 `http://localhost:8081` → 设管理员口令（≥8 位）→ 填上游地址 → 加至少一个审核渠道即可对外服务。
+启动成功会打印 `proxy listening on :8080` 与 `admin listening on 127.0.0.1:8081`；在控制台启用独立审核 API 后还会打印 `moderation API listening on ...`。浏览器打开 `http://localhost:8081` → 设管理员口令（≥8 位）→ 填上游地址 → 加至少一个审核渠道即可对外服务。
 
 ### 打包成测试包（Windows）
 
@@ -470,7 +471,7 @@ Dockerfile, docker-compose.yml
   远程访问请用 SSH 隧道（`ssh -L 8081:127.0.0.1:8081 <user>@<host>`），**不要**改绑 `0.0.0.0`——控制台除自身登录外没有别的保护。
 - **公开演示实例**（见[界面展示](#-界面展示)）：口令随 README 公开，任何人登录后都能改它的配置、看它的审计记录。只当预览界面用，别往里填真实密钥，也别把真实流量打进去。
 - 网关本身不校验客户端 apikey；对客户端的鉴权仍由上游（new-api 等）负责。网关只做内容安全过滤。
-- 独立审核 API 默认关闭；启用后建议只监听 `127.0.0.1` 或内网，并配置 `SAFETY_MODERATION_API_KEYS`（通过 `Authorization: Bearer` 或 `X-API-Key` 传递）。它不参与代理模式的 IP 规则/滥用封禁，请按内部服务保护。
+- 独立审核 API 默认关闭；在控制台启用后建议只监听 `127.0.0.1` 或内网，并配置 API Key（请求通过 `Authorization: Bearer` 或 `X-API-Key` 传递，修改后立即生效）。它不参与代理模式的 IP 规则/滥用封禁，请按内部服务保护。
 - **公网部署请先做端口收敛**：代理口（`8080`）只能经 nginx 访问。Docker 已绑 `127.0.0.1`，裸机需自己加防火墙。
   网关只信任来自可信代理（默认回环与私有网段，可用 `trusted_proxies` 覆盖）的 `X-Forwarded-For`，直连代理口仍可能绕过 nginx 规则或伪造来源 IP。
   nginx 示例里内置了扫描特征拦截（`return 444`），网关侧还有可选的路径白名单——见 [docs/deployment.md](docs/deployment.md#公网加固防端口扫描)。

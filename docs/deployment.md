@@ -94,7 +94,7 @@ docker compose up -d --build
 
 - 代理监听 `:8080`（给 nginx 或客户端）
 - 控制台映射到宿主机 `127.0.0.1:8081`，**只在本机可访问**
-- 可选审核 API：compose 已预留 `127.0.0.1:8082:8082` 映射，在 `.env` 设置 `SAFETY_MODERATION_ADDR=:8082` 与 `SAFETY_MODERATION_API_KEYS` 后生效；不设置则容器内不监听该端口
+- 可选审核 API：compose 已预留 `127.0.0.1:8082:8082` 映射；登录控制台打开「设置 → 独立审核 API」启用，监听地址填 `:8082`（匹配容器端口映射），按需配置 API Key；保存后立即热生效，不需要环境变量或重启
 - 数据库落在部署目录的 `./data/`（绑定挂载到容器 `/data`）——宿主上直接可见，备份就是打包这个目录
 - GeoIP 库放在部署目录的 `./geoip/`（只读挂载到容器 `/geoip`），把两个 `.mmdb` 放进去即生效
 
@@ -243,7 +243,7 @@ ssh -L 8081:127.0.0.1:8081 <user>@<host>
 sudo systemctl edit safety-gateway
 ```
 
-独立审核 API 默认关闭，unit 未设置 `SAFETY_MODERATION_ADDR`；启用方式见[可选独立审核 API](#可选独立审核-apimoderation-api)。
+独立审核 API 默认关闭；在控制台「设置 → 独立审核 API」启用并设置监听地址/API Key，保存后立即热生效，无需修改 unit 或重启；详见[可选独立审核 API](#可选独立审核-apimoderation-api)。
 
 ### 升级
 
@@ -424,37 +424,23 @@ IP 风险分析页的「全球与区域威胁来源分布」「攻击特征与 A
 
 ## 可选独立审核 API（Moderation API）
 
-独立审核 API 默认关闭，只有设置 `SAFETY_MODERATION_ADDR` 才启动额外监听；它只送检、不转发上游，由业务服务按需调用 `POST /v1/safety/review`，复用现有本地规则、审核渠道、策略层、审计与去重缓存。请求/响应字段、非 200 错误码与客户端示例见 [`docs/api/moderation-api.md`](api/moderation-api.md)。
+独立审核 API 默认关闭，不再使用环境变量配置。登录控制台打开「设置 → 独立审核 API」，配置启用开关、监听地址与 API Key 并保存即可；保存后立即热生效，不需要重启进程。它只送检、不转发上游，由业务服务按需调用 `POST /v1/safety/review`，复用现有本地规则、审核渠道、策略层、审计与去重缓存。请求/响应字段、非 200 错误码与客户端示例见 [`docs/api/moderation-api.md`](api/moderation-api.md)。
 
-| 变量 | 默认 | 说明 |
+| 设置字段 | 默认 | 说明 |
 |---|---|---|
-| `SAFETY_MODERATION_ADDR` | 空（关闭） | 审核 API 监听地址，例如 `127.0.0.1:8082`；只绑回环或内网，不要直接暴露公网 |
-| `SAFETY_MODERATION_API_KEYS` | 空（不鉴权） | 逗号分隔的 API Key；请求通过 `Authorization: Bearer <key>` 或 `X-API-Key: <key>` 携带 |
+| `moderation_api_enabled` | `false`（关闭） | 启用/停用独立审核 API 监听；保存后立即启动或停止监听 |
+| `moderation_api_addr` | `127.0.0.1:8082` | 审核 API 监听地址（`host:port` 或 `:port`）；修改保存后自动重绑；只绑回环或内网，不要直接暴露公网 |
+| API Key 列表 | 空（不鉴权） | 通过控制台添加/移除，只写不读；请求通过 `Authorization: Bearer <key>` 或 `X-API-Key: <key>` 携带，保存后立即生效 |
 
 三平台落地：
 
-- **Docker / compose**：`docker-compose.yml` 已预留 `127.0.0.1:8082:8082` 端口映射并透传两个变量。在 `.env` 设置：
+- **Docker / compose**：`docker-compose.yml` 已预留 `127.0.0.1:8082:8082` 端口映射，不再需要审核 API 环境变量。启动后在控制台「设置 → 独立审核 API」启用，监听地址填 `:8082`（与容器端口映射一致），按需添加 API Key；保存后立即热生效。
+- **Linux 裸机（systemd）**：同样在控制台配置并保存即可，无需 systemd drop-in 或重启服务；默认监听地址 `127.0.0.1:8082`。
+- **Windows 服务**：在控制台配置并保存即可，无需写服务注册表环境变量或重启服务。
 
-  ```bash
-  SAFETY_MODERATION_ADDR=:8082
-  SAFETY_MODERATION_API_KEYS=key-for-caller
-  ```
+保存后日志会打印 `moderation API listening on ...`，`GET /api/version` 的 `moderation_addr` 返回实际绑定地址（未监听为空字符串），`moderation_error` 返回最近一次监听错误（例如端口被占用；此时旧监听会继续工作）。安全提醒：
 
-  然后 `docker compose up -d`。直接用 `docker run` 时增加 `-p 127.0.0.1:8082:8082 -e SAFETY_MODERATION_ADDR=:8082 -e SAFETY_MODERATION_API_KEYS=key-for-caller`。
-- **Linux 裸机（systemd）**：监听地址不要写进 `env` 文件，用 drop-in 显式声明：
-
-  ```bash
-  sudo systemctl edit safety-gateway
-  # [Service]
-  # Environment=SAFETY_MODERATION_ADDR=127.0.0.1:8082
-  ```
-
-  在 `/etc/safety-gateway/env`（权限 `0600`）里填 `SAFETY_MODERATION_API_KEYS=...`，然后 `sudo systemctl restart safety-gateway`。
-- **Windows 服务**：用 `install-service.ps1 -EnvFile .\.env` 或把两个变量写入服务注册表的 `Environment`；监听地址变更后需重启服务生效。
-
-启动后日志会打印 `moderation API listening on ...`，`GET /api/version` 的 `moderation_addr` 也会返回实际绑定地址。安全提醒：
-
-- 审核 API 不参与代理模式的路径白名单、IP 规则与滥用自动封禁；访问控制依靠监听地址（仅回环/内网）和 `SAFETY_MODERATION_API_KEYS`。
+- 审核 API 不参与代理模式的路径白名单、IP 规则与滥用自动封禁；访问控制依靠监听地址（仅回环/内网）和控制台配置的 API Key。
 - 未配置 API Key 时任何能访问该端口的人都能调用审核接口，**不要**把无鉴权的审核口暴露到公网。
 - 需要 TLS 时在 nginx/内网网关终止，或将审核口限制在私网。
 
@@ -599,8 +585,8 @@ curl -s -o /dev/null -w '%{http_code}\n' https://<你的域名>/wp-login.php  # 
 | 大文件上传被拒 | 检查 `reject_oversize_body`（默认关）。关着时超过 `inspect_max_body_bytes`（默认 8 MiB，可配置）的包体原样转发不送检 |
 | 正常接口被 404、审计里 `kind=path` | 开了「路径白名单」但客户端前缀没列进「前缀清单」。补上前缀，或先关掉白名单 |
 | 扫描器能绕过 nginx / 冒充来源 IP | 代理口被直接暴露了。compose 用 `127.0.0.1:8080:8080`，裸机加防火墙，见「公网加固」 |
-| 审核 API 不监听 / 调用被拒绝 | 未设置 `SAFETY_MODERATION_ADDR`（默认关闭），或容器/宿主机端口未映射；检查启动日志 `moderation API listening on ...` 与 `/api/version` 的 `moderation_addr` |
-| 审核 API 返回 401 | 请求未带 `Authorization: Bearer <key>` 或 `X-API-Key: <key>`，或与 `SAFETY_MODERATION_API_KEYS` 不一致 |
+| 审核 API 不监听 / 调用被拒绝 | 控制台「设置 → 独立审核 API」未启用（默认关闭），监听地址与容器/宿主机端口不匹配，或端口被占用；检查设置页状态、`/api/version` 的 `moderation_addr` / `moderation_error` 与日志 |
+| 审核 API 返回 401 | 请求未带 `Authorization: Bearer <key>` 或 `X-API-Key: <key>`，或与控制台配置的 API Key 不一致（修改后立即生效） |
 
 ## 相关文档
 

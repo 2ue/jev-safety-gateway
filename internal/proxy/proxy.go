@@ -400,7 +400,6 @@ func (h *Handler) evaluateExtracted(ctx context.Context, path string, scopes []r
 		rules, key := h.store.LocalRulesSnapshot()
 		engine := localrules.NewEngineWithKey(key, rules)
 		localHits = engine.EvaluateWithOptions(ext.Raw, path, localrules.EvalOptions{
-			Scopes:          scopes,
 			MaxScanChars:    set.LocalRulesMaxScanChars,
 			MaxHits:         set.LocalRulesMaxHits,
 			MaxContextChars: set.LocalRulesMaxContextChars,

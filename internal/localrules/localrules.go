@@ -31,7 +31,6 @@ const (
 // EvalOptions controls runtime bounds for one evaluation. Zero values fall
 // back to the package defaults.
 type EvalOptions struct {
-	Scopes          []review.Scope
 	MaxScanChars    int
 	MaxHits         int
 	MaxContextChars int
@@ -49,23 +48,6 @@ func DefaultEvalOptions() EvalOptions {
 }
 
 func (o EvalOptions) normalized() EvalOptions {
-	if len(o.Scopes) == 0 {
-		o.Scopes = []review.Scope{review.ScopeLatestTurn}
-	} else {
-		seen := make(map[review.Scope]bool, len(o.Scopes))
-		scopes := make([]review.Scope, 0, len(o.Scopes))
-		for _, sc := range o.Scopes {
-			if !review.ValidScope(sc) || seen[sc] {
-				continue
-			}
-			seen[sc] = true
-			scopes = append(scopes, sc)
-		}
-		if len(scopes) == 0 {
-			scopes = []review.Scope{review.ScopeLatestTurn}
-		}
-		o.Scopes = scopes
-	}
 	if o.MaxScanChars <= 0 {
 		o.MaxScanChars = DefaultMaxScanChars
 	}
@@ -93,6 +75,7 @@ type compiledRule struct {
 	severity         string
 	risk             review.RiskLevel
 	matchType        string
+	scopes           []review.Scope
 	groups           [][]string
 	patterns         []*regexp.Regexp
 	exclusions       []string
@@ -192,6 +175,7 @@ func ruleSetKey(rules []config.LocalRule) string {
 		writeStr(r.Severity)
 		writeStr(r.RiskLevel)
 		writeStr(r.MatchType)
+		writeStrs(r.Scopes)
 		writeInt(len(r.KeywordGroups))
 		for _, g := range r.KeywordGroups {
 			writeStrs(g)
@@ -246,6 +230,17 @@ func compile(rules []config.LocalRule) *Engine {
 		cr.risk = review.RiskLevel(strings.ToLower(strings.TrimSpace(r.RiskLevel)))
 		if cr.risk != review.RiskSuspicious && cr.risk != review.RiskRisky {
 			cr.risk = review.RiskSuspicious
+		}
+		seenScopes := map[review.Scope]bool{}
+		for _, s := range r.Scopes {
+			sc := review.Scope(strings.ToLower(strings.TrimSpace(s)))
+			if review.ValidScope(sc) && !seenScopes[sc] {
+				seenScopes[sc] = true
+				cr.scopes = append(cr.scopes, sc)
+			}
+		}
+		if len(cr.scopes) == 0 {
+			cr.scopes = []review.Scope{review.ScopeCurrentUser}
 		}
 		for _, g := range r.KeywordGroups {
 			lg := make([]string, 0, len(g))
@@ -324,7 +319,7 @@ func (e *Engine) EvaluateWithOptions(texts map[review.Scope]string, path string,
 		if !routeMatches(r.routes, path) {
 			continue
 		}
-		for _, sc := range opts.Scopes {
+		for _, sc := range r.scopes {
 			c := scopeFor(sc)
 			if c.text == "" || c.runes < r.minChars {
 				continue
