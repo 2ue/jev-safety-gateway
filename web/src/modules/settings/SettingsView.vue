@@ -111,6 +111,7 @@ const validationError = computed(() => {
   if (!form.value.review_scopes.length) return t('settings.err.scopes')
   const ints = [
     form.value.max_state_chars,
+    form.value.review_context_messages,
     form.value.review_max_concurrency,
     form.value.review_queue_timeout_ms,
     form.value.inspect_max_concurrency,
@@ -148,6 +149,7 @@ const validationError = computed(() => {
   ]
   if (ints.some((n) => !Number.isFinite(Number(n)) || Number(n) < 0)) return t('settings.err.number')
   if (form.value.max_state_chars < 1 || form.value.max_state_chars > 200000) return t('settings.err.number')
+  if (form.value.review_context_messages > 20) return t('settings.err.number')
   if (form.value.review_max_concurrency > 10000 || form.value.inspect_max_concurrency > 10000) return t('settings.err.number')
   if (form.value.review_queue_timeout_ms > 60000) return t('settings.err.number')
   if (form.value.inspect_max_bytes > 1073741824) return t('settings.err.number')
@@ -198,6 +200,7 @@ async function save(): Promise<void> {
     const payload: Partial<Settings> = {
       ...form.value,
       max_state_chars: Number(form.value.max_state_chars) || 0,
+      review_context_messages: Number(form.value.review_context_messages) || 0,
       review_max_concurrency: Number(form.value.review_max_concurrency) || 0,
       review_queue_timeout_ms: Number(form.value.review_queue_timeout_ms) || 0,
       inspect_max_concurrency: Number(form.value.inspect_max_concurrency) || 0,
@@ -383,7 +386,8 @@ function channelPayload(ch: ReviewChannel, overrides: Partial<ReviewChannel> = {
     supports_images: ch.supports_images,
     max_input_chars: ch.max_input_chars,
     input_overflow_policy: ch.input_overflow_policy,
-    cooldown_sec: ch.cooldown_sec ?? 0,
+    cooldown_sec: ch.cooldown_sec ?? null,
+    context_messages: ch.context_messages ?? null,
     rate_limit_rps: ch.rate_limit_rps ?? 0,
     rate_limit_burst: ch.rate_limit_burst ?? 0,
     clear_aliyun_access_key: false,
@@ -474,7 +478,10 @@ interface ChannelForm {
   supports_images: boolean
   max_input_chars: number
   input_overflow_policy: 'clamp' | 'reject'
+  cooldown_inherit: boolean
   cooldown_sec: number
+  context_inherit: boolean
+  context_messages: number
   rate_limit_rps: number
   rate_limit_burst: number
   clear_aliyun_access_key: boolean
@@ -551,7 +558,10 @@ function emptyChannelForm(): ChannelForm {
     supports_images: false,
     max_input_chars: 0,
     input_overflow_policy: 'clamp',
+    cooldown_inherit: true,
     cooldown_sec: 0,
+    context_inherit: true,
+    context_messages: 0,
     rate_limit_rps: 0,
     rate_limit_burst: 0,
     clear_aliyun_access_key: false,
@@ -646,7 +656,10 @@ function openEditChannel(ch: ReviewChannel): void {
     supports_images: ch.supports_images,
     max_input_chars: ch.max_input_chars,
     input_overflow_policy: ch.input_overflow_policy,
+    cooldown_inherit: ch.cooldown_sec === null || ch.cooldown_sec === undefined,
     cooldown_sec: ch.cooldown_sec ?? 0,
+    context_inherit: ch.context_messages === null || ch.context_messages === undefined,
+    context_messages: ch.context_messages ?? 0,
     rate_limit_rps: ch.rate_limit_rps ?? 0,
     rate_limit_burst: ch.rate_limit_burst ?? 0,
     clear_aliyun_access_key: false,
@@ -691,7 +704,8 @@ function validateChannelForm(): string {
   if (!Number.isFinite(f.block_threshold) || f.block_threshold < 0 || f.block_threshold > 1) return t('settings.err.threshold')
   if (!Number.isFinite(f.suspicious_threshold) || f.suspicious_threshold < 0 || f.suspicious_threshold > 1) return t('settings.err.threshold')
   if (!Number.isFinite(f.max_input_chars) || f.max_input_chars < 0 || f.max_input_chars > 200000) return t('settings.err.channelNumber')
-  if (!Number.isFinite(f.cooldown_sec) || f.cooldown_sec < 0 || f.cooldown_sec > 86400) return t('settings.err.channelNumber')
+  if (!f.cooldown_inherit && (!Number.isFinite(f.cooldown_sec) || f.cooldown_sec < 0 || f.cooldown_sec > 86400)) return t('settings.err.channelNumber')
+  if (!f.context_inherit && (!Number.isFinite(f.context_messages) || f.context_messages < 0 || f.context_messages > 20)) return t('settings.err.channelNumber')
   if (!Number.isFinite(f.rate_limit_rps) || f.rate_limit_rps < 0 || f.rate_limit_rps > 10000) return t('settings.err.channelNumber')
   if (!Number.isFinite(f.rate_limit_burst) || f.rate_limit_burst < 0 || f.rate_limit_burst > 100000) return t('settings.err.channelNumber')
   if (f.rate_limit_rps === 0 && f.rate_limit_burst > 0) return t('settings.err.rateBurstRequiresRps')
@@ -760,7 +774,8 @@ async function saveChannel(): Promise<void> {
     supports_images: formSupportsImages.value,
     max_input_chars: Number(f.max_input_chars),
     input_overflow_policy: f.input_overflow_policy,
-    cooldown_sec: Number(f.cooldown_sec),
+    cooldown_sec: f.cooldown_inherit ? null : Number(f.cooldown_sec),
+    context_messages: f.context_inherit ? null : Number(f.context_messages),
     rate_limit_rps: Number(f.rate_limit_rps),
     rate_limit_burst: Number(f.rate_limit_burst),
     clear_aliyun_access_key: f.provider === 'aliyun' ? f.clear_aliyun_access_key : false,
@@ -963,6 +978,21 @@ onBeforeUnmount(() => {
           <ScopePicker v-model="form.review_scopes" :aria-label="t('settings.reviewScopes')" />
           <span class="text-caption-2 font-caption-2 text-outline">{{ t('settings.reviewScopesHint') }}</span>
         </div>
+
+        <label class="flex flex-col gap-1.5">
+          <span class="inline-flex items-center gap-1.5 text-caption-1 font-caption-1 text-on-surface-variant">
+            {{ t('settings.contextMessages') }}
+            <HintTip :text="t('settings.contextMessagesTip')" />
+          </span>
+          <input
+            v-model.number="form.review_context_messages"
+            type="number"
+            min="0"
+            max="20"
+            class="w-full px-3 py-2.5 rounded-xl bg-surface-container-high text-on-surface font-code-body text-code-body focus:outline-none focus:bg-surface-container-highest transition-colors shadow-inset"
+          />
+          <span class="text-caption-2 font-caption-2 text-outline">{{ t('settings.contextMessagesHint') }}</span>
+        </label>
 
         <div class="grid grid-cols-1 md:grid-cols-2 gap-space-md">
           <div class="flex flex-col gap-1.5">
@@ -1954,17 +1984,39 @@ onBeforeUnmount(() => {
                 <span class="text-caption-2 font-caption-2 text-outline">{{ t('settings.channel.timeoutHint') }}</span>
               </label>
 
-              <label class="flex flex-col gap-1.5">
+              <div class="flex flex-col gap-1.5">
                 <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('settings.channel.cooldown') }}</span>
+                <label class="inline-flex items-center gap-2 text-caption-2 font-caption-2 text-on-surface-variant">
+                  <input v-model="channelForm.cooldown_inherit" type="checkbox" class="h-4 w-4 accent-primary" />
+                  <span>{{ t('settings.channel.cooldownInherit') }}</span>
+                </label>
                 <input
                   v-model.number="channelForm.cooldown_sec"
                   type="number"
                   min="0"
                   max="86400"
-                  class="w-full px-3 py-2.5 rounded-xl bg-surface-container-high text-on-surface font-code-body text-code-body focus:outline-none focus:bg-surface-container-highest shadow-inset"
+                  :disabled="channelForm.cooldown_inherit"
+                  class="w-full px-3 py-2.5 rounded-xl bg-surface-container-high text-on-surface font-code-body text-code-body focus:outline-none focus:bg-surface-container-highest disabled:opacity-50 shadow-inset"
                 />
                 <span class="text-caption-2 font-caption-2 text-outline">{{ t('settings.channel.cooldownHint') }}</span>
-              </label>
+              </div>
+
+              <div class="flex flex-col gap-1.5">
+                <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('settings.channel.contextMessages') }}</span>
+                <label class="inline-flex items-center gap-2 text-caption-2 font-caption-2 text-on-surface-variant">
+                  <input v-model="channelForm.context_inherit" type="checkbox" class="h-4 w-4 accent-primary" />
+                  <span>{{ t('settings.channel.contextInherit') }}</span>
+                </label>
+                <input
+                  v-model.number="channelForm.context_messages"
+                  type="number"
+                  min="0"
+                  max="20"
+                  :disabled="channelForm.context_inherit"
+                  class="w-full px-3 py-2.5 rounded-xl bg-surface-container-high text-on-surface font-code-body text-code-body focus:outline-none focus:bg-surface-container-highest disabled:opacity-50 shadow-inset"
+                />
+                <span class="text-caption-2 font-caption-2 text-outline">{{ t('settings.channel.contextMessagesHint') }}</span>
+              </div>
 
               <label class="flex flex-col gap-1.5">
                 <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('settings.channel.rateLimitRps') }}</span>

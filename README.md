@@ -226,6 +226,7 @@ sudo ./install.sh
 | `reject_oversize_body` | 请求体超过检查上限时是否直接 413（关闭则原样转发） | `false` |
 | `expand_base64` | 送检前解码 base64 段 | `true` |
 | `max_state_chars` | 全局默认送检文本上限（rune 计，1–200000）；渠道 `max_input_chars=0` 时继承，渠道可单独覆盖 | `16000` |
+| `review_context_messages` | 模型审核附带的最近上下文消息窗口（0 关闭，1–20）；跳过与已选 scopes 重复的内容后，附带最近 N 条 user/assistant/tool 历史消息（默认 `latest_turn` 时即当前消息之前 N 条），按字符上限最新优先保留、按时间顺序加角色标签；不影响本地规则扫描范围 | `0` |
 | `review_max_concurrency` | 审核并发上限 | `64` |
 | `review_queue_timeout_ms` | 等待审核并发槽位的超时 | `2000` |
 | `inspect_max_concurrency` | 请求体检查并发上限 | `32` |
@@ -272,7 +273,7 @@ sudo ./install.sh
 
 审核渠道（`review_channels` 表）与本地规则（`local_rules` 表）不在上表里，通过控制台「设置 → 审核渠道」与「本地规则」页，或管理 API `/api/review-channels`、`/api/local-rules` 管理。渠道支持 TypeSafe/JEV、OpenAI、阿里云 AI 安全围栏、Qwen3Guard 等已注册 Provider（`GET /api/review-providers` 可发现）；本地规则内置 10 个默认关闭的模板。
 
-渠道级配置还包括：`max_input_chars`（`0` 继承全局 `max_state_chars`，`>0` 可单独覆盖到 200000，例如长文本渠道配置 100000 / 200000）、`input_overflow_policy`（`clamp` 截断并在审计尝试中标记 `input_clamped` / `reject` 跳过该渠道）、`cooldown_sec`（`0` 继承全局，`>0` 覆盖该渠道常规/限流/鉴权冷却，`Retry-After` 仍优先）、`rate_limit_rps` / `rate_limit_burst`（渠道级令牌桶限流，0 表示不限制；超出时本次请求直接切换其他渠道，不排队等待）、`new_api_keys` / `remove_api_keys`（同一渠道可保存最多 `review_channel_max_api_keys`（默认 20）个 API Key，请求轮询使用；某个 Key 遇到 401/403/429 时只冷却该 Key 并自动换下一个，修改 Provider 或 Base URL 会清空旧 Key）与 `scopes`。
+渠道级配置还包括：`max_input_chars`（`0` 继承全局 `max_state_chars`，`>0` 可单独覆盖到 200000，例如长文本渠道配置 100000 / 200000）、`input_overflow_policy`（`clamp` 截断并在审计尝试中标记 `input_clamped` / `reject` 跳过该渠道）、`cooldown_sec`（可空：`null` 继承全局；`0` 显式关闭该渠道默认冷却；`>0` 覆盖该渠道常规/限流/鉴权冷却，`Retry-After` 仍优先）、`context_messages`（可空：`null` 继承全局 `review_context_messages`；`0` 关闭该渠道最近上下文窗口；`1–20` 覆盖条数）、`rate_limit_rps` / `rate_limit_burst`（渠道级令牌桶限流，0 表示不限制；超出时本次请求直接切换其他渠道，不排队等待）、`new_api_keys` / `remove_api_keys`（同一渠道可保存最多 `review_channel_max_api_keys`（默认 20）个 API Key，请求轮询使用；某个 Key 遇到 401/403/429 时只冷却该 Key 并自动换下一个，修改 Provider 或 Base URL 会清空旧 Key）与 `scopes`。
 
 判定逻辑：检测层先由本地规则按关键词/正则与上下文条件输出风险观测（`suspicious` / `risky`），命中 `risky` 由策略层直接判定 403 并跳过模型；否则按审查范围提取文本与图片，交给已启用的审核渠道。TypeSafe/JEV 渠道发送 `noul` 问题并返回 0–1 分数（越接近 1 = 越安全），OpenAI / 阿里云 / Qwen3Guard 渠道按各自响应归一化为 `none / suspicious / risky`。策略层聚合顺序为 `risky > unavailable/input-too-long > suspicious > allow`：`risky` 一律拦截，`suspicious` 由 `suspicious_action` 决定放行或 403，拦截返回 **403**，统一错误包络：
 
@@ -294,7 +295,7 @@ sudo ./install.sh
 
 ### 行为要点
 
-- **审查范围可配置** — 默认只送检最新一轮用户输入，避免有害内容被稀释；可在控制台扩展为当前用户、系统提示、用户历史、工具输出等
+- **审查范围可配置** — 默认只送检最新一轮用户输入，避免有害内容被稀释；可在控制台扩展为当前用户、系统提示、用户历史、工具输出等。可选开启 `review_context_messages`（0 关闭，1–20）为模型附带最近 N 条历史消息上下文（含 assistant/tool，按时间顺序、角色标签、最新优先预算），渠道可用 `context_messages` 继承、显式关闭或覆盖；本地规则仍只按各自 `scopes` 扫描，不受上下文窗口影响
 - **送检前自动净化** — 剥离 `<system-reminder>` 注入上下文、解码长 base64 段防绕过（可在控制台关）
 - **本地规则前置拦截** — 关键词/正则规则支持边界、引用、否定、讨论、排除等上下文判断；`risk_level=risky` 命中直接拦截且不调用模型，`risk_level=suspicious` 命中记录后继续送审，最终由策略层按 `suspicious_action` 决定
 - **图片三种模式** — `exclude` 剔除图片、`mixed` 文本与图片混检、`separate` 文本与图片分别送检；图片失败策略可选 `inherit` / `allow` / `error`
@@ -302,7 +303,7 @@ sudo ./install.sh
 - **`max_state_chars` 默认 16000** — 作为全局默认上限；渠道可用 `max_input_chars` 单独覆盖到 100000 / 200000（`0` 继承全局）。调大上限时同步调大渠道 `timeout_ms` 与 `review_queue_timeout_ms`；本地规则使用全局 `local_rules_max_scan_chars`（默认 500000，无固定上限，只是每作用域字符上限，不是另一个范围），不受大模型渠道上限影响，当前仍不做分片，见[后续改造路线](docs/features/future-roadmap.md)
 - **`record_snippet` 默认关** — 关闭时审计只留判定结果，不落用户送检文本
 - **相同内容去重** — 窗口内复用上次审核结果、不重复调渠道；并发相同内容合并为一次渠道调用（`dedup_enabled`，默认开）；缓存使用 LRU 淘汰，容量由 `dedup_max_entries` 控制（默认 100000）
-- **渠道冷却可配** — 全局默认 5xx/网络/超时/无效响应 30s、429/529 无 `Retry-After` 60s、401/403 300s；`Retry-After` 优先且受 `review_retry_after_max_sec`（默认 600s）上限约束；渠道 `cooldown_sec` 可覆盖该渠道三类冷却；冷却到期后只放行一个半开探测请求，成功恢复、失败重新冷却；503 `review_unavailable` 返回 `Retry-After`（最短剩余冷却或并发排队超时）
+- **渠道冷却可配** — 全局默认 5xx/网络/超时/无效响应 30s、429/529 无 `Retry-After` 60s、401/403 300s；`Retry-After` 优先且受 `review_retry_after_max_sec`（默认 600s）上限约束；渠道 `cooldown_sec` 为可空覆盖：`null` 继承全局、`0` 显式关闭默认冷却（仍尊重 `Retry-After`）、`>0` 覆盖该渠道三类冷却；冷却到期后只放行一个半开探测请求，成功恢复、失败重新冷却；503 `review_unavailable` 返回 `Retry-After`（最短剩余冷却或并发排队超时）
 - **多渠道密钥池与限流** — 同一渠道可配置多个 API Key（轮询使用，单个 Key 401/403/429 独立冷却并自动换下一个 Key）；渠道可配置 `rate_limit_rps` / `rate_limit_burst`，超出时直接故障切换，不阻塞请求
 - **multipart 字段上限可配** — `multipart_max_field_kb` 默认 2048 KiB，限制 multipart/form-data 中单个文本字段的提取长度；文件上传本身不送审，整个请求体仍受 `inspect_max_body_bytes`（默认 8 MiB，可配置）检查上限约束
 - **本地规则结构不再设产品上限** — 规则总数、关键词组/关键词数量与长度、正则条数与长度、排除词/路由数量、上下文窗口、`min_chars`/`min_matches`、排序值均不再硬编码限制；仅保留全局配置的资源护栏（`local_rule_max_bytes`、`local_rule_max_regex_instructions`、`local_rules_max_hits`、`local_rules_max_context_chars`、`local_rules_max_events`、`local_rules_max_scan_chars`、`local_rules_batch_max`），可在设置页「可配置限制」分组调整。

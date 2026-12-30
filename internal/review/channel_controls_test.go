@@ -159,7 +159,7 @@ func TestServiceHalfOpenProbeSingleRequest(t *testing.T) {
 	addChannel(t, store, config.ReviewChannel{
 		ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10,
 		BaseURL: c1.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
-		CooldownSec: 1,
+		CooldownSec: intPtr(1),
 	})
 	addChannel(t, store, config.ReviewChannel{
 		ID: "c2", Name: "C2", Provider: "typesafe", Enabled: true, Priority: 20,
@@ -227,7 +227,7 @@ func TestServiceHalfOpenProbeFailureReopensCooldown(t *testing.T) {
 	addChannel(t, store, config.ReviewChannel{
 		ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10,
 		BaseURL: c1.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
-		CooldownSec: 1,
+		CooldownSec: intPtr(1),
 	})
 	addChannel(t, store, config.ReviewChannel{
 		ID: "c2", Name: "C2", Provider: "typesafe", Enabled: true, Priority: 20,

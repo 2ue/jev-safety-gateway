@@ -782,7 +782,7 @@ X-Safety-Contract-Version: 1
 
 - 仅对 `retryable=true` 或 502/503 重试；使用指数退避 + 随机抖动（如 `base=500ms`，`cap=8s`）。
 - 429 与 503 优先遵循 `Retry-After`（秒）；若缺失则按退避。
-- 渠道冷却可通过全局 `review_cooldown_sec` / `review_cooldown_rate_limit_sec` / `review_cooldown_auth_sec`、渠道 `cooldown_sec` 与 `review_retry_after_max_sec` 调整；503 的 `Retry-After` 会随剩余冷却变化。
+- 渠道冷却可通过全局 `review_cooldown_sec` / `review_cooldown_rate_limit_sec` / `review_cooldown_auth_sec`、渠道 `cooldown_sec`（`null` 继承、`0` 显式关闭默认冷却、`>0` 覆盖三类冷却）与 `review_retry_after_max_sec` 调整；503 的 `Retry-After` 会随剩余冷却变化。
 - 流式请求（SSE）：请求审核在转发前完成，403/503 会在流开始前返回；一旦收到 200 并开始读取流，后续不再有网关拦截（`check_response=false` 默认）。若开启 `check_response=true`，网关会缓冲上游响应后再审核，可能延迟首字节并在拦截时返回 403（而非流式）。
 - 幂等性：重试前确认业务请求可安全重放；网关不提供幂等键，重复请求可能重复计费上游。
 

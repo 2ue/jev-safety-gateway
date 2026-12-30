@@ -8,6 +8,7 @@ import (
 const (
 	DefaultMaxStateChars         = 16000
 	MaxInputCharsLimit           = 200000
+	MaxReviewContextMessages     = 20
 	DefaultDedupMaxEntries       = 100000
 	MaxDedupMaxEntries           = 1000000
 	DefaultReviewCooldownSec     = 30
@@ -104,6 +105,11 @@ type Settings struct {
 
 	// MaxStateChars caps how much extracted text is sent for review (runes).
 	MaxStateChars int `json:"max_state_chars"`
+
+	// ReviewContextMessages is the optional recent-message window attached to
+	// model review (0 disables; max 20). Channel context_messages can override
+	// or disable it with a nullable value.
+	ReviewContextMessages int `json:"review_context_messages"`
 
 	// ReviewMaxConcurrency bounds concurrent LLM review calls (0 = unlimited).
 	ReviewMaxConcurrency int `json:"review_max_concurrency"`
@@ -260,6 +266,7 @@ func DefaultSettings() Settings {
 		DedupEnabled:                  true,
 		DedupWindowSec:                60,
 		DedupMaxEntries:               DefaultDedupMaxEntries,
+		ReviewContextMessages:         0,
 		ReviewCooldownSec:             DefaultReviewCooldownSec,
 		ReviewCooldownRateLimitSec:    DefaultReviewRateCooldownSec,
 		ReviewCooldownAuthSec:         DefaultReviewAuthCooldownSec,
@@ -327,11 +334,16 @@ type ReviewChannel struct {
 	SupportsImages      bool               `json:"supports_images"`
 	MaxInputChars       int                `json:"max_input_chars"`
 	InputOverflowPolicy string             `json:"input_overflow_policy"`
-	CooldownSec         int                `json:"cooldown_sec"`
-	RateLimitRPS        float64            `json:"rate_limit_rps"`
-	RateLimitBurst      int                `json:"rate_limit_burst"`
-	CreatedAt           time.Time          `json:"created_at,omitempty"`
-	UpdatedAt           time.Time          `json:"updated_at,omitempty"`
+	// CooldownSec is nullable: nil inherits the global cooldown settings,
+	// 0 explicitly disables default cooldowns, >0 overrides all three classes.
+	CooldownSec *int `json:"cooldown_sec"`
+	// ContextMessages is nullable: nil inherits review_context_messages,
+	// 0 explicitly disables the recent-message window, >0 overrides its size.
+	ContextMessages *int      `json:"context_messages"`
+	RateLimitRPS    float64   `json:"rate_limit_rps"`
+	RateLimitBurst  int       `json:"rate_limit_burst"`
+	CreatedAt       time.Time `json:"created_at,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at,omitempty"`
 
 	// API-only fields. They are never persisted.
 	APIKeysMasked             []string `json:"api_keys_masked,omitempty"`

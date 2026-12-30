@@ -304,6 +304,30 @@ func TestEvaluatePerRuleScopesIncludingLatestTurn(t *testing.T) {
 	}
 }
 
+func TestEvaluateDedupesIdenticalScopeTexts(t *testing.T) {
+	r := kwRule("r-dup", "risky", []string{"duplicate phrase"})
+	r.Scopes = []string{"current_user", "latest_turn"}
+	e := NewEngine([]config.LocalRule{r})
+	hits := e.Evaluate(map[review.Scope]string{
+		review.ScopeCurrentUser: "duplicate phrase",
+		review.ScopeLatestTurn:  "duplicate phrase",
+	}, "/v1/chat/completions")
+	if len(hits) != 1 {
+		t.Fatalf("identical scope texts produced %d hits, want 1: %+v", len(hits), hits)
+	}
+	if hits[0].Scope != review.ScopeCurrentUser {
+		t.Errorf("hit scope = %q, want first selected scope", hits[0].Scope)
+	}
+
+	hits = e.Evaluate(map[review.Scope]string{
+		review.ScopeCurrentUser: "duplicate phrase one",
+		review.ScopeLatestTurn:  "duplicate phrase two",
+	}, "/v1/chat/completions")
+	if len(hits) != 2 {
+		t.Fatalf("distinct scope texts produced %d hits, want 2: %+v", len(hits), hits)
+	}
+}
+
 func TestEvaluateRegexAndRoutesAndScopes(t *testing.T) {
 	r := config.LocalRule{
 		ID: "r1", Name: "thinking", Enabled: true, RiskLevel: "suspicious", MatchType: "regex",

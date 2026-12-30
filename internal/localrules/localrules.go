@@ -319,11 +319,16 @@ func (e *Engine) EvaluateWithOptions(texts map[review.Scope]string, path string,
 		if !routeMatches(r.routes, path) {
 			continue
 		}
+		seenText := map[string]bool{}
 		for _, sc := range r.scopes {
 			c := scopeFor(sc)
 			if c.text == "" || c.runes < r.minChars {
 				continue
 			}
+			if seenText[c.text] {
+				continue
+			}
+			seenText[c.text] = true
 			var mask []bool
 			if r.ignoreQuoted {
 				if !c.maskReady {

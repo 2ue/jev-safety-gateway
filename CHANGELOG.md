@@ -36,6 +36,8 @@
 
 ### 改进与修复
 
+- 渠道覆盖语义与 0 值区分：`cooldown_sec` 改为可空字段（`null`/省略继承全局、`0` 显式关闭默认冷却且仍尊重 `Retry-After`、`>0` 覆盖三类冷却）；新增全局 `review_context_messages`（0 关闭，1–20）与渠道 `context_messages`（可空：`null` 继承、`0` 关闭、`1–20` 覆盖），为模型审核附带最近 N 条 user/assistant/tool 历史消息（时间顺序、角色标签、字符预算内最新优先、与已选范围去重）；旧库自动重建 `review_channels.cooldown_sec` 可空列并把历史 `0` 迁移为 `NULL`。
+- 组装优化：模型审核对文本完全相同的重叠范围去重（优先保留 `latest_turn`）；`user_history`/`tool_results` 超限时保留最新尾部而非旧前缀；本地规则对同一规则重复范围文本只扫描一次；最近上下文消息提取同样剥离 `<system-reminder>` 并按 `expand_base64` 展开，启用窗口时去重缓存 key 纳入完整对话消息哈希。
 - 统一审查范围概念与交互：所有位置（全局默认、渠道、独立审核 API 请求、本地规则、规则试测）统一使用同一套 5 个范围定义（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`）与统一的多选组件，但各自独立配置——恢复本地规则每条规则独立的 `scopes` 字段（默认与模型审核一致为 `["latest_turn"]`，有效值至少 1 个且不可重复），表单/列表/批量新增/批量编辑/试测均支持选择；本地规则按各规则自身 `scopes` 扫描原始文本，独立于全局 `review_scopes`、渠道 `scopes` 与审核 API 请求 `scopes`；`local_rules_max_scan_chars` 保留为全局每作用域字符上限并在界面/文档中明确它不是另一个范围。
 - 设置页允许 `upstream_base_url` 留空，便于仅启用独立审核 API；`GET /api/version` 新增 `moderation_addr`（实际绑定的审核 API 地址）与 `moderation_error`（最近一次监听错误）；Dockerfile/compose、systemd 与 `.env.example` 改为说明审核 API 在控制台配置并热生效，compose 保留 `127.0.0.1:8082:8082` 端口映射但不再需要审核相关环境变量（默认关闭）。
 - 本地规则与渠道配置移除 `action` 语义：本地规则使用独立的 `enabled` 开关与 `risk_level`（`suspicious` / `risky`，默认 `suspicious`），渠道只输出风险观测；旧库迁移将 `local_rules.action='block'` 转为 `risk_level='risky'`、`action='observe'` 转为 `risk_level='suspicious'`、`action='off'` 转为 `enabled=0` 且 `risk_level='suspicious'`；旧 `qwen_actions` 值 `allow/observe/block` 在适配器中兼容映射为 `none/suspicious/risky`。控制台表格/表单/批量新增/批量编辑/批量操作、导入导出、模板（默认 `enabled=false`、`risk_level=suspicious`）及 API 文档同步调整。

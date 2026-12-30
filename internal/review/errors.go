@@ -97,8 +97,8 @@ func ErrorCooldownWithConfig(err error, set config.Settings, ch config.ReviewCha
 	general := time.Duration(set.ReviewCooldownSec) * time.Second
 	rate := time.Duration(set.ReviewCooldownRateLimitSec) * time.Second
 	auth := time.Duration(set.ReviewCooldownAuthSec) * time.Second
-	if ch.CooldownSec > 0 {
-		override := time.Duration(ch.CooldownSec) * time.Second
+	if ch.CooldownSec != nil {
+		override := time.Duration(*ch.CooldownSec) * time.Second
 		general, rate, auth = override, override, override
 	}
 	maxRetry := time.Duration(set.ReviewRetryAfterMaxSec) * time.Second

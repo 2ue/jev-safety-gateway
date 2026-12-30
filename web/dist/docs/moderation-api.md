@@ -86,6 +86,7 @@ docker run -d --name safety-gateway \
 | `fail_open` | 渠道全部不可用时是否放行；`true` 返回 `decision=allow` + `risk_level=unavailable`，`false` 返回 `decision=error` |
 | `expand_base64` | 送检前是否展开 base64 段 |
 | `max_state_chars` / 渠道 `max_input_chars` / `input_overflow_policy` | 送审文本长度上限与超限策略 |
+| `review_context_messages` / 渠道 `context_messages` | 模型最近上下文窗口（0 关闭，1–20；渠道 `null` 继承、`0` 关闭、`1–20` 覆盖）；原始请求体模式会跳过与已选范围重复的内容后，从对话消息中附带最近 N 条 user/assistant/tool 消息，纯文本模式无对话消息故不生效 |
 | `inspect_max_body_bytes` | 审核 API 请求体上限；超出返回 413 |
 | `record_snippet` | 是否把送检摘要写入审计 |
 | `dedup_enabled` / `dedup_window_sec` | 相同送审内容的模型观测复用窗口 |
@@ -188,7 +189,7 @@ X-API-Key: <moderation-api-key>
 #### 输入处理语义
 
 - **纯文本模式**：文本会按与代理模式相同的规则净化（剥离客户端注入的 `<system-reminder>` 等上下文；`expand_base64=true` 时展开 base64 段）；模型渠道只检查本次生效的 `scopes`（请求 `scopes` 或全局 `review_scopes`，默认 `latest_turn`）；本地规则则按各自规则自身的 `scopes` 匹配。
-- **原始请求体模式**：使用与反向代理完全相同的 `extract.ExtractScopesWithOptions` 提取文本与图片；`path` 决定 OpenAI / Anthropic / Gemini / Responses / 通用 JSON 的提取方式，`scopes` 决定模型送审范围，`image_review_mode` 决定图片处理方式。
+- **原始请求体模式**：使用与反向代理完全相同的 `extract.ExtractScopesWithOptions` 提取文本、结构化对话消息与图片；`path` 决定 OpenAI / Anthropic / Gemini / Responses / 通用 JSON 的提取方式，`scopes` 决定模型送审范围，`image_review_mode` 决定图片处理方式；启用 `review_context_messages` 或渠道 `context_messages` 时，模型送审会附带 `[recent_context]` 块（与已选范围重复的内容自动去重）。
 - **本地规则**：每条规则按自身 `scopes` 字段（默认 `["latest_turn"]`，同样使用统一的 5 个范围定义）从提取结果中匹配原始文本，独立于本次模型送审的 `scopes`（与代理模式一致）；规则 `routes` 配置仍然生效，`path` 会参与路由前缀匹配。
 - **策略层**：检测结果统一交给 `review.Aggregate`，与代理模式输出完全一致的 `decision` 与 `risk_level`。
 

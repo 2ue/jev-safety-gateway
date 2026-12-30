@@ -1000,12 +1000,30 @@ func (s *Service) callCandidate(ctx context.Context, req ReviewRequest, cand can
 	if len(scopes) == 0 {
 		scopes = req.Scopes
 	}
+	inputClamped := false
 	if strings.TrimSpace(req.Text) != "" && len(req.ScopeTexts) > 0 && len(scopes) > 0 {
-		assembleLimit := limit
-		if assembleLimit > 0 {
-			assembleLimit++
+		contextMessages := set.ReviewContextMessages
+		if cand.ch.ContextMessages != nil {
+			contextMessages = *cand.ch.ContextMessages
 		}
-		callReq.Text = assembleScopeTexts(req.ScopeTexts, scopes, assembleLimit)
+		var overflow bool
+		callReq.Text, overflow = AssembleReviewTextDetailed(req.ScopeTexts, scopes, req.Messages, contextMessages, limit)
+		if overflow {
+			if cfg.InputOverflowPolicy == "reject" {
+				a := newAttempt()
+				a.Status, a.ErrorCode = "input_too_long", ErrCodeInputTooLong
+				return ModelResult{}, []ChannelAttempt{a}, false
+			}
+			inputClamped = true
+		}
+	} else if limit > 0 && runeLen(callReq.Text) > limit {
+		if cfg.InputOverflowPolicy == "reject" {
+			a := newAttempt()
+			a.Status, a.ErrorCode = "input_too_long", ErrCodeInputTooLong
+			return ModelResult{}, []ChannelAttempt{a}, false
+		}
+		callReq.Text = clampRunes(callReq.Text, limit)
+		inputClamped = true
 	}
 	skippedImages := 0
 	if len(images) > 0 {
@@ -1014,16 +1032,6 @@ func (s *Service) callCandidate(ctx context.Context, req ReviewRequest, cand can
 		} else {
 			skippedImages = len(images)
 		}
-	}
-	inputClamped := false
-	if limit > 0 && runeLen(callReq.Text) > limit {
-		if cfg.InputOverflowPolicy == "reject" {
-			a := newAttempt()
-			a.Status, a.ErrorCode = "input_too_long", ErrCodeInputTooLong
-			return ModelResult{}, []ChannelAttempt{a}, false
-		}
-		callReq.Text = clampRunes(callReq.Text, limit)
-		inputClamped = true
 	}
 	if strings.TrimSpace(callReq.Text) == "" && len(callReq.Images) == 0 {
 		a := newAttempt()
@@ -1464,15 +1472,44 @@ func (s *Service) cacheKey(set config.Settings, req ReviewRequest, chs []config.
 	for _, sc := range req.Scopes {
 		scopes = append(scopes, string(sc))
 	}
-	return verdictcache.Key(
-		"review-v1",
+	parts := []string{
+		"review-v2",
 		req.Text,
 		scopeTextsKey(req.ScopeTexts),
 		string(req.ImageMode),
 		strings.Join(scopes, ","),
 		fmt.Sprintf("%d", set.MaxStateChars),
+		fmt.Sprintf("%d", set.ReviewContextMessages),
 		channelConfigHash(chs),
-	)
+	}
+	if contextWindowActive(set, chs) {
+		parts = append(parts, conversationMessagesKey(req.Messages))
+	}
+	return verdictcache.Key(parts...)
+}
+
+func contextWindowActive(set config.Settings, chs []config.ReviewChannel) bool {
+	if set.ReviewContextMessages > 0 {
+		return true
+	}
+	for _, ch := range chs {
+		if ch.Enabled && ch.ContextMessages != nil && *ch.ContextMessages > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func conversationMessagesKey(msgs []ConversationMessage) string {
+	if len(msgs) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for _, m := range msgs {
+		fmt.Fprintf(h, "%d:%s|%d:", len(m.Role), m.Role, len(m.Text))
+		h.Write([]byte(m.Text))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func scopeTextsKey(texts map[Scope]string) string {
@@ -1495,22 +1532,6 @@ func scopeTextsKey(texts map[Scope]string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func assembleScopeTexts(texts map[Scope]string, scopes []Scope, maxChars int) string {
-	if maxChars <= 0 {
-		maxChars = 16000
-	}
-	parts := make([]string, 0, len(scopes))
-	for _, sc := range scopes {
-		t := strings.TrimSpace(texts[sc])
-		if t == "" {
-			continue
-		}
-		t = clampRunes(t, maxChars)
-		parts = append(parts, "["+string(sc)+"]\n"+t)
-	}
-	return clampRunes(strings.Join(parts, "\n\n"), maxChars)
-}
-
 func channelConfigHash(chs []config.ReviewChannel) string {
 	type hashChannel struct {
 		ID                  string             `json:"id"`
@@ -1527,6 +1548,7 @@ func channelConfigHash(chs []config.ReviewChannel) string {
 		SupportsImages      bool               `json:"supports_images"`
 		MaxInputChars       int                `json:"max_input_chars"`
 		InputOverflowPolicy string             `json:"input_overflow_policy"`
+		ContextMessages     *int               `json:"context_messages"`
 		Priority            int                `json:"priority"`
 		Weight              int                `json:"weight"`
 	}
@@ -1542,7 +1564,8 @@ func channelConfigHash(chs []config.ReviewChannel) string {
 			CategoryThresholds: ch.CategoryThresholds, QwenActions: ch.QwenActions,
 			Scopes: ch.Scopes, SupportsImages: ch.SupportsImages,
 			MaxInputChars: ch.MaxInputChars, InputOverflowPolicy: ch.InputOverflowPolicy,
-			Priority: ch.Priority, Weight: ch.Weight,
+			ContextMessages: ch.ContextMessages,
+			Priority:        ch.Priority, Weight: ch.Weight,
 		})
 	}
 	b, err := json.Marshal(list)

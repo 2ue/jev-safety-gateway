@@ -78,6 +78,7 @@ type ReviewRequest struct {
 	Model      string
 	Text       string
 	ScopeTexts map[Scope]string
+	Messages   []ConversationMessage
 	Images     []ImageRef
 	Scopes     []Scope
 	ImageMode  ImageMode

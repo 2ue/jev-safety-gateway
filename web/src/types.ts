@@ -37,6 +37,7 @@ export interface Settings {
   reject_oversize_body: boolean
   expand_base64: boolean
   max_state_chars: number
+  review_context_messages: number
   review_max_concurrency: number
   review_queue_timeout_ms: number
   inspect_max_concurrency: number
@@ -140,7 +141,8 @@ export interface ReviewChannel {
   supports_images: boolean
   max_input_chars: number
   input_overflow_policy: 'clamp' | 'reject'
-  cooldown_sec: number
+  cooldown_sec: number | null
+  context_messages: number | null
   rate_limit_rps: number
   rate_limit_burst: number
   api_key_configured?: boolean

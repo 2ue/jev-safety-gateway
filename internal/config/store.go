@@ -110,7 +110,8 @@ func (s *Store) migrate() error {
 			supports_images       INTEGER NOT NULL DEFAULT 0,
 			max_input_chars       INTEGER NOT NULL DEFAULT 0,
 			input_overflow_policy TEXT NOT NULL DEFAULT 'clamp',
-			cooldown_sec          INTEGER NOT NULL DEFAULT 0,
+			cooldown_sec          INTEGER,
+			context_messages      INTEGER,
 			rate_limit_rps        REAL NOT NULL DEFAULT 0,
 			rate_limit_burst      INTEGER NOT NULL DEFAULT 0,
 			created_at            INTEGER NOT NULL,
@@ -200,7 +201,8 @@ func (s *Store) migrate() error {
 		{"logs", "risk_level", `ALTER TABLE logs ADD COLUMN risk_level TEXT NOT NULL DEFAULT ''`},
 		{"logs", "categories", `ALTER TABLE logs ADD COLUMN categories TEXT NOT NULL DEFAULT ''`},
 		{"logs", "detail", `ALTER TABLE logs ADD COLUMN detail TEXT NOT NULL DEFAULT ''`},
-		{"review_channels", "cooldown_sec", `ALTER TABLE review_channels ADD COLUMN cooldown_sec INTEGER NOT NULL DEFAULT 0`},
+		{"review_channels", "cooldown_sec", `ALTER TABLE review_channels ADD COLUMN cooldown_sec INTEGER`},
+		{"review_channels", "context_messages", `ALTER TABLE review_channels ADD COLUMN context_messages INTEGER`},
 		{"review_channels", "api_keys", `ALTER TABLE review_channels ADD COLUMN api_keys TEXT NOT NULL DEFAULT '[]'`},
 		{"review_channels", "rate_limit_rps", `ALTER TABLE review_channels ADD COLUMN rate_limit_rps REAL NOT NULL DEFAULT 0`},
 		{"review_channels", "rate_limit_burst", `ALTER TABLE review_channels ADD COLUMN rate_limit_burst INTEGER NOT NULL DEFAULT 0`},
@@ -218,6 +220,9 @@ func (s *Store) migrate() error {
 		if _, err := s.db.Exec(c.ddl); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)
 		}
+	}
+	if err := s.migrateReviewChannelsNullable(); err != nil {
+		return fmt.Errorf("migrate review_channels: %w", err)
 	}
 	hasAction, err := s.hasColumn("local_rules", "action")
 	if err != nil {
@@ -243,6 +248,94 @@ func (s *Store) migrate() error {
 		_ = s.setSetting("schema_version", "1")
 	}
 	return nil
+}
+
+// migrateReviewChannelsNullable converts the legacy NOT NULL cooldown_sec
+// column into the nullable override representation: legacy 0 meant inherit
+// and becomes NULL, while >0 remains an explicit override.
+func (s *Store) migrateReviewChannelsNullable() error {
+	notNull, err := s.columnNotNull("review_channels", "cooldown_sec")
+	if err != nil {
+		return err
+	}
+	if !notNull {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`ALTER TABLE review_channels RENAME TO review_channels_legacy`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE TABLE review_channels (
+		id                    TEXT PRIMARY KEY,
+		name                  TEXT NOT NULL,
+		provider              TEXT NOT NULL,
+		enabled               INTEGER NOT NULL DEFAULT 1,
+		priority              INTEGER NOT NULL DEFAULT 100,
+		weight                INTEGER NOT NULL DEFAULT 1,
+		max_concurrency       INTEGER NOT NULL DEFAULT 0,
+		timeout_ms            INTEGER NOT NULL DEFAULT 5000,
+		base_url              TEXT NOT NULL DEFAULT '',
+		model                 TEXT NOT NULL DEFAULT '',
+		api_keys              TEXT NOT NULL DEFAULT '[]',
+		access_key_id         TEXT NOT NULL DEFAULT '',
+		access_key_secret     TEXT NOT NULL DEFAULT '',
+		region                TEXT NOT NULL DEFAULT '',
+		instruction           TEXT NOT NULL DEFAULT '',
+		block_threshold       REAL NOT NULL DEFAULT 0.5,
+		suspicious_threshold  REAL NOT NULL DEFAULT 0,
+		block_if_below        INTEGER NOT NULL DEFAULT 1,
+		category_thresholds   TEXT NOT NULL DEFAULT '{}',
+		qwen_actions          TEXT NOT NULL DEFAULT '',
+		scopes                TEXT NOT NULL DEFAULT '[]',
+		supports_images       INTEGER NOT NULL DEFAULT 0,
+		max_input_chars       INTEGER NOT NULL DEFAULT 0,
+		input_overflow_policy TEXT NOT NULL DEFAULT 'clamp',
+		cooldown_sec          INTEGER,
+		context_messages      INTEGER,
+		rate_limit_rps        REAL NOT NULL DEFAULT 0,
+		rate_limit_burst      INTEGER NOT NULL DEFAULT 0,
+		created_at            INTEGER NOT NULL,
+		updated_at            INTEGER NOT NULL
+	)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO review_channels (
+		id,name,provider,enabled,priority,weight,max_concurrency,timeout_ms,base_url,model,api_keys,
+		access_key_id,access_key_secret,region,instruction,block_threshold,suspicious_threshold,block_if_below,
+		category_thresholds,qwen_actions,scopes,supports_images,max_input_chars,input_overflow_policy,
+		cooldown_sec,context_messages,rate_limit_rps,rate_limit_burst,created_at,updated_at)
+		SELECT id,name,provider,enabled,priority,weight,max_concurrency,timeout_ms,base_url,model,api_keys,
+		access_key_id,access_key_secret,region,instruction,block_threshold,suspicious_threshold,block_if_below,
+		category_thresholds,qwen_actions,scopes,supports_images,max_input_chars,input_overflow_policy,
+		CASE WHEN cooldown_sec IS NULL OR cooldown_sec = 0 THEN NULL ELSE cooldown_sec END,
+		context_messages,rate_limit_rps,rate_limit_burst,created_at,updated_at
+		FROM review_channels_legacy`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP TABLE review_channels_legacy`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) columnNotNull(table, column string) (bool, error) {
+	rows, err := s.db.Query(`SELECT "notnull" FROM pragma_table_info(?) WHERE name=?`, table, column)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return false, rows.Err()
+	}
+	var notNull int
+	if err := rows.Scan(&notNull); err != nil {
+		return false, err
+	}
+	return notNull == 1, rows.Err()
 }
 
 func (s *Store) hasColumn(table, column string) (bool, error) {
@@ -522,6 +615,9 @@ func normalizeSettings(set *Settings) {
 func validateSettings(set Settings) error {
 	if set.MaxStateChars < 1 || set.MaxStateChars > MaxInputCharsLimit {
 		return fmt.Errorf("max_state_chars must be between 1 and %d", MaxInputCharsLimit)
+	}
+	if set.ReviewContextMessages < 0 || set.ReviewContextMessages > MaxReviewContextMessages {
+		return fmt.Errorf("review_context_messages must be between 0 and %d", MaxReviewContextMessages)
 	}
 	if set.DedupMaxEntries < 100 || set.DedupMaxEntries > MaxDedupMaxEntries {
 		return fmt.Errorf("dedup_max_entries must be between 100 and %d", MaxDedupMaxEntries)

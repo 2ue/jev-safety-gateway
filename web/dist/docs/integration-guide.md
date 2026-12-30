@@ -272,12 +272,14 @@ curl -sS -X POST http://127.0.0.1:8081/api/review-channels \
     "rate_limit_rps": 10,
     "rate_limit_burst": 20,
     "input_overflow_policy": "clamp",
-    "cooldown_sec": 45
+    "cooldown_sec": 45,
+    "context_messages": 3
   }'
 ```
 
 - `max_input_chars` 为 `0` 时继承全局 `max_state_chars`（默认 16000）；`>0` 时单独覆盖，最大 `200000`（例如另一渠道配置 `200000`）。
-- `cooldown_sec` 为 `0` 时继承全局冷却；`>0`（0–86400）覆盖该渠道常规/限流/鉴权冷却，`Retry-After` 仍优先且受 `review_retry_after_max_sec` 上限约束。
+- `cooldown_sec` 为可空覆盖：`null`/省略继承全局冷却；`0` 显式关闭该渠道默认冷却（`Retry-After` 仍优先）；`>0`（1–86400）覆盖该渠道常规/限流/鉴权冷却；`Retry-After` 受 `review_retry_after_max_sec` 上限约束。
+- `context_messages` 为可空覆盖：`null`/省略继承全局 `review_context_messages`；`0` 显式关闭该渠道最近上下文窗口；`1–20` 覆盖附带的历史消息条数（仅影响模型送审，不影响本地规则）。
 - `rate_limit_rps`（0–10000，0 不限）与 `rate_limit_burst`（0–100000，0 自动取 RPS 向上取整）是渠道级令牌桶；超出预算时本次请求直接标记 `rate_limited` 并切换其他渠道，不排队等待。
 - `new_api_keys` 用于新增/替换 API Key（每项一个 Key，最多 `review_channel_max_api_keys` 个，默认 20）；更新时用 `remove_api_keys`（已有 Key 的下标数组）移除指定 Key，`clear_api_keys: true` 清空全部。列表只返回 `api_keys_masked` 与 `api_key_configured`。
 - 长输入整段一次提交，请同步调大 `timeout_ms` 与全局 `review_queue_timeout_ms`；当前不自动分片，分片计划见 [后续改造路线](../features/future-roadmap.md)。
@@ -491,7 +493,8 @@ X-Safety-Contract-Version: 1
 | `supports_images` | bool | 按 provider/model | 是否支持图片输入 |
 | `max_input_chars` | int | 0（继承全局 `max_state_chars`） | 渠道送审文本上限，0–200000；`0` 继承全局，`>0` 单独覆盖（如 100000 / 200000） |
 | `input_overflow_policy` | string | `clamp` | `clamp`（截断并在审计尝试标记 `input_clamped`）/ `reject`（跳过该渠道继续尝试其他渠道；全部渠道超限返回 413 `input_too_long`） |
-| `cooldown_sec` | int | 0（继承全局） | 渠道冷却覆盖，0–86400；`0` 继承全局，`>0` 覆盖该渠道常规/限流/鉴权冷却；`Retry-After` 仍优先且受 `review_retry_after_max_sec` 上限约束 |
+| `cooldown_sec` | int? | `null`（继承全局） | 可空：`null`/省略继承全局；`0` 显式关闭该渠道默认冷却（`Retry-After` 仍优先）；`1–86400` 覆盖该渠道常规/限流/鉴权冷却；`Retry-After` 受 `review_retry_after_max_sec` 上限约束 |
+| `context_messages` | int? | `null`（继承全局） | 可空：`null`/省略继承全局 `review_context_messages`；`0` 关闭该渠道最近上下文窗口；`1–20` 覆盖附带历史消息条数（仅影响模型送审） |
 | `rate_limit_rps` | float | 0（不限） | 渠道每秒请求上限，0–10000；超出时本次请求直接切换其他渠道，不排队等待 |
 | `rate_limit_burst` | int | 0（自动） | 突发令牌上限，0–100000；0 自动取 `ceil(rate_limit_rps)`（至少 1）；>0 时必须同时设置 `rate_limit_rps > 0` |
 
@@ -548,7 +551,7 @@ X-Safety-Contract-Version: 1
 - 渠道内 Key 轮询：同一渠道多个 Key 按顺序轮询；某 Key 返回 401/403/429 时只冷却该 Key（冷却时间沿用 `review_cooldown_*` / `Retry-After` / 渠道 `cooldown_sec`）并在本次请求内换下一个可用 Key；同渠道 Key 全部冷却时跳过该渠道（`key_cooldown`）。
 - 故障切换：超时/网络/5xx/429/401/403/无效响应 → 冷却并尝试下一渠道；400/413/422/输入不支持/输入超长/本地限流 `rate_limited` → 不冷却，继续下一渠道。
 - 全部失败 → `unavailable`；`fail_open=true` 放行并带 `X-Safety-Risk: unavailable`，`false` 返回 503 `review_unavailable`。
-- 冷却与半开：429/529 优先 `Retry-After`（上限 `review_retry_after_max_sec`，默认 600s；无 `Retry-After` 时 60s）；401/403 300s；5xx/网络/超时/无效响应 30s。上述默认值由 `review_cooldown_sec` / `review_cooldown_rate_limit_sec` / `review_cooldown_auth_sec` 配置；渠道 `cooldown_sec>0` 可整体覆盖。冷却到期后进入半开状态，只放行一个探测请求：成功则关闭熔断恢复正常，失败则重新进入冷却；探测期间其他请求记录 `half_open` 并切换渠道。
+- 冷却与半开：429/529 优先 `Retry-After`（上限 `review_retry_after_max_sec`，默认 600s；无 `Retry-After` 时 60s）；401/403 300s；5xx/网络/超时/无效响应 30s。上述默认值由 `review_cooldown_sec` / `review_cooldown_rate_limit_sec` / `review_cooldown_auth_sec` 配置；渠道 `cooldown_sec` 可空覆盖：`null` 继承、`0` 显式关闭默认冷却（仍尊重 `Retry-After`）、`>0` 整体覆盖三类冷却。冷却到期后进入半开状态，只放行一个探测请求：成功则关闭熔断恢复正常，失败则重新进入冷却；探测期间其他请求记录 `half_open` 并切换渠道。
 - 503 `review_unavailable` 返回 `Retry-After`：取本次尝试渠道的最短剩余冷却（至少 1s）；无冷却但存在 `concurrency_full` 时取 `ceil(review_queue_timeout_ms/1000)`；检查容量忙固定 `Retry-After: 1`。
 - 并发：渠道 `max_concurrency` + 全局 `review_max_concurrency`（默认 64）+ `review_queue_timeout_ms`（默认 2000）。
 
@@ -571,6 +574,7 @@ X-Safety-Contract-Version: 1
 | `expose_review_details` | `false` | 错误响应是否附带 `categories`（最多 16 个） |
 | `block_message` | 默认提示语 | 内容拦截的 `error.message` |
 | `max_state_chars` | `16000` | 全局默认送检文本上限（rune 计，1–200000）；渠道 `max_input_chars=0` 时继承 |
+| `review_context_messages` | `0` | 模型审核最近上下文窗口（0 关闭，1–20）：跳过与已选 scopes 重复的内容后，附带最近 N 条 user/assistant/tool 历史消息（默认 `latest_turn` 时即当前消息之前 N 条），按时间顺序加角色标签，字符预算内最新优先保留；不影响本地规则 |
 | `multipart_max_field_kb` | `2048` | multipart/form-data 单个文本字段提取上限（KiB，64–8192）；文件上传本身不送审，整个请求体仍受 `inspect_max_body_bytes`（默认 8 MiB，可配置）检查上限 |
 | `local_rules_max_scan_chars` | `500000` | 本地规则每个作用域最多扫描字符数（rune 计，≥1，默认 500000，无固定上限），独立于大模型渠道上限 |
 | `extract_max_chars` | `1000000` | 提取阶段每个作用域字符上限（≥1）；超出部分不送审也不参与本地规则 |
@@ -614,8 +618,10 @@ X-Safety-Contract-Version: 1
 - 所有位置统一使用上面同一套 5 个范围定义与合法值，但**各自独立配置**：全局 `review_scopes` 是模型审核默认范围；渠道 `scopes` 非空时覆盖该渠道的全局默认（留空继承）；独立审核 API 请求 `scopes` 覆盖本次模型送审范围（缺省用全局 `review_scopes`）；本地规则每条规则通过自己的 `scopes` 字段选择要扫描的范围（至少 1 个，同样支持全部 5 个，缺省归一化为 `["latest_turn"]`）；控制台试测也有独立 `scopes` 选择。
 - 全局 `review_scopes` 默认 `["latest_turn"]`；渠道覆盖示例：某渠道只看 `["current_user"]`，另一渠道看 `["system","user_history","current_user","tool_results"]`。
 - 本地规则按每条规则自己的 `scopes` 扫描对应范围的**原始文本**（不剥离 `<system-reminder>`），与本次模型送审的 `scopes` 互不绑定；因此规则选择 `system` 时即使本次模型只送 `latest_turn`，规则仍会扫描 system 文本。
-- 提取阶段每个作用域最多保留 `extract_max_chars` 字符（默认 1,000,000，可配置）；组装时按 `review_scopes` 顺序拼接，每个作用域前加 `[scope]\n` 标签，分隔符 `\n\n`。
-- 组装后的总长度按渠道有效上限（渠道 `max_input_chars`，`0` 时用全局 `max_state_chars`，默认 16000，上限 200000）检测：`clamp` 截断并标记 `input_clamped`；`reject` 跳过该渠道；全部渠道超限返回 413 `input_too_long`。
+- 提取阶段每个作用域最多保留 `extract_max_chars` 字符（默认 1,000,000，可配置）；组装时按 `review_scopes` 顺序拼接，每个作用域前加 `[scope]\n` 标签，分隔符 `\n\n`；完全相同文本的重复作用域只保留优先级最高的一个（`latest_turn` > `current_user` > `tool_results` > `user_history` > `system`），避免 `current_user` 与 `latest_turn` 等重叠范围重复送审。
+- 组装后的总长度按渠道有效上限（渠道 `max_input_chars`，`0` 时用全局 `max_state_chars`，默认 16000，上限 200000）做预算分配：优先保留 `latest_turn`/`current_user` 等高优先级范围，`user_history` 与 `tool_results` 超限时保留最新尾部而非旧前缀；任何截断/溢出在 `clamp` 时标记 `input_clamped`，`reject` 跳过该渠道；全部渠道超限返回 413 `input_too_long`。
+- 可选最近上下文窗口：`review_context_messages`（全局 0 关闭，1–20）或渠道 `context_messages`（`null` 继承、`0` 关闭、`1–20` 覆盖）启用时，在所选 scopes 之外附加 `[recent_context]` 块：跳过与已选范围重复的内容后，取最近 N 条 user/assistant/tool 消息（默认 `latest_turn` 下即当前消息之前 N 条），按时间顺序、带角色标签；预算先给所选 scopes，剩余预算按最新优先保留上下文；消息提取同样剥离 `<system-reminder>` 并按 `expand_base64` 展开；窗口启用时去重缓存 key 包含完整对话消息哈希。
+- 本地规则按各自 `scopes` 扫描原始文本；同一规则选择多个文本完全相同的范围只扫描一次，避免重复命中。
 - 仅当请求带文本时按渠道作用域重新组装；`separate` 图片送审 pass 不携带文本。
 - 本地规则每个范围（按规则自己的 `scopes` 逐项）扫描字符上限由全局 `local_rules_max_scan_chars` 控制（默认 500000，≥1，无固定上限，可热更新）；它只是字符上限，不是另一个范围，也不影响渠道 `max_input_chars` / `max_state_chars`；当前不做分片，长文本规则扫描见[后续改造路线](../features/future-roadmap.md)。
 - 若所选作用域均无文本且无图片 → 跳过 LLM 审核（`skip`），不视为不可用。

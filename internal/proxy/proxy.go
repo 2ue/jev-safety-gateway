@@ -386,7 +386,7 @@ func (h *Handler) evaluateExtracted(ctx context.Context, path string, scopes []r
 	if kind == "" {
 		kind = "generic"
 	}
-	stateText := extract.AssembleText(ext.Texts, scopes, set.MaxStateChars)
+	stateText := review.AssembleReviewText(ext.Texts, scopes, ext.Messages, set.ReviewContextMessages, set.MaxStateChars)
 	scopeChars := map[string]int{}
 	for _, sc := range scopes {
 		if t := ext.Texts[sc]; t != "" {
@@ -443,8 +443,8 @@ func (h *Handler) evaluateExtracted(ctx context.Context, path string, scopes []r
 	if set.LLMReviewEnabled {
 		req := review.ReviewRequest{
 			RequestID: traceID, Path: path, Model: model, Text: stateText,
-			ScopeTexts: ext.Texts,
-			Images:     ext.Images, Scopes: scopes, ImageMode: review.ImageMode(set.ImageReviewMode),
+			ScopeTexts: ext.Texts, Messages: ext.Messages,
+			Images: ext.Images, Scopes: scopes, ImageMode: review.ImageMode(set.ImageReviewMode),
 		}
 		modelRes = h.reviewer.Review(ctx, req)
 	}

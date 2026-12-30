@@ -771,7 +771,8 @@ type ImageSummary struct {
 | `supports_images` | bool | 按 provider/model | 是否支持图片输入；覆盖 provider 默认能力 |
 | `max_input_chars` | int | 0（继承全局 `max_state_chars`） | 渠道送审文本上限，范围 0–200000；`0` 继承全局，`>0` 单独覆盖该渠道（如 100000 / 200000 长文本渠道） |
 | `input_overflow_policy` | string | `clamp` | `clamp`（截断并标记 `input_clamped`）/ `reject`（跳过该渠道继续尝试其他渠道；全部渠道超限返回 413 `input_too_long`） |
-| `cooldown_sec` | int | 0（继承全局） | 渠道冷却覆盖，范围 0–86400；`0` 继承全局，`>0` 同时覆盖该渠道常规/限流/鉴权冷却；`Retry-After` 仍优先且受 `review_retry_after_max_sec` 上限约束 |
+| `cooldown_sec` | int? | `null`（继承全局） | 渠道冷却覆盖，可空：`null`/省略继承全局，`0` 显式关闭该渠道默认冷却（`Retry-After` 仍优先），`>0`（1–86400）同时覆盖该渠道常规/限流/鉴权冷却；`Retry-After` 仍优先且受 `review_retry_after_max_sec` 上限约束 |
+| `context_messages` | int? | `null`（继承全局） | 模型最近上下文窗口覆盖，可空：`null`/省略继承全局 `review_context_messages`，`0` 显式关闭该渠道窗口，`1–20` 覆盖附带的历史消息条数（仅影响模型送审，不影响本地规则） |
 | `rate_limit_rps` | float | 0（不限） | 渠道级令牌桶每秒请求上限，0–10000；超出时本次请求直接切换其他渠道，不排队等待 |
 | `rate_limit_burst` | int | 0（自动） | 突发令牌上限，0–100000；0 自动取 `ceil(rate_limit_rps)`（至少 1）；>0 时必须同时设置 `rate_limit_rps > 0` |
 
@@ -901,16 +902,16 @@ type ImageSummary struct {
 
 | 错误 | 默认冷却 | 配置项 |
 | --- | --- | --- |
-| 429 / 529 且带 `Retry-After` | 上游 `Retry-After`，上限 `review_retry_after_max_sec`（默认 600s；0 不限） | 渠道 `cooldown_sec` 不覆盖 `Retry-After` |
-| 429 / 529 无 `Retry-After` | 60s | `review_cooldown_rate_limit_sec`；渠道 `cooldown_sec>0` 覆盖 |
-| 401 / 403 | 300s（凭据/权限问题，避免持续打爆） | `review_cooldown_auth_sec`；渠道 `cooldown_sec>0` 覆盖 |
-| 5xx / 网络 / 超时 | 30s | `review_cooldown_sec`；渠道 `cooldown_sec>0` 覆盖 |
+| 429 / 529 且带 `Retry-After` | 上游 `Retry-After`，上限 `review_retry_after_max_sec`（默认 600s；0 不限） | 渠道 `cooldown_sec` 不覆盖 `Retry-After`（即使显式 0 仍优先） |
+| 429 / 529 无 `Retry-After` | 60s | `review_cooldown_rate_limit_sec`；渠道 `cooldown_sec` 非空时覆盖（0 即关闭） |
+| 401 / 403 | 300s（凭据/权限问题，避免持续打爆） | `review_cooldown_auth_sec`；渠道 `cooldown_sec` 非空时覆盖（0 即关闭） |
+| 5xx / 网络 / 超时 | 30s | `review_cooldown_sec`；渠道 `cooldown_sec` 非空时覆盖（0 即关闭） |
 | 无效响应 | 30s | 同上 |
 | 400 / 413 / 422 / 输入不支持 / 输入超长 | 不冷却（请求自身问题；继续尝试下一渠道） | — |
 | 并发已满 / 本地限流 `rate_limited` / 半开探测占用 `half_open` | 不冷却，跳过该渠道 | — |
 | 同一渠道所有 Key 冷却 | 跳过该渠道（`key_cooldown`），不额外设置渠道冷却 | — |
 
-- 全局冷却项均可设为 0 以关闭对应类别的冷却；渠道 `cooldown_sec>0` 时同时覆盖常规、限流、鉴权三类冷却。
+- 全局冷却项均可设为 0 以关闭对应类别的冷却；渠道 `cooldown_sec` 为可空覆盖：`null` 继承全局、`0` 显式关闭该渠道三类默认冷却（仍尊重 `Retry-After`）、`>0` 同时覆盖常规/限流/鉴权三类冷却。旧库迁移时历史 `0` 表示继承并转为 `NULL`。
 - **半开探测**：渠道冷却到期后进入半开状态，只允许一个探测请求通过；探测期间其他请求记录 `half_open` 并跳过该渠道。探测成功关闭熔断并清零冷却；探测失败重新进入冷却。
 - 503 `review_unavailable` 响应带 `Retry-After`：优先取本次尝试渠道的最短剩余冷却（至少 1s）；无冷却但存在 `concurrency_full` 时取 `ceil(review_queue_timeout_ms/1000)`（至少 1s）；检查容量忙固定 `Retry-After: 1`。
 
@@ -948,9 +949,11 @@ type ImageSummary struct {
 - 统一范围概念：全局默认、渠道覆盖、独立审核 API 请求 `scopes`、本地规则每条规则的 `scopes`、规则试测 `scopes` 都使用同一套 5 个范围定义与统一的多选交互，但各自独立配置，不共用一个设置。
 - 本地规则按**每条规则自身的 `scopes`**（默认 `["latest_turn"]`）扫描各作用域的**原始文本**（不剥离 `<system-reminder>`），独立于全局 `review_scopes`、渠道 `scopes` 与审核 API 请求 `scopes`。
 - 组装规则：
-  - 按 `review_scopes` 顺序拼接；每个作用域前加标签 `[scope]\n`（便于模型区分来源）；分隔符 `\n\n`。
+  - 按 `review_scopes` 顺序拼接；每个作用域前加标签 `[scope]\n`（便于模型区分来源）；分隔符 `\n\n`；完全相同文本的重复作用域只保留优先级最高的一个（`latest_turn` > `current_user` > `tool_results` > `user_history` > `system`），避免 `current_user` 与 `latest_turn` 等重叠范围重复送审。
   - 提取阶段每个作用域最多保留 1,000,000 字符（`extract.MaxExtractChars`）；multipart/form-data 单个文本字段另受 `multipart_max_field_kb` 限制（默认 2048 KiB，可配置 64–8192）。
-  - 组装阶段按渠道有效上限（`max_input_chars`；为 0 时用全局 `max_state_chars`，默认 16000，上限 200000）检测溢出：`clamp` 截断到上限并在审计尝试标记 `input_clamped`；`reject` 时该渠道返回 `input_too_long` 并被跳过，继续尝试其他渠道；全部渠道超限时最终返回 413 `input_too_long`。
+  - 组装阶段按渠道有效上限（`max_input_chars`；为 0 时用全局 `max_state_chars`，默认 16000，上限 200000）做预算分配：优先保留 `latest_turn`/`current_user` 等高优先级范围，`user_history` 与 `tool_results` 超限时保留最新尾部而非旧前缀；任何截断/溢出都在 `clamp` 时标记 `input_clamped`，`reject` 时该渠道返回 `input_too_long` 并被跳过，继续尝试其他渠道；全部渠道超限时最终返回 413 `input_too_long`。
+  - 可选最近上下文窗口：全局 `review_context_messages`（0 关闭，1–20）或渠道 `context_messages`（`null` 继承、`0` 关闭、`1–20` 覆盖）启用时，在所选范围之外附加 `[recent_context]` 块：跳过与已选范围重复的文本后，取最近 N 条对话消息（user/assistant/tool，按时间顺序、带角色标签；默认 `latest_turn` 下即当前消息之前 N 条）；预算先给所选 scopes，剩余预算按最新优先保留上下文消息；消息提取同样剥离 `<system-reminder>` 并按 `expand_base64` 展开；缓存 key 在窗口启用时包含完整对话消息哈希，避免不同历史复用错误判定。
+  - 本地规则仍按各自 `scopes` 扫描 `ext.Raw` 原始文本；同一规则选择的多个范围若文本完全相同只扫描一次，避免重复命中。
   - 仅当请求带文本（`req.Text` 非空）时按渠道作用域重新组装；`separate` 图片送检 pass 不带文本，避免把文本误带入纯图片审核。
   - 若所选作用域均无文本且无图片 → 跳过 LLM 审核（`skip` / `no extractable input`），不视为 unavailable。
   - 若所选作用域均无文本但有图片 → 按图片模式处理（`exclude` 时跳过；`mixed`/`separate` 时仅图片审核）。
@@ -1204,6 +1207,7 @@ flowchart TD
 | `reject_oversize_body` | bool | false | 请求体超限是否 413 |
 | `expand_base64` | bool | true | 送检前展开 base64 |
 | `max_state_chars` | int | 16000 | 全局默认送检文本上限（rune 计，1–200000）；渠道 `max_input_chars=0` 时继承 |
+| `review_context_messages` | int | 0 | 模型审核最近上下文窗口（0 关闭，1–20）：跳过与已选 scopes 重复的内容后，附带最近 N 条 user/assistant/tool 历史消息（默认 `latest_turn` 时即当前消息之前 N 条），按字符上限最新优先保留、按时间顺序加角色标签；不影响本地规则 |
 | `review_max_concurrency` | int | 64 | 全局审核并发上限（0 不限） |
 | `review_queue_timeout_ms` | int | 2000 | 审核并发等待上限 |
 | `inspect_max_concurrency` | int | 32 | 同时缓冲/检查请求体并发上限（0 不限） |
@@ -1284,7 +1288,8 @@ CREATE TABLE IF NOT EXISTS review_channels (
     supports_images       INTEGER NOT NULL DEFAULT 0,
     max_input_chars       INTEGER NOT NULL DEFAULT 0,
     input_overflow_policy TEXT NOT NULL DEFAULT 'clamp',
-    cooldown_sec          INTEGER NOT NULL DEFAULT 0,
+    cooldown_sec          INTEGER,             -- NULL=继承全局；0=显式关闭默认冷却；>0=覆盖
+    context_messages      INTEGER,             -- NULL=继承全局；0=关闭最近上下文窗口；1-20=覆盖
     rate_limit_rps        REAL NOT NULL DEFAULT 0,
     rate_limit_burst      INTEGER NOT NULL DEFAULT 0,
     created_at            INTEGER NOT NULL,
@@ -1361,7 +1366,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 
 - 无 `jev_keys` 表；渠道凭据在 `review_channels`。
 - 凭据存储：本期明文存 SQLite；通过数据目录 0700、DB 文件 0600 与部署隔离保护；加密存储列为二期候选。
-- 新库直接按上述结构建表（不含 `action` 列）；打开旧库时自动执行兼容迁移：`local_rules.action='block'` → `risk_level='risky'`，`action='observe'` → `risk_level='suspicious'`，`action='off'` → `enabled=0` 且 `risk_level='suspicious'`；旧 `action` 列保留但不再读写。仍保留 `schema_version` 表/键，便于后续演进。
+- 新库直接按上述结构建表（不含 `action` 列）；打开旧库时自动执行兼容迁移：`local_rules.action='block'` → `risk_level='risky'`，`action='observe'` → `risk_level='suspicious'`，`action='off'` → `enabled=0` 且 `risk_level='suspicious'`；旧 `action` 列保留但不再读写。`review_channels.cooldown_sec` 旧列为 `NOT NULL DEFAULT 0`，迁移时重建为可空列并把历史 `0`（旧语义为继承）转为 `NULL`、`>0` 保留为显式覆盖，同时新增可空 `context_messages` 列。仍保留 `schema_version` 表/键，便于后续演进。
 
 ### 10.3 管理 API 汇总
 

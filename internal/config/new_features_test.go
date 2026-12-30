@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+func intPtr(v int) *int { return &v }
+
 func openFeatureStore(t *testing.T) *Store {
 	t.Helper()
 	s, err := Open(filepath.Join(t.TempDir(), "config.db"))
@@ -429,21 +431,21 @@ func TestReviewChannelCooldownAndLongInputLimits(t *testing.T) {
 	ch, err := s.UpsertReviewChannel(ReviewChannel{
 		ID: "long-200k", Name: "Long 200K", Provider: "typesafe", Enabled: true,
 		BaseURL: "https://api.typesafe.ai", Model: "jev-latest", BlockThreshold: 0.5, BlockIfBelow: true,
-		MaxInputChars: 200000, InputOverflowPolicy: "reject", CooldownSec: 45,
+		MaxInputChars: 200000, InputOverflowPolicy: "reject", CooldownSec: intPtr(45),
 	})
 	if err != nil {
 		t.Fatalf("upsert long channel: %v", err)
 	}
-	if ch.MaxInputChars != 200000 || ch.InputOverflowPolicy != "reject" || ch.CooldownSec != 45 {
+	if ch.MaxInputChars != 200000 || ch.InputOverflowPolicy != "reject" || ch.CooldownSec == nil || *ch.CooldownSec != 45 {
 		t.Fatalf("stored channel = %+v", ch)
 	}
 	got, ok := s.GetReviewChannel("long-200k")
-	if !ok || got.MaxInputChars != 200000 || got.CooldownSec != 45 {
+	if !ok || got.MaxInputChars != 200000 || got.CooldownSec == nil || *got.CooldownSec != 45 {
 		t.Fatalf("reloaded channel = %+v ok=%v", got, ok)
 	}
 	for _, bad := range []ReviewChannel{
-		{ID: "bad-cooldown", Name: "Bad", Provider: "typesafe", BaseURL: "https://api.typesafe.ai", Model: "m", BlockThreshold: 0.5, CooldownSec: -1},
-		{ID: "bad-cooldown2", Name: "Bad", Provider: "typesafe", BaseURL: "https://api.typesafe.ai", Model: "m", BlockThreshold: 0.5, CooldownSec: 86401},
+		{ID: "bad-cooldown", Name: "Bad", Provider: "typesafe", BaseURL: "https://api.typesafe.ai", Model: "m", BlockThreshold: 0.5, CooldownSec: intPtr(-1)},
+		{ID: "bad-cooldown2", Name: "Bad", Provider: "typesafe", BaseURL: "https://api.typesafe.ai", Model: "m", BlockThreshold: 0.5, CooldownSec: intPtr(86401)},
 		{ID: "bad-input", Name: "Bad", Provider: "typesafe", BaseURL: "https://api.typesafe.ai", Model: "m", BlockThreshold: 0.5, MaxInputChars: MaxInputCharsLimit + 1},
 	} {
 		if _, err := s.UpsertReviewChannel(bad); err == nil {

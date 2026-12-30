@@ -166,8 +166,11 @@ func ValidateReviewChannelWithLimit(ch ReviewChannel, maxAPIKeys int) error {
 	if ch.MaxInputChars < 0 || ch.MaxInputChars > MaxInputCharsLimit {
 		return fmt.Errorf("max_input_chars must be between 0 and %d", MaxInputCharsLimit)
 	}
-	if ch.CooldownSec < 0 || ch.CooldownSec > 86400 {
+	if ch.CooldownSec != nil && (*ch.CooldownSec < 0 || *ch.CooldownSec > 86400) {
 		return errors.New("cooldown_sec must be between 0 and 86400")
+	}
+	if ch.ContextMessages != nil && (*ch.ContextMessages < 0 || *ch.ContextMessages > MaxReviewContextMessages) {
+		return fmt.Errorf("context_messages must be between 0 and %d", MaxReviewContextMessages)
 	}
 	if ch.RateLimitRPS < 0 || ch.RateLimitRPS > 10000 {
 		return errors.New("rate_limit_rps must be between 0 and 10000")
@@ -262,7 +265,7 @@ func (s *Store) reloadReviewChannels() error {
 	rows, err := s.db.Query(`SELECT id,name,provider,enabled,priority,weight,max_concurrency,timeout_ms,
 		base_url,model,api_keys,access_key_id,access_key_secret,region,instruction,
 		block_threshold,suspicious_threshold,block_if_below,category_thresholds,qwen_actions,
-		scopes,supports_images,max_input_chars,input_overflow_policy,cooldown_sec,rate_limit_rps,rate_limit_burst,created_at,updated_at
+		scopes,supports_images,max_input_chars,input_overflow_policy,cooldown_sec,context_messages,rate_limit_rps,rate_limit_burst,created_at,updated_at
 		FROM review_channels ORDER BY priority ASC, id ASC`)
 	if err != nil {
 		return err
@@ -290,13 +293,22 @@ func scanReviewChannel(sc interface{ Scan(...any) error }) (ReviewChannel, error
 	var enabled, blockIfBelow, supportsImages int
 	var catJSON, qwenJSON, scopesJSON, keysJSON string
 	var created, updated int64
+	var cooldown, contextMessages sql.NullInt64
 	if err := sc.Scan(&ch.ID, &ch.Name, &ch.Provider, &enabled, &ch.Priority, &ch.Weight,
 		&ch.MaxConcurrency, &ch.TimeoutMS, &ch.BaseURL, &ch.Model, &keysJSON,
 		&ch.AccessKeyID, &ch.AccessKeySecret, &ch.Region, &ch.Instruction,
 		&ch.BlockThreshold, &ch.SuspiciousThreshold, &blockIfBelow, &catJSON, &qwenJSON,
-		&scopesJSON, &supportsImages, &ch.MaxInputChars, &ch.InputOverflowPolicy, &ch.CooldownSec,
+		&scopesJSON, &supportsImages, &ch.MaxInputChars, &ch.InputOverflowPolicy, &cooldown, &contextMessages,
 		&ch.RateLimitRPS, &ch.RateLimitBurst, &created, &updated); err != nil {
 		return ch, err
+	}
+	if cooldown.Valid {
+		v := int(cooldown.Int64)
+		ch.CooldownSec = &v
+	}
+	if contextMessages.Valid {
+		v := int(contextMessages.Int64)
+		ch.ContextMessages = &v
 	}
 	ch.Enabled = enabled == 1
 	ch.BlockIfBelow = blockIfBelow == 1
@@ -390,8 +402,8 @@ func (s *Store) UpsertReviewChannel(ch ReviewChannel) (ReviewChannel, error) {
 		id,name,provider,enabled,priority,weight,max_concurrency,timeout_ms,
 		base_url,model,api_keys,access_key_id,access_key_secret,region,instruction,
 		block_threshold,suspicious_threshold,block_if_below,category_thresholds,qwen_actions,
-		scopes,supports_images,max_input_chars,input_overflow_policy,cooldown_sec,rate_limit_rps,rate_limit_burst,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		scopes,supports_images,max_input_chars,input_overflow_policy,cooldown_sec,context_messages,rate_limit_rps,rate_limit_burst,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 		name=excluded.name,provider=excluded.provider,enabled=excluded.enabled,
 		priority=excluded.priority,weight=excluded.weight,max_concurrency=excluded.max_concurrency,
@@ -402,12 +414,14 @@ func (s *Store) UpsertReviewChannel(ch ReviewChannel) (ReviewChannel, error) {
 		category_thresholds=excluded.category_thresholds,qwen_actions=excluded.qwen_actions,
 		scopes=excluded.scopes,supports_images=excluded.supports_images,
 		max_input_chars=excluded.max_input_chars,input_overflow_policy=excluded.input_overflow_policy,
-		cooldown_sec=excluded.cooldown_sec,rate_limit_rps=excluded.rate_limit_rps,
+		cooldown_sec=excluded.cooldown_sec,context_messages=excluded.context_messages,
+		rate_limit_rps=excluded.rate_limit_rps,
 		rate_limit_burst=excluded.rate_limit_burst,updated_at=excluded.updated_at`,
 		ch.ID, ch.Name, ch.Provider, enabled, ch.Priority, ch.Weight, ch.MaxConcurrency, ch.TimeoutMS,
 		ch.BaseURL, ch.Model, string(keysJSON), ch.AccessKeyID, ch.AccessKeySecret, ch.Region, ch.Instruction,
 		ch.BlockThreshold, ch.SuspiciousThreshold, blockIfBelow, string(catJSON), string(qwenJSON),
-		string(scopesJSON), supportsImages, ch.MaxInputChars, ch.InputOverflowPolicy, ch.CooldownSec, ch.RateLimitRPS, ch.RateLimitBurst, created, now)
+		string(scopesJSON), supportsImages, ch.MaxInputChars, ch.InputOverflowPolicy,
+		nullableIntArg(ch.CooldownSec), nullableIntArg(ch.ContextMessages), ch.RateLimitRPS, ch.RateLimitBurst, created, now)
 	if err != nil {
 		return ReviewChannel{}, err
 	}
@@ -417,6 +431,13 @@ func (s *Store) UpsertReviewChannel(ch ReviewChannel) (ReviewChannel, error) {
 	ch.CreatedAt = time.UnixMilli(created)
 	ch.UpdatedAt = time.UnixMilli(now)
 	return ch, nil
+}
+
+func nullableIntArg(v *int) any {
+	if v == nil {
+		return nil
+	}
+	return int64(*v)
 }
 
 // DeleteReviewChannel removes a channel and refreshes the cache.

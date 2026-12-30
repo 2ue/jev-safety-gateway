@@ -19,12 +19,17 @@ import (
 type ScopesResult struct {
 	Texts     map[review.Scope]string
 	Raw       map[review.Scope]string
+	Messages  []review.ConversationMessage
 	Images    []review.ImageRef
 	Model     string
 	Kind      string
 	Checkable bool
 	Stripped  bool
 }
+
+// maxConversationMessages keeps enough history for the maximum 20-message
+// context window plus the current message that may be covered by a scope.
+const maxConversationMessages = 21
 
 const (
 	defaultScopeChars = 16000
@@ -84,8 +89,22 @@ func ExtractScopesWithOptions(path, contentType string, body []byte, expandBase6
 		Texts: map[review.Scope]string{},
 		Raw:   map[review.Scope]string{},
 	}
-	raw, kind := extractScopeTexts(path, contentType, body, opts.MaxFormFieldBytes, opts.MaxExtractChars)
+	raw, messages, kind := extractScopeTexts(path, contentType, body, opts.MaxFormFieldBytes, opts.MaxExtractChars)
 	res.Kind = kind
+	for _, m := range messages {
+		t := StripInjected(m.Text)
+		if expandBase64 {
+			t = ExpandBase64(t)
+		}
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		res.Messages = append(res.Messages, review.ConversationMessage{Role: m.Role, Text: t})
+	}
+	if len(res.Messages) > maxConversationMessages {
+		res.Messages = res.Messages[len(res.Messages)-maxConversationMessages:]
+	}
 	res.Model = peekModel(body)
 	if raw[review.ScopeLatestTurn] == "" {
 		if t := raw[review.ScopeCurrentUser]; t != "" {
@@ -125,22 +144,10 @@ func ExtractScopesWithOptions(path, contentType string, body []byte, expandBase6
 // AssembleText joins the selected scopes in order, tagging each with
 // "[scope]\n" and clamping each scope and the total to maxChars runes.
 func AssembleText(texts map[review.Scope]string, scopes []review.Scope, maxChars int) string {
-	if maxChars <= 0 {
-		maxChars = defaultScopeChars
-	}
-	parts := make([]string, 0, len(scopes))
-	for _, sc := range scopes {
-		t := strings.TrimSpace(texts[sc])
-		if t == "" {
-			continue
-		}
-		t = Clamp(t, maxChars)
-		parts = append(parts, "["+string(sc)+"]\n"+t)
-	}
-	return Clamp(strings.Join(parts, "\n\n"), maxChars)
+	return review.AssembleReviewText(texts, scopes, nil, 0, maxChars)
 }
 
-func extractScopeTexts(path, contentType string, body []byte, maxFormFieldBytes, maxExtractChars int) (map[review.Scope]string, string) {
+func extractScopeTexts(path, contentType string, body []byte, maxFormFieldBytes, maxExtractChars int) (map[review.Scope]string, []review.ConversationMessage, string) {
 	out := map[review.Scope]string{}
 	ct := strings.ToLower(contentType)
 	if strings.HasPrefix(ct, "multipart/form-data") {
@@ -159,7 +166,7 @@ func extractScopeTexts(path, contentType string, body []byte, maxFormFieldBytes,
 			out[review.ScopeCurrentUser] = joined
 			out[review.ScopeLatestTurn] = joined
 		}
-		return out, "form"
+		return out, nil, "form"
 	}
 	lp := strings.ToLower(path)
 	ep := lookup(lp)
@@ -168,28 +175,40 @@ func extractScopeTexts(path, contentType string, body []byte, maxFormFieldBytes,
 		kind = "generic"
 	}
 	if ep.noText {
-		return out, kind
+		return out, nil, kind
 	}
 	var top map[string]json.RawMessage
 	if json.Unmarshal(body, &top) != nil {
-		return out, kind
+		return out, nil, kind
 	}
+	var messages []review.ConversationMessage
 	switch {
 	case strings.HasSuffix(lp, "/chat/completions") ||
 		(strings.HasSuffix(lp, "/messages") && !threadsMessages(lp)) ||
 		strings.HasSuffix(lp, "/messages/count_tokens"):
-		extractMessagesScopes(top, out, maxExtractChars)
+		extractMessagesScopes(top, out, &messages, maxExtractChars)
 	case strings.HasSuffix(lp, "/responses"):
-		extractResponsesScopes(top, out, maxExtractChars)
+		extractResponsesScopes(top, out, &messages, maxExtractChars)
 	case strings.Contains(lp, ":generatecontent") || strings.Contains(lp, ":streamgeneratecontent") || strings.Contains(lp, ":counttokens"):
-		extractGeminiScopes(top, out, maxExtractChars)
+		extractGeminiScopes(top, out, &messages, maxExtractChars)
 	default:
 		extractFieldScopes(top, out, kind)
 	}
-	return out, kind
+	return out, messages, kind
 }
 
-func extractMessagesScopes(top map[string]json.RawMessage, out map[review.Scope]string, maxExtractChars int) {
+func appendConversationMessage(dst *[]review.ConversationMessage, role, text string, maxExtractChars int) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	if maxExtractChars > 0 {
+		text = Clamp(text, maxExtractChars)
+	}
+	*dst = append(*dst, review.ConversationMessage{Role: role, Text: text})
+}
+
+func extractMessagesScopes(top map[string]json.RawMessage, out map[review.Scope]string, messages *[]review.ConversationMessage, maxExtractChars int) {
 	var msgs []message
 	if raw, ok := top["messages"]; ok {
 		_ = json.Unmarshal(raw, &msgs)
@@ -209,13 +228,21 @@ func extractMessagesScopes(top map[string]json.RawMessage, out map[review.Scope]
 				sysParts = append(sysParts, t)
 			}
 		case "user":
-			userMsgs = append(userMsgs, userMessageText(m.Content))
+			u := userMessageText(m.Content)
+			userMsgs = append(userMsgs, u)
+			appendConversationMessage(messages, "user", u, maxExtractChars)
 			if t := toolResultText(m.Content); t != "" {
 				toolParts = append(toolParts, t)
+				appendConversationMessage(messages, "tool", t, maxExtractChars)
+			}
+		case "assistant":
+			if t := contentText(m.Content); t != "" {
+				appendConversationMessage(messages, "assistant", t, maxExtractChars)
 			}
 		case "tool":
 			if t := contentText(m.Content); t != "" {
 				toolParts = append(toolParts, t)
+				appendConversationMessage(messages, "tool", t, maxExtractChars)
 			}
 		}
 	}
@@ -236,7 +263,7 @@ func extractMessagesScopes(top map[string]json.RawMessage, out map[review.Scope]
 	}
 }
 
-func extractResponsesScopes(top map[string]json.RawMessage, out map[review.Scope]string, maxExtractChars int) {
+func extractResponsesScopes(top map[string]json.RawMessage, out map[review.Scope]string, messages *[]review.ConversationMessage, maxExtractChars int) {
 	var sysParts []string
 	if raw, ok := top["instructions"]; ok {
 		if t := contentText(raw); t != "" {
@@ -253,6 +280,7 @@ func extractResponsesScopes(top map[string]json.RawMessage, out map[review.Scope
 		if s != "" {
 			out[review.ScopeCurrentUser] = s
 			out[review.ScopeLatestTurn] = s
+			appendConversationMessage(messages, "user", s, maxExtractChars)
 		}
 		if len(sysParts) > 0 {
 			out[review.ScopeSystem] = strings.Join(sysParts, "\n\n")
@@ -271,16 +299,24 @@ func extractResponsesScopes(top map[string]json.RawMessage, out map[review.Scope
 		case it.Type == "function_call_output" || it.Type == "custom_tool_call_output":
 			if t := contentText(it.Output); t != "" {
 				toolParts = append(toolParts, t)
+				appendConversationMessage(messages, "tool", t, maxExtractChars)
 			}
 		case role == "system" || role == "developer":
 			if t := contentText(it.Content); t != "" {
 				sysParts = append(sysParts, t)
 			}
 		case role == "user":
-			userMsgs = append(userMsgs, userMessageText(it.Content))
+			u := userMessageText(it.Content)
+			userMsgs = append(userMsgs, u)
+			appendConversationMessage(messages, "user", u, maxExtractChars)
+		case role == "assistant":
+			if t := contentText(it.Content); t != "" {
+				appendConversationMessage(messages, "assistant", t, maxExtractChars)
+			}
 		case role == "tool":
 			if t := contentText(it.Content); t != "" {
 				toolParts = append(toolParts, t)
+				appendConversationMessage(messages, "tool", t, maxExtractChars)
 			}
 		}
 	}
@@ -324,7 +360,7 @@ func extractResponsesScopes(top map[string]json.RawMessage, out map[review.Scope
 	}
 }
 
-func extractGeminiScopes(top map[string]json.RawMessage, out map[review.Scope]string, maxExtractChars int) {
+func extractGeminiScopes(top map[string]json.RawMessage, out map[review.Scope]string, messages *[]review.ConversationMessage, maxExtractChars int) {
 	var sysParts []string
 	for _, key := range []string{"systemInstruction", "system_instruction"} {
 		if raw, ok := top[key]; ok {
@@ -344,10 +380,24 @@ func extractGeminiScopes(top map[string]json.RawMessage, out map[review.Scope]st
 	var toolParts []string
 	for _, c := range contents {
 		role := strings.ToLower(c.Role)
+		if role == "model" || role == "assistant" {
+			var b strings.Builder
+			for _, p := range c.Parts {
+				var part struct {
+					Text string `json:"text"`
+				}
+				if json.Unmarshal(p, &part) == nil && part.Text != "" {
+					appendLine(&b, part.Text)
+				}
+			}
+			appendConversationMessage(messages, "assistant", b.String(), maxExtractChars)
+			continue
+		}
 		if role != "" && role != "user" {
 			continue
 		}
 		var b strings.Builder
+		var respTexts []string
 		for _, p := range c.Parts {
 			var part struct {
 				Text             string          `json:"text"`
@@ -362,10 +412,16 @@ func extractGeminiScopes(top map[string]json.RawMessage, out map[review.Scope]st
 			if len(part.FunctionResponse) > 0 {
 				if t := geminiFunctionResponseText(part.FunctionResponse); t != "" {
 					toolParts = append(toolParts, t)
+					respTexts = append(respTexts, t)
 				}
 			}
 		}
-		userMsgs = append(userMsgs, strings.TrimSpace(b.String()))
+		userText := strings.TrimSpace(b.String())
+		userMsgs = append(userMsgs, userText)
+		appendConversationMessage(messages, "user", userText, maxExtractChars)
+		for _, t := range respTexts {
+			appendConversationMessage(messages, "tool", t, maxExtractChars)
+		}
 	}
 	if len(sysParts) > 0 {
 		out[review.ScopeSystem] = strings.Join(sysParts, "\n\n")
