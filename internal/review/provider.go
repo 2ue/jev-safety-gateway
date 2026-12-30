@@ -7,6 +7,8 @@ import "context"
 type Provider interface {
 	// Name is the stable provider identifier stored on a channel.
 	Name() string
+	// NormalizeConfig fills provider-specific defaults without validating.
+	NormalizeConfig(cfg *ChannelConfig)
 	// Capabilities reports whether the provider can inspect text and images for
 	// the given channel configuration (model/service names can change support).
 	Capabilities(cfg ChannelConfig) Capabilities

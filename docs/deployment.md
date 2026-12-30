@@ -84,7 +84,7 @@
 ### 安装
 
 ```bash
-git clone https://github.com/dark-hxx/jev-safety-gateway.git
+git clone https://github.com/2ue/jev-safety-gateway.git
 cd jev-safety-gateway
 cp .env.example .env               # 按需填写；全部可留空，之后在控制台配置
 mkdir -p ./data ./geoip
@@ -419,16 +419,33 @@ IP 风险分析页的「全球与区域威胁来源分布」「攻击特征与 A
 `geoip: ASN database active …`，以及声明了部署位置时的 `geoip: gateway location declared at …`），
 未配置或打不开则记为 disabled。
 
-## 版本号与构建标识
+## 版本号、构建标识与发布
 
-版本号的真源是 **`web/package.json` 的 `version`**，不是 git tag（仓库没有打 tag 的习惯）。
+本地构建的默认版本号来自 **`web/package.json` 的 `version`**（当前初始版本 `0.01`）。GitHub Actions 发布以 tag 为准：推送 `v*` 标签（例如 `v0.01`）时，版本号取标签去掉前导 `v`（`0.01`），并覆盖本地默认版本。
 `GET /api/version` 与控制台登录页展示的三项来自链接期注入：
 
 | 字段 | 来源 | 缺失时 |
 |---|---|---|
-| `version` | `web/package.json` | Dockerfile 自行解析；Windows 打包脚本同样读取 |
+| `version` | 发布时取 tag；本地构建取 `web/package.json` | Dockerfile 自行解析；Windows 打包脚本同样读取 |
 | `commit` | `git rev-parse --short HEAD` | 回落 Go 内嵌的 `vcs.revision`（仅当 `.git` 在构建上下文里） |
 | `builtAt` | 构建时刻（UTC） | 回落 `vcs.time` |
+
+### 通过 tag 发布
+
+`.github/workflows/release.yml` 只由 `v*` tag 触发，分支推送不会发布：
+
+```bash
+git tag v0.01
+git push origin v0.01
+```
+
+发布流程会：
+
+- 构建 `linux/amd64`、`linux/arm64` Docker 镜像并推送到 `ghcr.io/<owner>/<repo>`（当前仓库为 `ghcr.io/2ue/jev-safety-gateway`），镜像标签为版本号（`0.01`）、`latest` 与 `sha-<短提交>`；
+- 构建 `linux/amd64`、`linux/arm64`、`windows/amd64` 三个平台包，并创建对应的 GitHub Release；
+- 使用仓库内置的 `GITHUB_TOKEN` 登录 GHCR（workflow 声明 `packages: write` 与 `contents: write`）；首次发布后如希望匿名 `docker pull`，在 GitHub 仓库的 Packages 设置中把该包设为 public。
+
+发布前保持 `web/package.json` 的 `version` 与标签版本一致（初始为 `0.01`）；不一致时 workflow 会给出警告并以 tag 为准。
 
 `GET /api/version` 是**唯一免鉴权的 `/api/` 路由**，登录页需要在拿到 token 前显示版本与守护进程地址。
 它只返回构建标识与实际绑定的监听地址，不含审计数据。若这条公开面不可接受，请把管理口限制在内网——

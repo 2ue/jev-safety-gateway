@@ -37,35 +37,34 @@ func TestSignRequestVector(t *testing.T) {
 
 func TestReviewTextAndImages(t *testing.T) {
 	cases := []struct {
-		name       string
-		service    string
-		images     []review.ImageRef
-		text       string
-		resp       string
-		wantRisk   review.RiskLevel
-		wantAction review.Action
-		wantSkip   int
-		wantErr    string
+		name     string
+		service  string
+		images   []review.ImageRef
+		text     string
+		resp     string
+		wantRisk review.RiskLevel
+		wantSkip int
+		wantErr  string
 	}{
 		{
 			name: "block", service: "query_security_check_pro", text: "bad",
 			resp:     `{"Code":200,"Data":{"Suggestion":"block","Level":"high","Result":[{"Label":"Violence","Confidence":0.9,"Level":"high"}]}}`,
-			wantRisk: review.RiskRisky, wantAction: review.ActionBlock,
+			wantRisk: review.RiskRisky,
 		},
 		{
 			name: "watch", service: "query_security_check_pro", text: "maybe",
 			resp:     `{"Code":200,"Data":{"Suggestion":"watch","Level":"medium","Result":[{"Label":"Politics","Confidence":0.6,"Level":"medium"}]}}`,
-			wantRisk: review.RiskSuspicious, wantAction: review.ActionObserve,
+			wantRisk: review.RiskSuspicious,
 		},
 		{
 			name: "pass", service: "query_security_check_pro", text: "ok",
 			resp:     `{"Code":200,"Data":{"Suggestion":"pass","Level":"low","Result":[]}}`,
-			wantRisk: review.RiskNone, wantAction: review.ActionAllow,
+			wantRisk: review.RiskNone,
 		},
 		{
 			name: "mask", service: "query_security_check_pro", text: "mask",
 			resp:     `{"Code":200,"Data":{"Suggestion":"mask","Level":"high","Result":[]}}`,
-			wantRisk: review.RiskRisky, wantAction: review.ActionBlock,
+			wantRisk: review.RiskRisky,
 		},
 		{
 			name: "image service", service: "text_img_security_check", text: "look",
@@ -74,7 +73,7 @@ func TestReviewTextAndImages(t *testing.T) {
 				{Kind: review.ImageDataURI, MIME: "image/png", Data: "aGVsbG8="},
 			},
 			resp:     `{"Code":200,"Data":{"Suggestion":"pass","Level":"low","Result":[]}}`,
-			wantRisk: review.RiskNone, wantAction: review.ActionAllow, wantSkip: 1,
+			wantRisk: review.RiskNone, wantSkip: 1,
 		},
 		{
 			name: "text service rejects images", service: "query_security_check_pro", text: "look",
@@ -130,8 +129,8 @@ func TestReviewTextAndImages(t *testing.T) {
 			if err != nil {
 				t.Fatalf("review: %v", err)
 			}
-			if res.RiskLevel != tc.wantRisk || res.Action != tc.wantAction {
-				t.Errorf("got %s/%s, want %s/%s", res.RiskLevel, res.Action, tc.wantRisk, tc.wantAction)
+			if res.RiskLevel != tc.wantRisk {
+				t.Errorf("got %s, want %s", res.RiskLevel, tc.wantRisk)
 			}
 			if res.SkippedImages != tc.wantSkip {
 				t.Errorf("skipped images = %d, want %d", res.SkippedImages, tc.wantSkip)

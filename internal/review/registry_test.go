@@ -9,7 +9,8 @@ type registryStubProvider struct {
 	name string
 }
 
-func (p *registryStubProvider) Name() string { return p.name }
+func (p *registryStubProvider) Name() string                   { return p.name }
+func (p *registryStubProvider) NormalizeConfig(*ChannelConfig) {}
 func (p *registryStubProvider) Capabilities(ChannelConfig) Capabilities {
 	return Capabilities{}
 }

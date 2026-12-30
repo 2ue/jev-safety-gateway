@@ -1,22 +1,25 @@
 package review
 
-import "safety-gateway/internal/config"
+import (
+	"strings"
 
-// ChannelConfigFrom converts a persisted channel into the provider-neutral form.
+	"safety-gateway/internal/config"
+)
+
+// ChannelConfigFrom converts a persisted channel into the provider-neutral form
+// and lets the registered provider fill its own defaults.
 func ChannelConfigFrom(ch config.ReviewChannel) ChannelConfig {
-	action := ActionBlock
-	if ch.Action != "" {
-		action = NormalizeAction(ch.Action)
-	}
-	qwen := map[string]Action{}
+	qwen := map[string]RiskLevel{}
 	for k, v := range ch.QwenActions {
-		qwen[k] = NormalizeAction(v)
+		if r := qwenRiskFromString(v); r != "" {
+			qwen[k] = r
+		}
 	}
 	apiKey := ""
 	if len(ch.APIKeys) > 0 {
 		apiKey = ch.APIKeys[0]
 	}
-	return ChannelConfig{
+	cfg := ChannelConfig{
 		ID:                  ch.ID,
 		Name:                ch.Name,
 		Provider:            ch.Provider,
@@ -38,7 +41,6 @@ func ChannelConfigFrom(ch config.ReviewChannel) ChannelConfig {
 		BlockIfBelow:        ch.BlockIfBelow,
 		CategoryThresholds:  ch.CategoryThresholds,
 		QwenActions:         qwen,
-		Action:              action,
 		Scopes:              scopesFromStrings(ch.Scopes),
 		SupportsImages:      ch.SupportsImages,
 		MaxInputChars:       ch.MaxInputChars,
@@ -46,6 +48,35 @@ func ChannelConfigFrom(ch config.ReviewChannel) ChannelConfig {
 		RateLimitRPS:        ch.RateLimitRPS,
 		RateLimitBurst:      ch.RateLimitBurst,
 	}
+	if provider, ok := GetProvider(ch.Provider); ok {
+		provider.NormalizeConfig(&cfg)
+	}
+	return cfg
+}
+
+// NormalizeChannel applies generic defaults and the registered provider's
+// defaults to a persisted channel before it is validated or saved.
+func NormalizeChannel(ch *config.ReviewChannel) {
+	config.NormalizeReviewChannel(ch)
+	cfg := ChannelConfigFrom(*ch)
+	ch.BaseURL = cfg.BaseURL
+	ch.Model = cfg.Model
+	ch.Region = cfg.Region
+	ch.BlockThreshold = cfg.BlockThreshold
+	ch.SuspiciousThreshold = cfg.SuspiciousThreshold
+	ch.BlockIfBelow = cfg.BlockIfBelow
+	ch.CategoryThresholds = cfg.CategoryThresholds
+	qwen := make(map[string]string, len(cfg.QwenActions))
+	for k, v := range cfg.QwenActions {
+		if v != "" {
+			qwen[k] = string(v)
+		}
+	}
+	ch.QwenActions = qwen
+	ch.SupportsImages = cfg.SupportsImages
+	ch.MaxInputChars = cfg.MaxInputChars
+	ch.InputOverflowPolicy = cfg.InputOverflowPolicy
+	ch.TimeoutMS = cfg.TimeoutMS
 }
 
 // ChannelConfigsFrom converts a slice of persisted channels.
@@ -55,6 +86,19 @@ func ChannelConfigsFrom(chs []config.ReviewChannel) []ChannelConfig {
 		out = append(out, ChannelConfigFrom(ch))
 	}
 	return out
+}
+
+func qwenRiskFromString(s string) RiskLevel {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "none", "allow":
+		return RiskNone
+	case "suspicious", "observe":
+		return RiskSuspicious
+	case "risky", "block":
+		return RiskRisky
+	default:
+		return ""
+	}
 }
 
 func scopesFromStrings(in []string) []Scope {

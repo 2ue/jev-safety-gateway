@@ -5,11 +5,10 @@
 
 export type RiskLevel = 'none' | 'suspicious' | 'risky' | 'unavailable'
 export type Decision = 'allow' | 'block' | 'skip' | 'error'
-export type Action = 'allow' | 'observe' | 'block'
-export type LocalRuleAction = 'off' | 'observe' | 'block'
 export type Scope = 'latest_turn' | 'current_user' | 'system' | 'user_history' | 'tool_results'
 export type LocalRuleScope = 'current_user' | 'system' | 'user_history' | 'tool_results'
-export type Provider = 'typesafe' | 'openai' | 'aliyun' | 'qwenguard'
+/** 审核渠道 provider 由后端注册表提供，前端不限制枚举，便于扩展新渠道。 */
+export type Provider = string
 export type ImageReviewMode = 'exclude' | 'mixed' | 'separate'
 export type ImageFailPolicy = 'inherit' | 'allow' | 'error'
 export type SuspiciousAction = 'allow' | 'block'
@@ -130,8 +129,7 @@ export interface ReviewChannel {
   suspicious_threshold: number
   block_if_below: boolean
   category_thresholds?: Record<string, number>
-  qwen_actions?: Record<string, string>
-  action: 'block' | 'observe'
+  qwen_actions?: Record<string, 'none' | 'suspicious' | 'risky'>
   scopes?: string[]
   supports_images: boolean
   max_input_chars: number
@@ -166,7 +164,7 @@ export interface LocalRule {
   name: string
   category: string
   severity: Severity
-  action: LocalRuleAction
+  enabled: boolean
   risk_level: 'suspicious' | 'risky'
   match_type: MatchType
   scopes: string[]
@@ -195,7 +193,6 @@ export interface LocalRuleHit {
   rule_id: string
   rule_name: string
   category: string
-  action: 'observe' | 'block'
   risk_level: RiskLevel
   severity?: string
   scope?: string
@@ -207,6 +204,7 @@ export interface LocalRuleHit {
 export interface LocalRulePreviewResponse {
   hits: LocalRuleHit[] | null
   blocked: boolean
+  decision?: Decision
   risk_level: RiskLevel
   truncated: boolean
   note: string

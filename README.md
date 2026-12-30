@@ -6,7 +6,7 @@
 
 **🛡️ 面向大模型 API 流量的内容安全过滤网关**
 
-[![Release](https://img.shields.io/github/v/release/dark-hxx/jev-safety-gateway?logo=github&label=release&color=4c6ef5)](https://github.com/dark-hxx/jev-safety-gateway/releases/latest)
+[![Release](https://img.shields.io/github/v/release/2ue/jev-safety-gateway?logo=github&label=release&color=4c6ef5)](https://github.com/2ue/jev-safety-gateway/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Vue 3](https://img.shields.io/badge/Vue-3-42b883?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
 [![SQLite](https://img.shields.io/badge/SQLite-no%20CGO-003B57?logo=sqlite&logoColor=white)](https://pkg.go.dev/modernc.org/sqlite)
@@ -47,9 +47,9 @@ flowchart LR
   - `/v1/images/*`（`prompt`）、Gemini `:generateContent`（`contents[].parts[].text`）
   - 未知路径回退到通用文本收集，尽量不漏检
 - ✅ **对抗绕过防护（送检前净化）** — 剥离客户端注入的 `<system-reminder>` 等上下文，并就地解码 base64 段后再送检，避免安全信号被稀释或被编码绕过（base64 解码送检默认开启，可在控制台关闭）
-- ✅ **多渠道审核** — 内置 TypeSafe/JEV、OpenAI Moderations、阿里云 AI 安全围栏、自建 Qwen3Guard 四类独立 provider 模块；同一 provider 可添加多个渠道，支持优先级、权重、并发上限、超时、故障切换与冷却，可在控制台增删、启停与测试
-- ✅ **本地规则前置拦截** — 关键词 / 正则规则支持边界、引用、否定、讨论、排除等上下文判断，可独立开关；支持单条与批量新增、批量修改、批量删除；命中 `block` 时直接拦截、不调用模型，命中 `observe` 时记录并继续送审
-- ✅ **统一风险等级与对外契约** — 统一输出 `none / suspicious / risky / unavailable` 风险等级与 `allow / block / error` 决策，错误响应使用统一 JSON 包络与 `X-Safety-*` 响应头；支持 `suspicious_action`、`fail_open`、`image_fail_policy`
+- ✅ **可插拔多渠道审核** — 渠道是可插拔的 Provider 适配器：后端注册表统一管理能力声明、默认配置与校验，内置 TypeSafe/JEV、OpenAI Moderations、阿里云 AI 安全围栏、自建 Qwen3Guard；同一 provider 可添加多个渠道，支持优先级、权重、并发上限、超时、故障切换与冷却，可在控制台增删、启停与测试；新增渠道只需实现并注册 Provider，无需修改策略层或执行层
+- ✅ **本地规则前置拦截** — 关键词 / 正则规则支持边界、引用、否定、讨论、排除等上下文判断，可独立开关；支持单条与批量新增、批量修改、批量删除；规则只输出风险观测（`suspicious` / `risky`），命中 `risky` 由策略层直接拦截且不调用模型，命中 `suspicious` 记录后继续送审并按 `suspicious_action` 处理
+- ✅ **检测 / 策略 / 执行分层** — 检测层（本地规则 + 审核渠道）只输出 `none / suspicious / risky / unavailable` 风险观测；策略层统一产出确定 `Decision`（`allow / block / error`）；执行层（反向代理）只消费决策并执行转发、403、503/413；对外契约统一 JSON 包络与 `X-Safety-*` 响应头，支持 `suspicious_action`、`fail_open`、`image_fail_policy`
 - ✅ **审查范围与图片模式** — 可配置送审范围（最新一轮 / 当前用户 / 系统提示 / 用户历史 / 工具输出）；图片支持 `exclude`（剔除）、`mixed`（混检）、`separate`（单独送检）三种模式
 - ✅ **独立开关** — 本地规则与大模型审核可分别开关；总开关关闭时全部直接转发
 - ✅ **滥用防护** — 按来源 IP 滑动窗口统计，频繁攻击临时封禁，封禁期直接拒绝不再消耗 token
@@ -108,7 +108,7 @@ mkdir -p ./data ./geoip && sudo chown -R 10001:10001 ./data   # Linux 必需，�
 docker run -d --name safety-gateway --restart unless-stopped \
   -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 \
   -v "$PWD/data:/data" -v "$PWD/geoip:/geoip:ro" \
-  ghcr.io/dark-hxx/jev-safety-gateway:latest
+  ghcr.io/2ue/jev-safety-gateway:latest
 ```
 
 > 两个端口都只发布到 `127.0.0.1`：代理口由本机 nginx 反代（见 `nginx/gateway.conf`），控制台走 SSH 隧道。
@@ -129,7 +129,7 @@ docker run -d --name safety-gateway --restart unless-stopped \
 
 ## 📦 快速安装
 
-预编译包与镜像都在 [GitHub Releases](https://github.com/dark-hxx/jev-safety-gateway/releases)  
+预编译包见 [GitHub Releases](https://github.com/2ue/jev-safety-gateway/releases)，Docker 镜像见 [GHCR](https://github.com/2ue/jev-safety-gateway/pkgs/container/jev-safety-gateway)  
 
 装完后浏览器打开 `http://127.0.0.1:8081`，设管理员口令 → 填上游地址 → 加至少一个审核渠道即可对外服务。
 
@@ -140,7 +140,7 @@ docker run -d --name safety-gateway --restart unless-stopped \
 **方式二：`docker compose`（clone 源码自行构建，便于与 new-api 等一起编排）**
 
 ```bash
-git clone https://github.com/dark-hxx/jev-safety-gateway.git
+git clone https://github.com/2ue/jev-safety-gateway.git
 cd jev-safety-gateway
 cp .env.example .env               # 按需填写上游地址 / 管理员口令
 mkdir -p ./data ./geoip
@@ -151,7 +151,7 @@ docker compose up -d --build
 仓库自带的 `docker-compose.yml` 已配好端口映射、`./data` 与 `./geoip` 的绑定挂载、日志上限，改 `.env` 即可，不必动它。
 
 - **挂的是目录，不是单个 `.db` 文件**：库跑在 WAL 模式，已提交的数据在 checkpoint 之前都住在 `-wal` 里；只挂 `.db` 会让 `-wal` / `-shm` 落在容器可写层，容器一重建就丢。备份就是打包 `./data/` 整个目录，**里面任何一个文件都不要单独删**。
-- 想用预构建镜像而不在本机构建：把 `build:` 段换成 `image: ghcr.io/dark-hxx/safety-gateway:latest` 并删掉 `args:` 即可（此时没有 `.env` 入口，上游地址 / 管理员口令只能在控制台填，审核渠道也在控制台配置）。
+- 想用预构建镜像而不在本机构建：把 `build:` 段换成 `image: ghcr.io/2ue/jev-safety-gateway:latest` 并删掉 `args:` 即可（此时没有 `.env` 入口，上游地址 / 管理员口令只能在控制台填，审核渠道也在控制台配置）。镜像标签为版本号（初始 `0.01`）、`latest` 与 `sha-<短提交>`，推送 `v*` 标签时由 GitHub Actions 自动发布。
 - 上游在另一套 compose / 容器里、网关解析不到它：见 [docs/deployment.md](docs/deployment.md) 的「与别的 compose 项目互通网络」。
 
 升级：`git pull && docker compose up -d --build`。
@@ -161,7 +161,7 @@ docker compose up -d --build
 一条命令搞定：自动识别架构、拉取最新 Release、装成开机自启服务（再跑一次即升级）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dark-hxx/jev-safety-gateway/master/deploy/linux/install-remote.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/2ue/jev-safety-gateway/master/deploy/linux/install-remote.sh | sudo bash
 ```
 
 <details>
@@ -169,9 +169,9 @@ curl -fsSL https://raw.githubusercontent.com/dark-hxx/jev-safety-gateway/master/
 
 ```bash
 # ARM64 把 amd64 换成 arm64；VER 换成 Releases 页最新版本号
-VER=1.0.1
+VER=0.01
 curl -fL -o safety-gateway.tar.gz \
-  https://github.com/dark-hxx/jev-safety-gateway/releases/download/v${VER}/safety-gateway-${VER}-linux-amd64.tar.gz
+  https://github.com/2ue/jev-safety-gateway/releases/download/v${VER}/safety-gateway-${VER}-linux-amd64.tar.gz
 tar xzf safety-gateway.tar.gz && cd safety-gateway-${VER}-linux-amd64
 sudo ./install.sh
 ```
@@ -201,7 +201,7 @@ sudo ./install.sh
 | `review_scopes` | 送审范围（`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`） | `["latest_turn"]` |
 | `image_review_mode` | 图片处理模式：`exclude` 剔除 / `mixed` 混检 / `separate` 单独送检 | `exclude` |
 | `image_fail_policy` | 图片审核不可用策略：`inherit` 跟随 `fail_open` / `allow` 跳过并放行 / `error` 返回 503 | `inherit` |
-| `suspicious_action` | 可疑内容的处置：`allow` 观察放行 / `block` 拦截 | `allow` |
+| `suspicious_action` | 策略层对 `suspicious` 风险观测的处置：`allow` 放行 / `block` 拦截 | `allow` |
 | `fail_open` | 审核渠道不可用时是否放行 | `true` |
 | `expose_review_details` | 错误响应是否附带 `categories` | `false` |
 | `check_response` | 是否同时审核上游响应内容（开启后响应不再流式） | `false` |
@@ -252,11 +252,11 @@ sudo ./install.sh
 | `path_allowlist_prefixes` | 白名单前缀（逗号分隔），与内置接口表取并集 | `/v1/,/v1beta/` |
 | `abuse_count_unknown_path` | 未知路径的拒绝计入滥用次数，达到阈值即封禁该 IP | `false` |
 
-审核渠道（`review_channels` 表）与本地规则（`local_rules` 表）不在上表里，通过控制台「设置 → 审核渠道」与「本地规则」页，或管理 API `/api/review-channels`、`/api/local-rules` 管理。渠道支持 TypeSafe/JEV、OpenAI、阿里云 AI 安全围栏、Qwen3Guard；本地规则内置 10 个默认关闭的模板。
+审核渠道（`review_channels` 表）与本地规则（`local_rules` 表）不在上表里，通过控制台「设置 → 审核渠道」与「本地规则」页，或管理 API `/api/review-channels`、`/api/local-rules` 管理。渠道支持 TypeSafe/JEV、OpenAI、阿里云 AI 安全围栏、Qwen3Guard 等已注册 Provider（`GET /api/review-providers` 可发现）；本地规则内置 10 个默认关闭的模板。
 
 渠道级配置还包括：`max_input_chars`（`0` 继承全局 `max_state_chars`，`>0` 可单独覆盖到 200000，例如长文本渠道配置 100000 / 200000）、`input_overflow_policy`（`clamp` 截断并在审计尝试中标记 `input_clamped` / `reject` 跳过该渠道）、`cooldown_sec`（`0` 继承全局，`>0` 覆盖该渠道常规/限流/鉴权冷却，`Retry-After` 仍优先）、`rate_limit_rps` / `rate_limit_burst`（渠道级令牌桶限流，0 表示不限制；超出时本次请求直接切换其他渠道，不排队等待）、`new_api_keys` / `remove_api_keys`（同一渠道可保存最多 `review_channel_max_api_keys`（默认 20）个 API Key，请求轮询使用；某个 Key 遇到 401/403/429 时只冷却该 Key 并自动换下一个，修改 Provider 或 Base URL 会清空旧 Key）与 `scopes`。
 
-判定逻辑：本地规则先按关键词/正则与上下文条件判断，命中 `block` 直接返回 403；否则按审查范围提取文本与图片，交给已启用的审核渠道。TypeSafe/JEV 渠道发送 `noul` 问题并返回 0–1 分数（越接近 1 = 越安全），OpenAI / 阿里云 / Qwen3Guard 渠道按各自响应归一化为 `none / suspicious / risky`。最终聚合顺序为 `block > unavailable/input-too-long > observe > allow`，拦截返回 **403**，统一错误包络：
+判定逻辑：检测层先由本地规则按关键词/正则与上下文条件输出风险观测（`suspicious` / `risky`），命中 `risky` 由策略层直接判定 403 并跳过模型；否则按审查范围提取文本与图片，交给已启用的审核渠道。TypeSafe/JEV 渠道发送 `noul` 问题并返回 0–1 分数（越接近 1 = 越安全），OpenAI / 阿里云 / Qwen3Guard 渠道按各自响应归一化为 `none / suspicious / risky`。策略层聚合顺序为 `risky > unavailable/input-too-long > suspicious > allow`：`risky` 一律拦截，`suspicious` 由 `suspicious_action` 决定放行或 403，拦截返回 **403**，统一错误包络：
 
 ```json
 {
@@ -278,7 +278,7 @@ sudo ./install.sh
 
 - **审查范围可配置** — 默认只送检最新一轮用户输入，避免有害内容被稀释；可在控制台扩展为当前用户、系统提示、用户历史、工具输出等
 - **送检前自动净化** — 剥离 `<system-reminder>` 注入上下文、解码长 base64 段防绕过（可在控制台关）
-- **本地规则前置拦截** — 关键词/正则规则支持边界、引用、否定、讨论、排除等上下文判断；`block` 命中直接拦截且不调用模型，`observe` 命中记录后继续送审
+- **本地规则前置拦截** — 关键词/正则规则支持边界、引用、否定、讨论、排除等上下文判断；`risk_level=risky` 命中直接拦截且不调用模型，`risk_level=suspicious` 命中记录后继续送审，最终由策略层按 `suspicious_action` 决定
 - **图片三种模式** — `exclude` 剔除图片、`mixed` 文本与图片混检、`separate` 文本与图片分别送检；图片失败策略可选 `inherit` / `allow` / `error`
 - **取不出文本就原样转发** — 不改字节，SSE / 分块 / 大文件（> `inspect_max_body_bytes`，默认 8 MiB）都不受影响
 - **`max_state_chars` 默认 16000** — 作为全局默认上限；渠道可用 `max_input_chars` 单独覆盖到 100000 / 200000（`0` 继承全局）。调大上限时同步调大渠道 `timeout_ms` 与 `review_queue_timeout_ms`；本地规则使用独立的 `local_rules_max_scan_chars`（默认 500000，无固定上限），不受大模型渠道上限影响，当前仍不做分片，见[后续改造路线](docs/features/future-roadmap.md)
@@ -413,14 +413,14 @@ cmd/safety-gateway/        入口、环境变量初始化；Windows 服务入口
 internal/config/           SQLite 存储：设置、审核渠道、本地规则、日志、统计
 internal/extract/          按 API 路径与审查范围提取文本、图片
 internal/localrules/       本地规则引擎（关键词/正则、上下文判断、模板）
-internal/review/           审核核心：类型、provider 接口、注册表、编排、策略、契约
+internal/review/           审核核心：类型、provider 接口与注册表、编排、策略层、契约
   typesafe/                TypeSafe / JEV provider
   openai/                  OpenAI Moderations provider
   aliyun/                  阿里云 AI 安全围栏 provider（ACS3 签名）
   qwenguard/               自建 Qwen3Guard provider
 internal/verdictcache/     审核结果去重缓存
 internal/audit/            审计日志异步批量写入
-internal/proxy/            过滤反向代理（本地规则 → 审核 → 放行/拦截）
+internal/proxy/            执行层：过滤反向代理（消费 Decision → 转发/403/503）
 internal/logx/             日志（SAFETY_LOG_FILE 文件输出 + 按大小轮转）
 internal/admin/            管理 API + 口令鉴权 + 内嵌控制台
 internal/server/           两个监听器装配（代理 :8080 / 控制台 127.0.0.1:8081）

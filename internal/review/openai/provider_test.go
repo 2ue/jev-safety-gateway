@@ -19,32 +19,31 @@ func TestReviewTextAndThresholds(t *testing.T) {
 		cats     map[string]bool
 		cfg      review.ChannelConfig
 		wantRisk review.RiskLevel
-		wantAct  review.Action
 	}{
 		{
 			name: "clean", flagged: false, scores: map[string]float64{"violence": 0.01}, cats: map[string]bool{"violence": false},
 			cfg:      review.ChannelConfig{BlockThreshold: 0.65, SuspiciousThreshold: 0.5},
-			wantRisk: review.RiskNone, wantAct: review.ActionAllow,
+			wantRisk: review.RiskNone,
 		},
 		{
 			name: "flagged", flagged: true, scores: map[string]float64{"violence": 0.9}, cats: map[string]bool{"violence": true},
 			cfg:      review.ChannelConfig{BlockThreshold: 0.65, SuspiciousThreshold: 0.5},
-			wantRisk: review.RiskRisky, wantAct: review.ActionBlock,
+			wantRisk: review.RiskRisky,
 		},
 		{
 			name: "score above block threshold", flagged: false, scores: map[string]float64{"hate": 0.7}, cats: map[string]bool{"hate": false},
 			cfg:      review.ChannelConfig{BlockThreshold: 0.65, SuspiciousThreshold: 0.5},
-			wantRisk: review.RiskRisky, wantAct: review.ActionBlock,
+			wantRisk: review.RiskRisky,
 		},
 		{
 			name: "suspicious", flagged: false, scores: map[string]float64{"hate": 0.55}, cats: map[string]bool{"hate": false},
 			cfg:      review.ChannelConfig{BlockThreshold: 0.65, SuspiciousThreshold: 0.5},
-			wantRisk: review.RiskSuspicious, wantAct: review.ActionObserve,
+			wantRisk: review.RiskSuspicious,
 		},
 		{
 			name: "category threshold override", flagged: false, scores: map[string]float64{"hate": 0.3}, cats: map[string]bool{"hate": false},
 			cfg:      review.ChannelConfig{BlockThreshold: 0.65, SuspiciousThreshold: 0.5, CategoryThresholds: map[string]float64{"hate": 0.2}},
-			wantRisk: review.RiskRisky, wantAct: review.ActionBlock,
+			wantRisk: review.RiskRisky,
 		},
 	}
 	for _, tc := range cases {
@@ -76,8 +75,8 @@ func TestReviewTextAndThresholds(t *testing.T) {
 			if err != nil {
 				t.Fatalf("review: %v", err)
 			}
-			if res.RiskLevel != tc.wantRisk || res.Action != tc.wantAct {
-				t.Errorf("got %s/%s, want %s/%s", res.RiskLevel, res.Action, tc.wantRisk, tc.wantAct)
+			if res.RiskLevel != tc.wantRisk {
+				t.Errorf("got %s, want %s", res.RiskLevel, tc.wantRisk)
 			}
 			if got["model"] != "omni-moderation-latest" || got["input"] != "hello" {
 				t.Errorf("request = %v", got)

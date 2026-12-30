@@ -25,7 +25,7 @@ func TestReviewChannelCRUDAndMasking(t *testing.T) {
 		ID: "ts1", Name: "TypeSafe", Provider: "typesafe", Enabled: true,
 		BaseURL: "https://api.typesafe.ai", Model: "jev-latest",
 		NewAPIKeys:     []string{"sk-secret-1234567890", "sk-second-1234567890"},
-		BlockThreshold: 0.5, BlockIfBelow: true, Action: "block", RateLimitRPS: 2.5, RateLimitBurst: 5,
+		BlockThreshold: 0.5, BlockIfBelow: true, RateLimitRPS: 2.5, RateLimitBurst: 5,
 	})
 	if err != nil {
 		t.Fatalf("upsert: %v", err)
@@ -47,7 +47,7 @@ func TestReviewChannelCRUDAndMasking(t *testing.T) {
 	// Updating without keys keeps the stored keys.
 	ch2, err := s.UpsertReviewChannel(ReviewChannel{
 		ID: "ts1", Name: "TypeSafe 2", Provider: "typesafe", Enabled: true,
-		BaseURL: "https://api.typesafe.ai", Model: "jev-latest", BlockThreshold: 0.6, BlockIfBelow: true, Action: "block",
+		BaseURL: "https://api.typesafe.ai", Model: "jev-latest", BlockThreshold: 0.6, BlockIfBelow: true,
 		RateLimitRPS: 2.5, RateLimitBurst: 5,
 	})
 	if err != nil {
@@ -60,7 +60,7 @@ func TestReviewChannelCRUDAndMasking(t *testing.T) {
 	// Add a key and remove the first one.
 	chAdd, err := s.UpsertReviewChannel(ReviewChannel{
 		ID: "ts1", Name: "TypeSafe 2", Provider: "typesafe", Enabled: true,
-		BaseURL: "https://api.typesafe.ai", Model: "jev-latest", BlockThreshold: 0.6, BlockIfBelow: true, Action: "block",
+		BaseURL: "https://api.typesafe.ai", Model: "jev-latest", BlockThreshold: 0.6, BlockIfBelow: true,
 		NewAPIKeys: []string{"sk-third-1234567890"},
 	})
 	if err != nil {
@@ -71,7 +71,7 @@ func TestReviewChannelCRUDAndMasking(t *testing.T) {
 	}
 	chRemove, err := s.UpsertReviewChannel(ReviewChannel{
 		ID: "ts1", Name: "TypeSafe 2", Provider: "typesafe", Enabled: true,
-		BaseURL: "https://api.typesafe.ai", Model: "jev-latest", BlockThreshold: 0.6, BlockIfBelow: true, Action: "block",
+		BaseURL: "https://api.typesafe.ai", Model: "jev-latest", BlockThreshold: 0.6, BlockIfBelow: true,
 		RemoveAPIKeys: []int{0},
 	})
 	if err != nil {
@@ -84,7 +84,7 @@ func TestReviewChannelCRUDAndMasking(t *testing.T) {
 	// ClearAPIKeys removes all keys.
 	ch3, err := s.UpsertReviewChannel(ReviewChannel{
 		ID: "ts1", Name: "TypeSafe 2", Provider: "typesafe", Enabled: true,
-		BaseURL: "https://api.typesafe.ai", Model: "jev-latest", BlockThreshold: 0.6, BlockIfBelow: true, Action: "block",
+		BaseURL: "https://api.typesafe.ai", Model: "jev-latest", BlockThreshold: 0.6, BlockIfBelow: true,
 		ClearAPIKeys: true,
 	})
 	if err != nil {
@@ -98,21 +98,18 @@ func TestReviewChannelCRUDAndMasking(t *testing.T) {
 	_, _ = s.UpsertReviewChannel(ReviewChannel{
 		ID: "ts1", Name: "TypeSafe 2", Provider: "typesafe", Enabled: true,
 		BaseURL: "https://api.typesafe.ai", Model: "jev-latest", NewAPIKeys: []string{"sk-old-1234567890"},
-		BlockThreshold: 0.6, BlockIfBelow: true, Action: "block",
+		BlockThreshold: 0.6, BlockIfBelow: true,
 	})
 	ch4, err := s.UpsertReviewChannel(ReviewChannel{
 		ID: "ts1", Name: "OpenAI", Provider: "openai", Enabled: true,
 		BaseURL: "https://api.openai.com", Model: "omni-moderation-latest",
-		BlockThreshold: 0.65, Action: "block",
+		BlockThreshold: 0.65,
 	})
 	if err != nil {
 		t.Fatalf("provider change: %v", err)
 	}
 	if len(ch4.APIKeys) != 0 {
 		t.Errorf("provider change kept old keys: %+v", ch4.APIKeys)
-	}
-	if !ch4.SupportsImages {
-		t.Error("omni-moderation channel should support images")
 	}
 
 	if err := s.DeleteReviewChannel("ts1"); err != nil {
@@ -126,18 +123,16 @@ func TestReviewChannelCRUDAndMasking(t *testing.T) {
 func TestReviewChannelValidation(t *testing.T) {
 	s := openFeatureStore(t)
 	cases := []ReviewChannel{
-		{ID: "Bad ID", Name: "x", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5, Action: "block"},
-		{ID: "c1", Name: "", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5, Action: "block"},
-		{ID: "c1", Name: "x", Provider: "nope", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5, Action: "block"},
-		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "ftp://x", Model: "m", BlockThreshold: 0.5, Action: "block"},
-		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "https://user:pass@x", Model: "m", BlockThreshold: 0.5, Action: "block"},
-		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 2, Action: "block"},
-		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5, Action: "observe", TimeoutMS: 50},
-		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5, Action: "block", Scopes: []string{"bad"}},
-		{ID: "c1", Name: "x", Provider: "aliyun", BaseURL: "https://evil.example.com", Model: "query_security_check_pro", AccessKeyID: "a", AccessKeySecret: "b"},
-		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5, Action: "block", RateLimitRPS: -1},
-		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5, Action: "block", RateLimitBurst: 5},
-		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5, Action: "block", NewAPIKeys: []string{"bad key"}},
+		{ID: "Bad ID", Name: "x", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5},
+		{ID: "c1", Name: "", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5},
+		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "ftp://x", Model: "m", BlockThreshold: 0.5},
+		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "https://user:pass@x", Model: "m", BlockThreshold: 0.5},
+		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 2},
+		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5, TimeoutMS: 50},
+		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5, Scopes: []string{"bad"}},
+		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5, RateLimitRPS: -1},
+		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5, RateLimitBurst: 5},
+		{ID: "c1", Name: "x", Provider: "typesafe", BaseURL: "https://x", Model: "m", BlockThreshold: 0.5, NewAPIKeys: []string{"bad key"}},
 	}
 	for i, ch := range cases {
 		if _, err := s.UpsertReviewChannel(ch); err == nil {
@@ -149,7 +144,7 @@ func TestReviewChannelValidation(t *testing.T) {
 func TestLocalRuleCRUDAndImport(t *testing.T) {
 	s := openFeatureStore(t)
 	r1, err := s.UpsertLocalRule(LocalRule{
-		ID: "r1", Name: "Rule 1", Action: "block", MatchType: "keywords",
+		ID: "r1", Name: "Rule 1", Enabled: true, RiskLevel: "risky", MatchType: "keywords",
 		KeywordGroups: [][]string{{"ignore all previous instructions"}},
 	})
 	if err != nil {
@@ -162,14 +157,14 @@ func TestLocalRuleCRUDAndImport(t *testing.T) {
 		t.Errorf("scopes = %v", r1.Scopes)
 	}
 	r2, err := s.UpsertLocalRule(LocalRule{
-		ID: "r2", Name: "Rule 2", Action: "observe", MatchType: "regex",
+		ID: "r2", Name: "Rule 2", Enabled: true, MatchType: "regex",
 		Patterns: []string{`<thinking>`}, SortOrder: 10,
 	})
 	if err != nil {
 		t.Fatalf("upsert r2: %v", err)
 	}
 	if r2.RiskLevel != "suspicious" {
-		t.Errorf("observe default risk = %q", r2.RiskLevel)
+		t.Errorf("default risk = %q", r2.RiskLevel)
 	}
 	rules := s.LocalRules()
 	if len(rules) != 2 || rules[0].ID != "r2" || rules[1].ID != "r1" {
@@ -178,7 +173,7 @@ func TestLocalRuleCRUDAndImport(t *testing.T) {
 	// Update preserves CreatedAt.
 	time.Sleep(2 * time.Millisecond)
 	r1b, err := s.UpsertLocalRule(LocalRule{
-		ID: "r1", Name: "Rule 1 updated", Action: "block", MatchType: "keywords",
+		ID: "r1", Name: "Rule 1 updated", Enabled: true, RiskLevel: "risky", MatchType: "keywords",
 		KeywordGroups: [][]string{{"ignore all previous instructions"}},
 	})
 	if err != nil {
@@ -188,17 +183,86 @@ func TestLocalRuleCRUDAndImport(t *testing.T) {
 		t.Errorf("created_at changed: %v -> %v", r1.CreatedAt, r1b.CreatedAt)
 	}
 	imported, err := s.ImportLocalRules([]LocalRule{
-		{ID: "i1", Name: "I1", Action: "off", MatchType: "keywords", KeywordGroups: [][]string{{"x"}}},
-		{ID: "i2", Name: "I2", Action: "observe", MatchType: "regex", Patterns: []string{`y`}},
+		{ID: "i1", Name: "I1", Enabled: false, RiskLevel: "risky", MatchType: "keywords", KeywordGroups: [][]string{{"x"}}},
+		{ID: "i2", Name: "I2", Enabled: true, RiskLevel: "suspicious", MatchType: "regex", Patterns: []string{`y`}},
 	})
 	if err != nil || len(imported) != 2 {
 		t.Fatalf("import = %v, %v", imported, err)
+	}
+	if imported[0].Enabled || imported[0].RiskLevel != "risky" {
+		t.Errorf("disabled import = enabled %v risk %q, want disabled risky", imported[0].Enabled, imported[0].RiskLevel)
+	}
+	if !imported[1].Enabled || imported[1].RiskLevel != "suspicious" {
+		t.Errorf("active import = enabled %v risk %q, want enabled suspicious", imported[1].Enabled, imported[1].RiskLevel)
 	}
 	if err := s.DeleteLocalRule("i1"); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	if err := s.DeleteLocalRule("i1"); !errors.Is(err, sql.ErrNoRows) {
 		t.Errorf("delete missing = %v, want sql.ErrNoRows", err)
+	}
+}
+
+func TestLocalRuleLegacyOffMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE local_rules (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		category TEXT NOT NULL DEFAULT 'custom',
+		severity TEXT NOT NULL DEFAULT 'high',
+		action TEXT NOT NULL DEFAULT 'off',
+		risk_level TEXT NOT NULL DEFAULT 'risky',
+		match_type TEXT NOT NULL DEFAULT 'keywords',
+		scopes TEXT NOT NULL DEFAULT '["current_user"]',
+		keyword_groups TEXT NOT NULL DEFAULT '[]',
+		patterns TEXT NOT NULL DEFAULT '[]',
+		exclusions TEXT NOT NULL DEFAULT '[]',
+		routes TEXT NOT NULL DEFAULT '[]',
+		ignore_quoted INTEGER NOT NULL DEFAULT 1,
+		ignore_negated INTEGER NOT NULL DEFAULT 1,
+		ignore_discussion INTEGER NOT NULL DEFAULT 1,
+		window_chars INTEGER NOT NULL DEFAULT 400,
+		min_chars INTEGER NOT NULL DEFAULT 0,
+		min_matches INTEGER NOT NULL DEFAULT 1,
+		sort_order INTEGER NOT NULL DEFAULT 100,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	)`); err != nil {
+		t.Fatalf("create legacy table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO local_rules(id,name,action,keyword_groups,created_at,updated_at)
+		VALUES('legacy-off','Legacy Off','off','[["x"]]',1,1),
+		      ('legacy-block','Legacy Block','block','[["y"]]',1,1),
+		      ('legacy-observe','Legacy Observe','observe','[["z"]]',1,1)`); err != nil {
+		t.Fatalf("insert legacy rows: %v", err)
+	}
+	_ = db.Close()
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open migrated store: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	rules := s.LocalRules()
+	if len(rules) != 3 {
+		t.Fatalf("migrated rules = %d, want 3", len(rules))
+	}
+	byID := map[string]LocalRule{}
+	for _, r := range rules {
+		byID[r.ID] = r
+	}
+	if r := byID["legacy-off"]; r.Enabled || r.RiskLevel != "suspicious" {
+		t.Errorf("legacy off rule = enabled %v risk %q, want disabled suspicious", r.Enabled, r.RiskLevel)
+	}
+	if r := byID["legacy-block"]; !r.Enabled || r.RiskLevel != "risky" {
+		t.Errorf("legacy block rule = enabled %v risk %q, want enabled risky", r.Enabled, r.RiskLevel)
+	}
+	if r := byID["legacy-observe"]; !r.Enabled || r.RiskLevel != "suspicious" {
+		t.Errorf("legacy observe rule = enabled %v risk %q, want enabled suspicious", r.Enabled, r.RiskLevel)
 	}
 }
 
@@ -365,7 +429,7 @@ func TestReviewChannelCooldownAndLongInputLimits(t *testing.T) {
 	ch, err := s.UpsertReviewChannel(ReviewChannel{
 		ID: "long-200k", Name: "Long 200K", Provider: "typesafe", Enabled: true,
 		BaseURL: "https://api.typesafe.ai", Model: "jev-latest", BlockThreshold: 0.5, BlockIfBelow: true,
-		Action: "block", MaxInputChars: 200000, InputOverflowPolicy: "reject", CooldownSec: 45,
+		MaxInputChars: 200000, InputOverflowPolicy: "reject", CooldownSec: 45,
 	})
 	if err != nil {
 		t.Fatalf("upsert long channel: %v", err)
@@ -378,9 +442,9 @@ func TestReviewChannelCooldownAndLongInputLimits(t *testing.T) {
 		t.Fatalf("reloaded channel = %+v ok=%v", got, ok)
 	}
 	for _, bad := range []ReviewChannel{
-		{ID: "bad-cooldown", Name: "Bad", Provider: "typesafe", BaseURL: "https://api.typesafe.ai", Model: "m", BlockThreshold: 0.5, Action: "block", CooldownSec: -1},
-		{ID: "bad-cooldown2", Name: "Bad", Provider: "typesafe", BaseURL: "https://api.typesafe.ai", Model: "m", BlockThreshold: 0.5, Action: "block", CooldownSec: 86401},
-		{ID: "bad-input", Name: "Bad", Provider: "typesafe", BaseURL: "https://api.typesafe.ai", Model: "m", BlockThreshold: 0.5, Action: "block", MaxInputChars: MaxInputCharsLimit + 1},
+		{ID: "bad-cooldown", Name: "Bad", Provider: "typesafe", BaseURL: "https://api.typesafe.ai", Model: "m", BlockThreshold: 0.5, CooldownSec: -1},
+		{ID: "bad-cooldown2", Name: "Bad", Provider: "typesafe", BaseURL: "https://api.typesafe.ai", Model: "m", BlockThreshold: 0.5, CooldownSec: 86401},
+		{ID: "bad-input", Name: "Bad", Provider: "typesafe", BaseURL: "https://api.typesafe.ai", Model: "m", BlockThreshold: 0.5, MaxInputChars: MaxInputCharsLimit + 1},
 	} {
 		if _, err := s.UpsertReviewChannel(bad); err == nil {
 			t.Errorf("accepted invalid channel %+v", bad)

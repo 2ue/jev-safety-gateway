@@ -92,12 +92,12 @@ func TestServicePriorityFailoverAndCooldown(t *testing.T) {
 	var c1Calls, c2Calls atomic.Int64
 	c1 := fakeTypesafe(t, 0.9, http.StatusInternalServerError, &c1Calls)
 	c2 := fakeTypesafe(t, 0.9, 0, &c2Calls)
-	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: c1.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block"})
-	addChannel(t, store, config.ReviewChannel{ID: "c2", Name: "C2", Provider: "typesafe", Enabled: true, Priority: 20, BaseURL: c2.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block"})
+	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: c1.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true})
+	addChannel(t, store, config.ReviewChannel{ID: "c2", Name: "C2", Provider: "typesafe", Enabled: true, Priority: 20, BaseURL: c2.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true})
 
 	svc := review.NewService(store)
 	res := svc.Review(context.Background(), review.ReviewRequest{Text: "hello"})
-	if !res.Evaluated || res.Unavailable || res.RiskLevel != review.RiskNone || res.Action != review.ActionAllow {
+	if !res.Evaluated || res.Unavailable || res.RiskLevel != review.RiskNone {
 		t.Fatalf("result = %+v, want allow/none", res)
 	}
 	if res.ChannelID != "c2" || res.Source != "typesafe" {
@@ -142,7 +142,7 @@ func TestServiceDedupAndConfigHash(t *testing.T) {
 	store := newStore(t, set)
 	var calls atomic.Int64
 	srv := fakeTypesafe(t, 0.9, 0, &calls)
-	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block"})
+	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true})
 	svc := review.NewService(store)
 
 	first := svc.Review(context.Background(), review.ReviewRequest{Text: "same"})
@@ -162,7 +162,7 @@ func TestServiceDedupAndConfigHash(t *testing.T) {
 	}
 
 	// Changing the channel configuration must change the cache key.
-	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.95, BlockIfBelow: true, Action: "block"})
+	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.95, BlockIfBelow: true})
 	_ = svc.Review(context.Background(), review.ReviewRequest{Text: "same"})
 	if calls.Load() != 3 {
 		t.Errorf("calls after config change = %d, want 3", calls.Load())
@@ -174,8 +174,8 @@ func TestServiceInputTooLong(t *testing.T) {
 	var c1Calls, c2Calls atomic.Int64
 	c1 := fakeTypesafe(t, 0.9, 0, &c1Calls)
 	c2 := fakeTypesafe(t, 0.9, 0, &c2Calls)
-	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: c1.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block", MaxInputChars: 5, InputOverflowPolicy: "reject"})
-	addChannel(t, store, config.ReviewChannel{ID: "c2", Name: "C2", Provider: "typesafe", Enabled: true, Priority: 20, BaseURL: c2.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block", MaxInputChars: 100, InputOverflowPolicy: "clamp"})
+	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: c1.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, MaxInputChars: 5, InputOverflowPolicy: "reject"})
+	addChannel(t, store, config.ReviewChannel{ID: "c2", Name: "C2", Provider: "typesafe", Enabled: true, Priority: 20, BaseURL: c2.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, MaxInputChars: 100, InputOverflowPolicy: "clamp"})
 	svc := review.NewService(store)
 
 	res := svc.Review(context.Background(), review.ReviewRequest{Text: "1234567890"})
@@ -192,7 +192,7 @@ func TestServiceInputTooLong(t *testing.T) {
 	// Only the rejecting channel: all failures are input_too_long.
 	store2 := newStore(t, baseSet())
 	c3 := fakeTypesafe(t, 0.9, 0, nil)
-	addChannel(t, store2, config.ReviewChannel{ID: "c3", Name: "C3", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: c3.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block", MaxInputChars: 5, InputOverflowPolicy: "reject"})
+	addChannel(t, store2, config.ReviewChannel{ID: "c3", Name: "C3", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: c3.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, MaxInputChars: 5, InputOverflowPolicy: "reject"})
 	res = review.NewService(store2).Review(context.Background(), review.ReviewRequest{Text: "1234567890"})
 	if !res.InputTooLong || res.ErrorCode != review.CodeInputTooLong || res.RiskLevel != review.RiskNone {
 		t.Fatalf("result = %+v, want input_too_long/none", res)
@@ -216,7 +216,7 @@ func TestServiceImageModes(t *testing.T) {
 		var calls atomic.Int64
 		var inputs []string
 		srv := fakeOpenAI(t, &calls, &inputs)
-		addChannel(t, store, config.ReviewChannel{ID: "o1", Name: "O1", Provider: "openai", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "omni-moderation-latest", BlockThreshold: 0.65, SuspiciousThreshold: 0.5, Action: "block"})
+		addChannel(t, store, config.ReviewChannel{ID: "o1", Name: "O1", Provider: "openai", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "omni-moderation-latest", BlockThreshold: 0.65, SuspiciousThreshold: 0.5})
 		res := review.NewService(store).Review(context.Background(), review.ReviewRequest{Text: text, Images: []review.ImageRef{img}, ImageMode: review.ImageExclude})
 		if res.Unavailable || res.RiskLevel != review.RiskNone {
 			t.Fatalf("result = %+v", res)
@@ -234,7 +234,7 @@ func TestServiceImageModes(t *testing.T) {
 		var calls atomic.Int64
 		var inputs []string
 		srv := fakeOpenAI(t, &calls, &inputs)
-		addChannel(t, store, config.ReviewChannel{ID: "o1", Name: "O1", Provider: "openai", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "omni-moderation-latest", BlockThreshold: 0.65, SuspiciousThreshold: 0.5, Action: "block"})
+		addChannel(t, store, config.ReviewChannel{ID: "o1", Name: "O1", Provider: "openai", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "omni-moderation-latest", BlockThreshold: 0.65, SuspiciousThreshold: 0.5})
 		res := review.NewService(store).Review(context.Background(), review.ReviewRequest{Text: text, Images: []review.ImageRef{img}, ImageMode: review.ImageMixed})
 		if res.Unavailable || res.RiskLevel != review.RiskNone {
 			t.Fatalf("result = %+v", res)
@@ -252,7 +252,7 @@ func TestServiceImageModes(t *testing.T) {
 		var calls atomic.Int64
 		var inputs []string
 		srv := fakeOpenAI(t, &calls, &inputs)
-		addChannel(t, store, config.ReviewChannel{ID: "o1", Name: "O1", Provider: "openai", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "omni-moderation-latest", BlockThreshold: 0.65, SuspiciousThreshold: 0.5, Action: "block"})
+		addChannel(t, store, config.ReviewChannel{ID: "o1", Name: "O1", Provider: "openai", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "omni-moderation-latest", BlockThreshold: 0.65, SuspiciousThreshold: 0.5})
 		res := review.NewService(store).Review(context.Background(), review.ReviewRequest{Text: text, Images: []review.ImageRef{img}, ImageMode: review.ImageSeparate})
 		if res.Unavailable || res.RiskLevel != review.RiskNone {
 			t.Fatalf("result = %+v", res)
@@ -280,7 +280,7 @@ func TestServiceImageFailPolicyWithTextOnlyChannel(t *testing.T) {
 			set.ImageFailPolicy = policy
 			store := newStore(t, set)
 			srv := fakeTypesafe(t, 0.9, 0, nil)
-			addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block"})
+			addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true})
 			res := review.NewService(store).Review(context.Background(), review.ReviewRequest{Text: "hello", Images: []review.ImageRef{img}, ImageMode: review.ImageMixed})
 			switch policy {
 			case "error":
@@ -307,12 +307,12 @@ func TestServiceTestChannel(t *testing.T) {
 	store := newStore(t, baseSet())
 	srv := fakeTypesafe(t, 0.9, 0, nil)
 	svc := review.NewService(store)
-	ch := config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block"}
+	ch := config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true}
 	res, err := svc.TestChannel(context.Background(), ch)
 	if err != nil {
 		t.Fatalf("test channel: %v", err)
 	}
-	if res.RiskLevel != review.RiskNone || res.Action != review.ActionAllow {
+	if res.RiskLevel != review.RiskNone {
 		t.Errorf("result = %+v, want allow/none", res)
 	}
 	if _, err := svc.TestChannel(context.Background(), config.ReviewChannel{ID: "bad", Name: "Bad", Provider: "nope"}); err == nil {
@@ -342,7 +342,7 @@ func TestServiceDedupCoalescesConcurrentRequests(t *testing.T) {
 		})
 	}))
 	t.Cleanup(srv.Close)
-	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block"})
+	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true})
 	svc := review.NewService(store)
 
 	const n = 20
@@ -375,7 +375,7 @@ func TestServiceDedupCoalescesConcurrentRequests(t *testing.T) {
 	}
 	cached := 0
 	for res := range results {
-		if res.Unavailable || res.RiskLevel != review.RiskNone || res.Action != review.ActionAllow {
+		if res.Unavailable || res.RiskLevel != review.RiskNone {
 			t.Fatalf("result = %+v, want allow/none", res)
 		}
 		if res.Cached {
@@ -415,7 +415,7 @@ func TestServiceDedupCoalescesConcurrentFailureWithoutCaching(t *testing.T) {
 		})
 	}))
 	t.Cleanup(srv.Close)
-	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block"})
+	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true})
 	svc := review.NewService(store)
 
 	const n = 10
@@ -456,7 +456,7 @@ func TestServiceDedupCoalescesConcurrentFailureWithoutCaching(t *testing.T) {
 	// request must reach it and succeed.
 	fail.Store(false)
 	res := svc.Review(context.Background(), review.ReviewRequest{Text: "same failing"})
-	if res.Unavailable || res.RiskLevel != review.RiskNone || res.Action != review.ActionAllow {
+	if res.Unavailable || res.RiskLevel != review.RiskNone {
 		t.Fatalf("recovered result = %+v, want allow/none", res)
 	}
 	if got := calls.Load(); got != 2 {
@@ -496,7 +496,7 @@ func TestServiceDedupWaiterTakesOverWhenLeaderCancels(t *testing.T) {
 		})
 	}))
 	t.Cleanup(srv.Close)
-	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block"})
+	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true})
 	svc := review.NewService(store)
 
 	leaderCtx, cancelLeader := context.WithCancel(context.Background())
@@ -529,7 +529,7 @@ func TestServiceDedupWaiterTakesOverWhenLeaderCancels(t *testing.T) {
 	}
 	releaseAll()
 	followerRes := <-followerDone
-	if followerRes.Unavailable || followerRes.RiskLevel != review.RiskNone || followerRes.Action != review.ActionAllow {
+	if followerRes.Unavailable || followerRes.RiskLevel != review.RiskNone {
 		t.Fatalf("follower result = %+v, want allow/none", followerRes)
 	}
 }
@@ -553,7 +553,7 @@ func TestServiceHealthReportsSaturation(t *testing.T) {
 		})
 	}))
 	t.Cleanup(srv.Close)
-	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block", MaxConcurrency: 1})
+	addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, MaxConcurrency: 1})
 	svc := review.NewService(store)
 
 	done := make(chan review.ModelResult, 1)
@@ -608,7 +608,7 @@ func TestServiceChannelInputLimitOverridesGlobalDefault(t *testing.T) {
 	t.Cleanup(srv.Close)
 	addChannel(t, store, config.ReviewChannel{
 		ID: "long", Name: "Long", Provider: "typesafe", Enabled: true, Priority: 10,
-		BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
 		MaxInputChars: 100000, InputOverflowPolicy: "clamp",
 	})
 	svc := review.NewService(store)
@@ -636,7 +636,7 @@ func TestServiceChannelInputLimitOverridesGlobalDefault(t *testing.T) {
 
 	if _, err := store.UpsertReviewChannel(config.ReviewChannel{
 		ID: "long", Name: "Long", Provider: "typesafe", Enabled: true, Priority: 10,
-		BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
 		MaxInputChars: 200000, InputOverflowPolicy: "clamp",
 	}); err != nil {
 		t.Fatalf("update channel: %v", err)
@@ -654,7 +654,7 @@ func TestServiceChannelInputLimitOverridesGlobalDefault(t *testing.T) {
 	// Clamp below the channel limit is visible in the attempt.
 	if _, err := store.UpsertReviewChannel(config.ReviewChannel{
 		ID: "long", Name: "Long", Provider: "typesafe", Enabled: true, Priority: 10,
-		BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
 		MaxInputChars: 100, InputOverflowPolicy: "clamp",
 	}); err != nil {
 		t.Fatalf("update clamp channel: %v", err)
@@ -672,7 +672,7 @@ func TestServiceChannelInputLimitOverridesGlobalDefault(t *testing.T) {
 	// Reject uses the same channel limit and reports input_too_long.
 	if _, err := store.UpsertReviewChannel(config.ReviewChannel{
 		ID: "long", Name: "Long", Provider: "typesafe", Enabled: true, Priority: 10,
-		BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
 		MaxInputChars: 100, InputOverflowPolicy: "reject",
 	}); err != nil {
 		t.Fatalf("update reject channel: %v", err)

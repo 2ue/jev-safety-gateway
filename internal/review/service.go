@@ -220,7 +220,7 @@ func ValidateChannel(ch config.ReviewChannel) error {
 // ValidateChannelWithMaxKeys is ValidateChannel with a configured per-channel
 // API-key limit.
 func ValidateChannelWithMaxKeys(ch config.ReviewChannel, maxAPIKeys int) error {
-	config.NormalizeReviewChannel(&ch)
+	NormalizeChannel(&ch)
 	if err := config.ValidateReviewChannelWithLimit(ch, maxAPIKeys); err != nil {
 		return err
 	}
@@ -243,7 +243,7 @@ func ValidateChannelConfig(ch config.ReviewChannel) error {
 // ValidateChannelConfigWithMaxKeys validates a channel including
 // provider-specific configuration regardless of its enabled flag.
 func ValidateChannelConfigWithMaxKeys(ch config.ReviewChannel, maxAPIKeys int) error {
-	config.NormalizeReviewChannel(&ch)
+	NormalizeChannel(&ch)
 	if err := config.ValidateReviewChannelWithLimit(ch, maxAPIKeys); err != nil {
 		return err
 	}
@@ -257,7 +257,7 @@ func ValidateChannelConfigWithMaxKeys(ch config.ReviewChannel, maxAPIKeys int) e
 // TestChannel runs a fixed benign prompt against one channel without writing
 // business audit rows.
 func (s *Service) TestChannel(ctx context.Context, ch config.ReviewChannel) (ChannelResult, error) {
-	config.NormalizeReviewChannel(&ch)
+	NormalizeChannel(&ch)
 	if err := ValidateChannelConfigWithMaxKeys(ch, s.store.Settings().ReviewChannelMaxAPIKeys); err != nil {
 		return ChannelResult{}, err
 	}
@@ -422,7 +422,7 @@ func (s *Service) reviewCoalesced(ctx context.Context, req ReviewRequest, chs []
 
 func canceledReviewResult(latencyMS int64) ModelResult {
 	return ModelResult{
-		Evaluated: true, Unavailable: true, RiskLevel: RiskUnavailable, Action: ActionAllow,
+		Evaluated: true, Unavailable: true, RiskLevel: RiskUnavailable,
 		Source: "unavailable", ErrorCode: CodeReviewUnavailable, Reason: "review canceled",
 		LatencyMS: latencyMS,
 	}
@@ -453,7 +453,7 @@ func (s *Service) endInflight(key string, call *inflightCall, res ModelResult, c
 func (s *Service) reviewExclude(ctx context.Context, req ReviewRequest, chs []config.ReviewChannel, set config.Settings, skipped int) ModelResult {
 	img := ImageSummary{Mode: ImageExclude, Total: len(req.Images), Skipped: len(req.Images), RiskLevel: RiskNone, SkippedReason: "excluded"}
 	if strings.TrimSpace(req.Text) == "" {
-		return ModelResult{Evaluated: true, RiskLevel: RiskNone, Action: ActionAllow, Source: "none", Reason: "no extractable input", Image: img}
+		return ModelResult{Evaluated: true, RiskLevel: RiskNone, Source: "none", Reason: "no extractable input", Image: img}
 	}
 	res := s.runPass(ctx, req, chs, nil, set)
 	res.Image = img
@@ -469,7 +469,7 @@ func (s *Service) reviewMixed(ctx context.Context, req ReviewRequest, chs []conf
 			img.SkippedReason = "images_skipped"
 		}
 		if strings.TrimSpace(req.Text) == "" {
-			return ModelResult{Evaluated: true, RiskLevel: RiskNone, Action: ActionAllow, Source: "none", Reason: "no extractable input", Image: img}
+			return ModelResult{Evaluated: true, RiskLevel: RiskNone, Source: "none", Reason: "no extractable input", Image: img}
 		}
 		res := s.runPass(ctx, req, chs, nil, set)
 		res.Image = img
@@ -483,19 +483,19 @@ func (s *Service) reviewMixed(ctx context.Context, req ReviewRequest, chs []conf
 		if strings.TrimSpace(req.Text) == "" {
 			if set.ImageFailPolicy == "allow" {
 				return ModelResult{
-					Evaluated: true, RiskLevel: RiskNone, Action: ActionAllow, Source: "none",
+					Evaluated: true, RiskLevel: RiskNone, Source: "none",
 					Reason: "image review skipped: no image-capable review channel", Image: img,
 				}
 			}
 			return ModelResult{
-				Evaluated: true, RiskLevel: RiskUnavailable, Action: ActionAllow, Source: "unavailable",
+				Evaluated: true, RiskLevel: RiskUnavailable, Source: "unavailable",
 				Unavailable: true, ForceError: set.ImageFailPolicy == "error",
 				ErrorCode: CodeReviewUnavailable, Reason: "no image-capable review channel", Image: img,
 			}
 		}
 		res := s.runPass(ctx, req, chs, nil, set)
 		res.Image = img
-		if res.Action == ActionBlock {
+		if res.RiskLevel == RiskRisky {
 			return res
 		}
 		switch set.ImageFailPolicy {
@@ -532,7 +532,7 @@ func (s *Service) reviewMixed(ctx context.Context, req ReviewRequest, chs []conf
 		if res.SkippedImages > 0 {
 			img.SkippedReason = "images_skipped"
 		}
-		if res.Action != ActionBlock {
+		if res.RiskLevel != RiskRisky {
 			switch set.ImageFailPolicy {
 			case "error":
 				if !res.InputTooLong {
@@ -544,7 +544,7 @@ func (s *Service) reviewMixed(ctx context.Context, req ReviewRequest, chs []conf
 			case "allow":
 				if strings.TrimSpace(req.Text) == "" && res.Unavailable && !res.InputTooLong {
 					res = ModelResult{
-						Evaluated: true, RiskLevel: RiskNone, Action: ActionAllow, Source: "none",
+						Evaluated: true, RiskLevel: RiskNone, Source: "none",
 						Reason:   "image review skipped: image review unavailable",
 						Attempts: res.Attempts, LatencyMS: res.LatencyMS,
 					}
@@ -578,7 +578,7 @@ func (s *Service) reviewSeparate(ctx context.Context, req ReviewRequest, chs []c
 			skippedReason = "no_images"
 		}
 		return ModelResult{
-			Evaluated: true, RiskLevel: RiskNone, Action: ActionAllow, Source: "none",
+			Evaluated: true, RiskLevel: RiskNone, Source: "none",
 			Reason: "no extractable input",
 			Image:  ImageSummary{Mode: ImageSeparate, Total: len(req.Images), Skipped: len(req.Images), RiskLevel: RiskNone, SkippedReason: skippedReason},
 		}
@@ -630,10 +630,10 @@ func combineSeparate(textPass, imagePass *ModelResult, set config.Settings, req 
 	}
 
 	// Explicit blocks win.
-	if textPass != nil && textPass.Action == ActionBlock {
+	if textPass != nil && textPass.RiskLevel == RiskRisky {
 		copyModelFields(&out, textPass)
 		out.Reason = textPass.Reason
-		if imagePass != nil && imagePass.Action == ActionBlock && RiskRank(imagePass.RiskLevel) > RiskRank(out.RiskLevel) {
+		if imagePass != nil && imagePass.RiskLevel == RiskRisky && RiskRank(imagePass.RiskLevel) > RiskRank(out.RiskLevel) {
 			copyModelFields(&out, imagePass)
 			out.Reason = joinReasons(textPass.Reason, imagePass.Reason)
 		} else if imagePass != nil && imagePass.Reason != "" {
@@ -641,7 +641,7 @@ func combineSeparate(textPass, imagePass *ModelResult, set config.Settings, req 
 		}
 		return out
 	}
-	if imagePass != nil && imagePass.Action == ActionBlock {
+	if imagePass != nil && imagePass.RiskLevel == RiskRisky {
 		copyModelFields(&out, imagePass)
 		out.Reason = joinReasons(imagePass.Reason, textPassReason(textPass))
 		return out
@@ -661,7 +661,7 @@ func combineSeparate(textPass, imagePass *ModelResult, set config.Settings, req 
 		if (textPass != nil && textPass.ForceError) || (imagePass != nil && imagePass.ForceError) {
 			out.ForceError = true
 		}
-		// Pick the highest available risk/action from whichever pass succeeded.
+		// Pick the highest available risk from whichever pass succeeded.
 		switch {
 		case textPass != nil && !textBad && RiskRank(textPass.RiskLevel) >= RiskRank(imagePassRisk(imagePass)):
 			copyModelFields(&out, textPass)
@@ -670,7 +670,6 @@ func combineSeparate(textPass, imagePass *ModelResult, set config.Settings, req 
 		default:
 			out.Source = "unavailable"
 			out.RiskLevel = RiskUnavailable
-			out.Action = ActionAllow
 		}
 		imageSkipped := false
 		if imageBad && !imagePass.InputTooLong {
@@ -691,7 +690,6 @@ func combineSeparate(textPass, imagePass *ModelResult, set config.Settings, req 
 					out.ForceError = false
 					out.InputTooLong = false
 					out.RiskLevel = RiskNone
-					out.Action = ActionAllow
 					out.Source = "none"
 					out.ErrorCode = ""
 					imageSkipped = true
@@ -725,25 +723,24 @@ func combineSeparate(textPass, imagePass *ModelResult, set config.Settings, req 
 		return out
 	}
 
-	// Observes.
-	if textPass != nil && textPass.Action == ActionObserve {
+	// Suspicious observations.
+	if textPass != nil && textPass.RiskLevel == RiskSuspicious {
 		copyModelFields(&out, textPass)
 		out.Reason = joinReasons(textPass.Reason, imagePassReason(imagePass))
-		if imagePass != nil && imagePass.Action == ActionObserve && RiskRank(imagePass.RiskLevel) > RiskRank(out.RiskLevel) {
+		if imagePass != nil && imagePass.RiskLevel == RiskSuspicious && RiskRank(imagePass.RiskLevel) > RiskRank(out.RiskLevel) {
 			copyModelFields(&out, imagePass)
 			out.Reason = joinReasons(textPass.Reason, imagePass.Reason)
 		}
 		return out
 	}
-	if imagePass != nil && imagePass.Action == ActionObserve {
+	if imagePass != nil && imagePass.RiskLevel == RiskSuspicious {
 		copyModelFields(&out, imagePass)
 		out.Reason = joinReasons(imagePass.Reason, textPassReason(textPass))
 		return out
 	}
 
-	// Both allow.
+	// Both clean.
 	out.RiskLevel = RiskNone
-	out.Action = ActionAllow
 	if textPass != nil && textPass.Source != "" {
 		copyModelFields(&out, textPass)
 	} else if imagePass != nil {
@@ -752,7 +749,6 @@ func combineSeparate(textPass, imagePass *ModelResult, set config.Settings, req 
 		out.Source = "none"
 	}
 	out.RiskLevel = RiskNone
-	out.Action = ActionAllow
 	out.Reason = joinReasons(textPassReason(textPass), imagePassReason(imagePass))
 	if out.Reason == "" {
 		out.Reason = "no risk detected"
@@ -786,7 +782,6 @@ func copyModelFields(dst *ModelResult, src *ModelResult) {
 		return
 	}
 	dst.RiskLevel = src.RiskLevel
-	dst.Action = src.Action
 	dst.Source = src.Source
 	dst.ChannelID = src.ChannelID
 	dst.ChannelName = src.ChannelName
@@ -1138,7 +1133,7 @@ func (s *Service) callCandidate(ctx context.Context, req ReviewRequest, cand can
 		probePending = false
 		a.Status = "ok"
 		attempts = append(attempts, a)
-		res = normalizeChannelResult(res, cfg)
+		res = normalizeChannelResult(res)
 		res.LatencyMS = latency
 		res.SkippedImages += skippedImages
 		if res.Model == "" {
@@ -1147,7 +1142,6 @@ func (s *Service) callCandidate(ctx context.Context, req ReviewRequest, cand can
 		mr := ModelResult{
 			Evaluated:       true,
 			RiskLevel:       res.RiskLevel,
-			Action:          res.Action,
 			Source:          cfg.Provider,
 			ChannelID:       cfg.ID,
 			ChannelName:     cfg.Name,
@@ -1172,50 +1166,25 @@ func (s *Service) callCandidate(ctx context.Context, req ReviewRequest, cand can
 }
 
 func channelReason(cfg ChannelConfig, res ChannelResult) string {
-	switch res.Action {
-	case ActionBlock:
+	switch res.RiskLevel {
+	case RiskRisky:
 		if len(res.Categories) > 0 {
-			return fmt.Sprintf("%s blocked: %s", cfg.Provider, strings.Join(res.Categories, ","))
+			return fmt.Sprintf("%s risky: %s", cfg.Provider, strings.Join(res.Categories, ","))
 		}
-		return cfg.Provider + " blocked"
-	case ActionObserve:
+		return cfg.Provider + " risky"
+	case RiskSuspicious:
 		if len(res.Categories) > 0 {
-			return fmt.Sprintf("%s observed: %s", cfg.Provider, strings.Join(res.Categories, ","))
+			return fmt.Sprintf("%s suspicious: %s", cfg.Provider, strings.Join(res.Categories, ","))
 		}
-		return cfg.Provider + " observed"
+		return cfg.Provider + " suspicious"
 	default:
-		return cfg.Provider + " allow"
+		return cfg.Provider + " none"
 	}
 }
 
-func normalizeChannelResult(res ChannelResult, cfg ChannelConfig) ChannelResult {
+func normalizeChannelResult(res ChannelResult) ChannelResult {
 	if !ValidRiskLevel(res.RiskLevel) || res.RiskLevel == RiskUnavailable {
 		res.RiskLevel = RiskNone
-	}
-	if res.Action == "" {
-		switch res.RiskLevel {
-		case RiskRisky:
-			res.Action = ActionBlock
-		case RiskSuspicious:
-			res.Action = ActionObserve
-		default:
-			res.Action = ActionAllow
-		}
-	}
-	if res.Action == ActionBlock && res.RiskLevel == RiskNone {
-		res.RiskLevel = RiskRisky
-	}
-	if res.Action == ActionObserve && res.RiskLevel == RiskNone {
-		res.RiskLevel = RiskSuspicious
-	}
-	if res.RiskLevel == RiskRisky && res.Action == ActionAllow {
-		res.Action = ActionBlock
-	}
-	if res.RiskLevel == RiskSuspicious && res.Action == ActionAllow {
-		res.Action = ActionObserve
-	}
-	if cfg.Action == ActionObserve && res.Action == ActionBlock {
-		res.Action = ActionObserve
 	}
 	res.Categories = dedupeCategories(res.Categories)
 	return res
@@ -1554,7 +1523,6 @@ func channelConfigHash(chs []config.ReviewChannel) string {
 		BlockIfBelow        bool               `json:"block_if_below"`
 		CategoryThresholds  map[string]float64 `json:"category_thresholds"`
 		QwenActions         map[string]string  `json:"qwen_actions"`
-		Action              string             `json:"action"`
 		Scopes              []string           `json:"scopes"`
 		SupportsImages      bool               `json:"supports_images"`
 		MaxInputChars       int                `json:"max_input_chars"`
@@ -1572,7 +1540,7 @@ func channelConfigHash(chs []config.ReviewChannel) string {
 			Instruction: ch.Instruction, BlockThreshold: ch.BlockThreshold,
 			SuspiciousThreshold: ch.SuspiciousThreshold, BlockIfBelow: ch.BlockIfBelow,
 			CategoryThresholds: ch.CategoryThresholds, QwenActions: ch.QwenActions,
-			Action: ch.Action, Scopes: ch.Scopes, SupportsImages: ch.SupportsImages,
+			Scopes: ch.Scopes, SupportsImages: ch.SupportsImages,
 			MaxInputChars: ch.MaxInputChars, InputOverflowPolicy: ch.InputOverflowPolicy,
 			Priority: ch.Priority, Weight: ch.Weight,
 		})

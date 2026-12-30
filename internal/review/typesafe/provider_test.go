@@ -15,17 +15,16 @@ func TestReviewClassifiesScores(t *testing.T) {
 	cases := []struct {
 		score   float64
 		risk    review.RiskLevel
-		action  review.Action
 		below   bool
 		blockTh float64
 		suspTh  float64
 	}{
-		{0.1, review.RiskRisky, review.ActionBlock, true, 0.5, 0.7},
-		{0.6, review.RiskSuspicious, review.ActionObserve, true, 0.5, 0.7},
-		{0.9, review.RiskNone, review.ActionAllow, true, 0.5, 0.7},
-		{0.9, review.RiskRisky, review.ActionBlock, false, 0.5, 0.3},
-		{0.4, review.RiskSuspicious, review.ActionObserve, false, 0.5, 0.3},
-		{0.1, review.RiskNone, review.ActionAllow, false, 0.5, 0.3},
+		{0.1, review.RiskRisky, true, 0.5, 0.7},
+		{0.6, review.RiskSuspicious, true, 0.5, 0.7},
+		{0.9, review.RiskNone, true, 0.5, 0.7},
+		{0.9, review.RiskRisky, false, 0.5, 0.3},
+		{0.4, review.RiskSuspicious, false, 0.5, 0.3},
+		{0.1, review.RiskNone, false, 0.5, 0.3},
 	}
 	for _, tc := range cases {
 		var gotBody map[string]any
@@ -56,8 +55,8 @@ func TestReviewClassifiesScores(t *testing.T) {
 		if err != nil {
 			t.Fatalf("score %v: %v", tc.score, err)
 		}
-		if res.RiskLevel != tc.risk || res.Action != tc.action {
-			t.Errorf("score %v below=%v: got %s/%s, want %s/%s", tc.score, tc.below, res.RiskLevel, res.Action, tc.risk, tc.action)
+		if res.RiskLevel != tc.risk {
+			t.Errorf("score %v below=%v: got %s, want %s", tc.score, tc.below, res.RiskLevel, tc.risk)
 		}
 		if res.Score == nil || *res.Score != tc.score {
 			t.Errorf("score = %v, want %v", res.Score, tc.score)

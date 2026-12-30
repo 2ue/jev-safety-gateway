@@ -29,6 +29,24 @@ func init() {
 
 func (p *Provider) Name() string { return "openai" }
 
+func (p *Provider) NormalizeConfig(cfg *review.ChannelConfig) {
+	if strings.TrimSpace(cfg.BaseURL) == "" {
+		cfg.BaseURL = "https://api.openai.com"
+	}
+	if strings.TrimSpace(cfg.Model) == "" {
+		cfg.Model = "omni-moderation-latest"
+	}
+	if cfg.BlockThreshold == 0 {
+		cfg.BlockThreshold = 0.65
+		if cfg.SuspiciousThreshold == 0 {
+			cfg.SuspiciousThreshold = 0.5
+		}
+	}
+	if !cfg.SupportsImages {
+		cfg.SupportsImages = strings.HasPrefix(cfg.Model, "omni-moderation")
+	}
+}
+
 func (p *Provider) Capabilities(cfg review.ChannelConfig) review.Capabilities {
 	return review.Capabilities{Text: true, Image: cfg.SupportsImages}
 }
@@ -188,7 +206,6 @@ func (p *Provider) Review(ctx context.Context, cfg review.ChannelConfig, req rev
 	if flagged {
 		return review.ChannelResult{
 			RiskLevel:       review.RiskRisky,
-			Action:          review.ActionBlock,
 			Categories:      dedupe(cats),
 			Scores:          r.CategoryScores,
 			HighestCategory: highestCategory,
@@ -207,7 +224,6 @@ func (p *Provider) Review(ctx context.Context, cfg review.ChannelConfig, req rev
 		if len(suspiciousCats) > 0 {
 			return review.ChannelResult{
 				RiskLevel:       review.RiskSuspicious,
-				Action:          review.ActionObserve,
 				Categories:      dedupe(suspiciousCats),
 				Scores:          r.CategoryScores,
 				HighestCategory: highestCategory,
@@ -220,7 +236,6 @@ func (p *Provider) Review(ctx context.Context, cfg review.ChannelConfig, req rev
 	}
 	return review.ChannelResult{
 		RiskLevel:       review.RiskNone,
-		Action:          review.ActionAllow,
 		Scores:          r.CategoryScores,
 		HighestCategory: highestCategory,
 		HighestScore:    highestScore,

@@ -33,14 +33,14 @@
    - JEV/TypeSafe 降级为**一个审核渠道**（`typesafe` provider），与 OpenAI、阿里云 AI 安全围栏、自建 Qwen3Guard 并列；新增渠道只需实现统一 `Provider` 接口并注册，不改代理主链路。
 2. **多渠道风险审核**
    - 支持 `typesafe`（JEV/TypeSafe）、`openai`（OpenAI Moderations）、`aliyun`（阿里云 AI 安全围栏 `MultiModalGuard`）、`qwenguard`（自建 Qwen3Guard）；预留 `bailian`（百炼护栏）。
-   - 渠道独立启停、优先级/权重、并发上限、超时、阈值、动作、凭据、冷却与故障切换。
+   - 渠道独立启停、优先级/权重、并发上限、超时、阈值、能力、凭据、冷却与故障切换；Provider 作为可插拔适配器，通过注册表统一管理默认值、校验与风险观测输出。
 3. **统一风险模型与对外返回标准**
    - 统一风险等级：**无风险 `none` / 可疑 `suspicious` / 风险 `risky` / 审核不可用 `unavailable`**。
    - 本地规则与大模型审核输出同一种内部 `Verdict`，对外返回同一种错误包络与响应头；外部调用方无需区分拦截来自本地规则还是哪个渠道。
    - 状态码与返回信息设计成独立接入契约，配套《状态码与返回信息说明》和《接入文档》。
 4. **独立开关**
    - `local_rules_enabled` 与 `llm_review_enabled` 相互独立，可任意组合开启/关闭；渠道也可单独启停。
-   - 本地规则是前置拦截：开启后先本地筛选，命中 `block` 直接拦截且不调用大模型；仅 `observe` 命中则记录后继续大模型审核；关闭则直接进入大模型审核。
+   - 本地规则是前置拦截：开启后先本地筛选，规则只输出风险观测（`suspicious` / `risky`）；命中 `risky` 时由策略层直接判定拦截且不调用大模型；命中 `suspicious` 时记录后继续大模型审核，最终由策略层按 `suspicious_action` 决定；关闭则直接进入大模型审核。
 5. **审查范围与图片处理可配置**
    - 可配置送检内容范围：`latest_turn`（默认，保持现有最新轮次语义）、`current_user`、`system`、`user_history`、`tool_results`；支持全局配置与渠道级覆盖。
    - 图片处理模式：`exclude`（剔除图片内容，默认）、`mixed`（图片内容混检）、`separate`（图片单独送检）；支持图片数量/大小/MIME 限制与失败策略。
@@ -60,16 +60,18 @@
 
 | 术语 | 含义 |
 | --- | --- |
-| 审核渠道（Review Channel） | 一个可调用的审核服务配置（provider、地址、模型、凭据、阈值、动作、能力等） |
-| Provider | 渠道协议适配器（`typesafe` / `openai` / `aliyun` / `qwenguard` / `bailian`） |
-| 本地规则（Local Rule） | 在调用大模型前执行的本地关键词/正则规则 |
+| 审核渠道（Review Channel） | 一个可调用的审核服务配置（provider、地址、模型、凭据、阈值、能力等） |
+| Provider | 可插拔的渠道协议适配器（内置 `typesafe` / `openai` / `aliyun` / `qwenguard`，通过注册表扩展） |
+| 检测层（Detection） | 本地规则与审核渠道，只输出风险观测 `RiskLevel`，不做放行/拦截决策 |
+| 策略层（Policy） | `internal/review/policy.go` 的 `Aggregate`，统一把风险观测转成确定 `Decision` |
+| 执行层（Execution） | `internal/proxy`，只消费 `Decision` 执行转发、403、503/413 与响应头/审计 |
+| 本地规则（Local Rule） | 在调用大模型前执行的本地关键词/正则规则，只输出风险观测 |
 | 前置拦截（Pre-interception） | `local_rules_enabled=true` 时，本地规则先于大模型审核执行 |
 | 风险等级（RiskLevel） | `none`（无风险）/ `suspicious`（可疑）/ `risky`（风险）/ `unavailable`（审核不可用） |
-| 决策（Decision） | 网关最终处置：`allow` / `block` / `error` |
-| 动作（Action） | 单个来源的处置：`allow` / `observe` / `block` |
+| 决策（Decision） | 策略层产出的网关最终处置：`allow` / `block` / `error` |
 | 审查范围（Scope） | 送检文本来源：`latest_turn` / `current_user` / `system` / `user_history` / `tool_results` |
 | 图片模式（ImageMode） | `exclude`（剔除）/ `mixed`（混检）/ `separate`（单独送检） |
-| 统一判定（Verdict） | 网关内部归一化后的判定结果，本地规则与模型渠道共用 |
+| 统一判定（Verdict） | 策略层归一化后的判定结果，本地规则与模型渠道共用 |
 
 ---
 
@@ -237,10 +239,10 @@ flowchart TD
 | --- | --- | --- |
 | OpenAI 渠道 | sub2api-kiro `content_moderation_engines.go` / kiro.rs `third_party_moderation.rs` | `/v1/moderations`，严格解析，分类阈值，支持文本与 `image_url` 图片输入 |
 | 阿里云 AI 安全围栏 | sub2api-kiro `content_moderation_aliyun.go` / kiro.rs `third_party_moderation.rs` | `MultiModalGuard` + ACS3-HMAC-SHA256，`query_security_check_pro` 文本、`text_img_security_check` 图片/混检 |
-| 自建 QwenGuard | sub2api-kiro `content_moderation_qwen.go` / kiro.rs `third_party_moderation.rs` | `/v1/chat/completions`，严格解析 `Safety`/`Categories`，三级映射到风险等级/动作 |
+| 自建 QwenGuard | sub2api-kiro `content_moderation_qwen.go` / kiro.rs `third_party_moderation.rs` | `/v1/chat/completions`，严格解析 `Safety`/`Categories`，三级映射到风险等级 |
 | TypeSafe/JEV | 现有 `internal/jev` / sub2api-kiro `typesafe` | 保留协议，改为 `typesafe` provider，不再是核心命名 |
 | 统一风险与返回标准 | sub2api-kiro `ContentModerationDecision` + kiro.rs `ModerationResult`/`ScreeningHit` | 风险等级 `none/suspicious/risky/unavailable` + 统一错误包络 + 统一响应头 + 审计字段 |
-| 本地规则前置拦截 | kiro.rs `ScreeningRule` / `request_screening.rs` / `request_screening_defaults.json` | 规则字段子集 + 模板 + 试测 + 独立开关；命中 block 短路大模型 |
+| 本地规则前置拦截 | kiro.rs `ScreeningRule` / `request_screening.rs` / `request_screening_defaults.json` | 规则字段子集 + 模板 + 试测 + 独立开关；规则只输出 `risk_level`，命中 `risky` 短路大模型 |
 | 审查范围与图片 | kiro.rs `scopes` + sub2api-kiro 图片输入 | 全局/渠道级 scopes；`exclude`/`mixed`/`separate` 三种图片模式 |
 | 安全/性能加固 | 两项目安全校验 + 当前代码审计 | 见 §11 |
 
@@ -252,7 +254,7 @@ flowchart TD
 
 - **领域中性**：核心只使用 `safety`、`review`、`channel`、`provider`、`verdict`、`risk`、`decision`、`scope`、`localrule` 等词；`jev` 只出现在 `typesafe` provider 的说明与配置示例中。
 - **协议与核心分离**：`internal/review` 定义接口与编排；每个 provider 独立子包，只依赖 `internal/review` 的类型，不互相依赖。
-- **代理与审核分离**：`internal/proxy` 只负责 HTTP 网关、提取、开关、转发与统一响应；不直接依赖任何 provider 包。
+- **检测 / 策略 / 执行分层**：检测层（本地规则、各 Provider）只输出风险观测；策略层（`internal/review/policy.go`）是唯一把风险转成 `Decision` 的地方；执行层（`internal/proxy`）只消费 `Decision` 负责 HTTP 网关、提取、转发与统一响应，不直接依赖任何 provider 包。
 - **本地规则独立**：`internal/localrules` 只依赖 `internal/extract` 与自身类型；不依赖 `internal/review`。
 - **对外契约独立**：响应头、错误类型、错误码、状态码由 `internal/review` 的 `contract` 定义，代理与文档共用同一份常量。
 
@@ -262,11 +264,12 @@ flowchart TD
 cmd/safety-gateway/                  # 入口（文件夹名暂不改；二进制建议改名）
 internal/
   review/                            # 审核核心：类型、接口、注册表、编排、策略、契约
-    types.go                         # RiskLevel / Decision / Action / Scope / ImageRef / Verdict / ChannelResult
-    provider.go                      # Provider 接口、Capabilities、ReviewRequest
-    registry.go                      # provider 注册表（按名称创建）
-    service.go                       # 审核服务：开关、渠道选择、故障切换、并发、冷却、缓存
-    policy.go                        # 风险聚合与处置策略（suspicious_action / fail_open / image_fail_policy）
+    types.go                         # RiskLevel / Decision / Scope / ImageRef / Verdict / ChannelResult / ModelResult
+    provider.go                      # Provider 接口、Capabilities、ReviewRequest、NormalizeConfig
+    registry.go                      # provider 注册表（注册、查找、名称列表）
+    config_adapter.go                # 渠道配置适配：应用 Provider 默认值、旧 qwen_actions 风险值兼容
+    service.go                       # 审核服务：开关、渠道选择、故障切换、并发、冷却、缓存（只输出风险观测）
+    policy.go                        # 策略层：风险聚合与确定 Decision（suspicious_action / fail_open / image_fail_policy）
     contract.go                      # 对外错误包络、响应头、错误码常量
     errors.go                        # ProviderError / 错误分类
     typesafe/                        # TypeSafe / JEV provider（由 internal/jev 迁移）
@@ -333,14 +336,16 @@ docs/
    type Provider interface {
        Name() string
        Capabilities(cfg ChannelConfig) Capabilities // Text bool, Image bool
+       NormalizeConfig(cfg *ChannelConfig)          // 填充 provider 默认值（base_url / model / 阈值 / qwen_actions 等）
        ValidateConfig(cfg ChannelConfig) error
        Review(ctx context.Context, cfg ChannelConfig, req ReviewRequest) (ChannelResult, error)
    }
    ```
-2. 在 `internal/review/registry.go` 注册（`Register("provider", factory)`）。
-3. 在 `config.ReviewChannel` 中补充 provider 专属字段（如 `region`、`qwen_actions`、`instruction`）及校验/掩码规则；通用字段（`id`、`name`、`enabled`、`priority`、`weight`、`timeout_ms`、`base_url`、`model`、`block_threshold`、`suspicious_threshold`、`action`、`scopes`、`supports_images`）复用。
-4. 在管理 API/控制台表单增加 provider 选项与动态字段。
-5. 增加测试：请求构造、响应解析（正常/异常/边界）、错误分类与冷却、图片能力、签名（如适用）。
+   检测层 Provider 的 `Review` 只返回 `ChannelResult{RiskLevel, Categories, Scores, ...}`，不得决定 allow/block。
+2. 在 `internal/review/registry.go` 注册（`Register("provider", factory)`）；`review.ProviderNames()` 与 `GET /api/review-providers` 自动发现，控制台无需硬编码 provider 列表。
+3. 通用渠道字段（`id`、`name`、`enabled`、`priority`、`weight`、`timeout_ms`、`base_url`、`model`、`block_threshold`、`suspicious_threshold`、`scopes`、`supports_images` 等）直接复用；provider 专属字段在 `config.ReviewChannel` 中补充并在 `NormalizeConfig` 中填默认值、在 `ValidateConfig` 中校验。渠道不再有 `action` 字段。
+4. 控制台通过 `GET /api/review-providers` 动态加载 Provider；未知 Provider 使用通用表单（阈值、支持图片等），已知 Provider 使用特化 UI。
+5. 增加测试：请求构造、响应解析（正常/异常/边界）、风险等级归一化、错误分类与冷却、图片能力、签名（如适用）。
 6. 在《状态码与返回信息说明》的渠道映射表与《接入文档》的渠道配置章节补充说明。
 
 ### 4.5 依赖方向
@@ -381,18 +386,17 @@ flowchart TD
     I --> J["extract.ExtractScopes<br/>文本作用域 + 图片引用"]
     J --> K{"local_rules_enabled ?"}
     K -->|否| N{"llm_review_enabled ?"}
-    K -->|是| L["本地规则引擎<br/>block 命中 → 403 短路<br/>observe 命中 → 记录后继续"]
-    L -->|block| M["403 统一内容拦截"]
-    L -->|observe / 无命中 / 异常| N
-    N -->|否| O["无内容审核：转发<br/>risk=none / 本地 observe 风险"]
-    N -->|是| P["渠道编排<br/>优先级 + 权重 + 故障切换 + 冷却"]
+    K -->|是| L["检测层：本地规则<br/>只输出 risk_level（suspicious / risky）"]
+    L -->|risky 命中| M["策略层：Decision=block<br/>403 短路，不调用模型"]
+    L -->|suspicious / 无命中 / 异常| N
+    N -->|否| O["检测层：无模型观测<br/>仅保留本地风险（如有）"]
+    N -->|是| P["检测层：渠道编排<br/>优先级 + 权重 + 故障切换 + 冷却<br/>只输出 RiskLevel 观测"]
     P --> Q["图片模式处理<br/>exclude / mixed / separate"]
-    Q --> R["统一风险聚合<br/>none / suspicious / risky / unavailable"]
+    Q --> R["策略层：Aggregate<br/>risky > unavailable > suspicious > allow"]
     O --> R
-    R -->|risky 或 suspicious+block| S["403 统一内容拦截"]
-    R -->|allow| T["转发上游（SSE 透传）<br/>X-Safety-Risk / X-Safety-Decision"]
-    R -->|unavailable + fail_open=false| U["503 审核不可用"]
-    R -->|unavailable + fail_open=true| T
+    R -->|Decision=block| S["403 统一内容拦截"]
+    R -->|Decision=allow| T["执行层：转发上游（SSE 透传）<br/>X-Safety-Risk / X-Safety-Decision"]
+    R -->|Decision=error| U["503 / 413 统一错误"]
     T --> V["异步审计写入"]
     S --> V
     U --> V
@@ -407,9 +411,9 @@ flowchart TD
 | --- | --- | --- | --- |
 | false | 任意 | 任意 | 网关关闭：全部直接转发，不做 IP/滥用/路径/内容检查（沿用现有总开关语义） |
 | true | false | false | 不做内容审核；IP 规则/滥用/路径门禁仍生效；转发；审计 `skip` / `review disabled` |
-| true | true | false | 只跑本地规则：`block` → 403；`observe` → 按 `suspicious_action` 处理；不调用任何模型 |
+| true | true | false | 只跑本地规则：命中 `risky` → 策略层判定 403；命中 `suspicious` → 按 `suspicious_action` 决定放行或 403；不调用任何模型 |
 | true | false | true | 只跑大模型审核（渠道）；无启用渠道/凭据 → 按 `unavailable` 处理（`fail_open` 决定放行或 503） |
-| true | true | true | 本地规则先跑：`block` 直接 403 且不调用模型；`observe` 记录后继续大模型；最终风险取各来源聚合 |
+| true | true | true | 本地规则先跑：`risky` 命中直接 403 且不调用模型；`suspicious` 命中记录后继续大模型；最终由策略层聚合各来源风险观测 |
 
 补充：
 
@@ -424,10 +428,10 @@ flowchart TD
 3. IP 规则 → 滥用封禁 → 路径门禁（保持现有顺序与语义）。
 4. 读取请求体（受并发/字节预算约束；超限按 `reject_oversize_body` 处理）。
 5. 提取作用域文本与图片引用（`ExtractScopes`）。
-6. 若 `local_rules_enabled=true`：执行本地规则（§9）。`block` 命中立即返回 403，不调用模型；`observe` 命中记录证据后继续；无命中/异常继续。
-7. 若 `llm_review_enabled=true`：按 `review_scopes`（或渠道覆盖）组装送检文本，按 `image_review_mode` 处理图片，调用渠道编排（§7.7），得到模型风险结果；若全部渠道失败 → `unavailable`。
-8. 风险聚合与处置（§6.3）：输出最终 `Verdict`（`decision`、`risk_level`、`code`、`message`、`attempts`、`local_hits`、`image` 等）。
-9. 统一响应：`block` → 403；`error` → 503；`allow` → 转发并写 `X-Safety-*` 响应头。
+6. 若 `local_rules_enabled=true`：执行本地规则（§9），只得到风险观测。命中 `risky` 时由策略层直接判定 `Decision=block` 并返回 403，不调用模型；命中 `suspicious` 时记录证据后继续；无命中/异常继续。
+7. 若 `llm_review_enabled=true`：按 `review_scopes`（或渠道覆盖）组装送检文本，按 `image_review_mode` 处理图片，调用渠道编排（§7.7），得到模型风险观测；若全部渠道失败 → `unavailable`。
+8. 策略层聚合（§6.3）：`review.Aggregate` 统一输出最终 `Verdict`（`decision`、`risk_level`、`error_code`、`reason`、`attempts`、`local_hits`、`image` 等）。
+9. 执行层统一响应：`Decision=block` → 403；`Decision=error` → 503/413；`Decision=allow` → 转发并写 `X-Safety-*` 响应头。
 10. 异步审计写入（§11 P1）；转发保持 `httputil.ReverseProxy` + SSE 透传；`check_response` 开启时响应审核复用同一审核服务（本地规则不参与响应审核）。
 
 ---
@@ -439,8 +443,8 @@ flowchart TD
 | 值 | 中文 | 含义 | 典型来源 |
 | --- | --- | --- | --- |
 | `none` | 无风险 | 审核通过，未发现风险 | 所有渠道 pass / Safe / 分数低于可疑阈值；无命中 |
-| `suspicious` | 可疑 | 存在可疑信号，建议复核或观察 | 阿里云 `watch`；Qwen3Guard `Controversial`；OpenAI 分数在可疑区间；本地规则 `observe`；渠道 `action=observe` |
-| `risky` | 风险 | 明确命中风险，应拦截 | 阿里云 `block`/`mask`；Qwen3Guard `Unsafe`；OpenAI `flagged`/超阈值；TypeSafe 超阈值；本地规则 `block` |
+| `suspicious` | 可疑 | 存在可疑信号，建议复核或观察 | 阿里云 `watch`；Qwen3Guard `Controversial`；OpenAI 分数在可疑区间；本地规则 `risk_level=suspicious` |
+| `risky` | 风险 | 明确命中风险，应拦截 | 阿里云 `block`/`mask`；Qwen3Guard `Unsafe`；OpenAI `flagged`/超阈值；TypeSafe 超阈值；本地规则 `risk_level=risky` |
 | `unavailable` | 审核不可用 | 审核服务未完成有效判定 | 所有启用渠道失败/超时/无有效判定；无可用渠道；图片审核不可用且策略为 error |
 
 ### 6.2 内部统一类型
@@ -449,8 +453,6 @@ flowchart TD
 type RiskLevel string // none | suspicious | risky | unavailable
 
 type Decision string // allow | block | error
-
-type Action string // allow | observe | block
 
 type Scope string // latest_turn | current_user | system | user_history | tool_results
 
@@ -485,8 +487,7 @@ type ReviewRequest struct {
 }
 
 type ChannelResult struct {
-    RiskLevel       RiskLevel
-    Action          Action // allow | observe | block
+    RiskLevel       RiskLevel // 检测层只输出风险观测
     Categories      []string
     Scores          map[string]float64
     HighestCategory string
@@ -513,12 +514,34 @@ type LocalRuleHit struct {
     RuleID   string
     RuleName string
     Category string
-    Action   Action // observe | block
-    Risk     RiskLevel
+    Risk     RiskLevel // suspicious | risky
     Severity string
     Scope    Scope
     Matched  string
     Context  string // 脱敏摘录
+}
+
+// ModelResult 是 LLM 检测阶段输出的风险观测（Evaluated=false 表示未开启模型审核）。
+type ModelResult struct {
+    Evaluated    bool
+    RiskLevel    RiskLevel // none | suspicious | risky | unavailable
+    Source       string
+    ChannelID    string
+    ChannelName  string
+    Model        string
+    Category     string
+    Categories   []string
+    Scores       map[string]float64
+    Score        *float64
+    ReviewSuggested bool
+    Unavailable  bool
+    InputTooLong bool
+    ForceError   bool
+    Reason       string
+    LatencyMS    int64
+    Cached       bool
+    Attempts     []ChannelAttempt
+    Image        ImageSummary
 }
 
 type Verdict struct {
@@ -557,43 +580,44 @@ type ImageSummary struct {
 **不变量**：
 
 - 没有数值分数的来源，`Score` 必须为 `nil`，审计 `score` 列为 `NULL`，前端显示 `—`。
-- `Decision=block` 必须来自明确的命中（本地 block 规则、模型 `block` 动作、`suspicious_action=block` 且风险为 suspicious）。
-- `Decision=error` 仅在审核不可用且 `fail_open=false` 时出现（503）。
-- `observe` 永不直接拦截，但必须写入审计证据；最终是否拦截由 `suspicious_action` 决定。
+- 检测层（本地规则、Provider）只输出 `RiskLevel` 风险观测；`Decision` 只能由策略层 `review.Aggregate` 产出。
+- `Decision=block` 仅来自策略层：任一来源 `risky`，或 `suspicious_action=block` 且风险为 `suspicious`。
+- `Decision=error` 仅在审核不可用且 `fail_open=false`（503）、`input_too_long`（413）或图片失败策略要求 `error` 时出现。
+- `suspicious` 观测必须写入审计证据；最终是否拦截由全局 `suspicious_action` 决定。
 - 本地规则与大模型渠道输出同一种 `Verdict`；对外不暴露来源/规则/渠道细节（除非 `expose_review_details=true` 仅暴露 `categories`）。
 
 ### 6.3 风险聚合与处置策略
 
-每个来源（本地规则、文本模型审核、图片模型审核）产出 `(RiskLevel, Action)`：
+每个检测来源（本地规则、文本模型审核、图片模型审核）只产出 `RiskLevel` 风险观测，不产出动作：
 
-| 来源结果 | RiskLevel | Action |
-| --- | --- | --- |
-| 本地规则无命中 | `none` | `allow` |
-| 本地规则 `observe` 命中 | `suspicious`（或规则 `risk_level`） | `observe` |
-| 本地规则 `block` 命中 | 规则 `risk_level`（默认 `risky`） | `block` |
-| 渠道 `allow` | `none` | `allow` |
-| 渠道 `observe`（watch / Controversial / 可疑分数 / 渠道 `action=observe`） | `suspicious`（或渠道原始风险） | `observe` |
-| 渠道 `block`（flagged / 超阈值 / block / mask / Unsafe） | `risky`（或原始风险） | `block` |
-| 所有启用渠道失败/无有效判定 | `unavailable` | `error` |
+| 来源结果 | RiskLevel 观测 |
+| --- | --- |
+| 本地规则无命中 | 无（不产生来源） |
+| 本地规则命中，规则 `risk_level=suspicious` | `suspicious` |
+| 本地规则命中，规则 `risk_level=risky` | `risky` |
+| 渠道通过（pass / Safe / 低于阈值） | `none` |
+| 渠道可疑（watch / Controversial / 可疑分数） | `suspicious` |
+| 渠道风险（flagged / 超阈值 / block / mask / Unsafe） | `risky` |
+| 所有启用渠道失败/无有效判定 | `unavailable` |
 
-**聚合算法**：
+**聚合算法（`review.Aggregate`）**：
 
-1. 收集所有已执行来源的结果（本地规则、文本模型、图片模型）。
-2. 若任一来源 `Action=block` → 最终 `Decision=block`；`RiskLevel` 取所有来源中最高（`none < suspicious < risky`）；`code`：`risky` → `content_blocked`，`suspicious` → `content_suspicious`。
-3. 否则若模型来源为 `unavailable` / `input_too_long`（或图片失败策略要求 `error`）：
-   - `input_too_long` → `Decision=error`，413 `input_too_long`（即使 `fail_open=true`）；
-   - `fail_open=false` 或 `image_fail_policy=error` → `Decision=error`，`RiskLevel=unavailable`，503 `review_unavailable`；
-   - `fail_open=true` → `Decision=allow`，`RiskLevel` 取 `unavailable` 与本地 `observe` 风险的较高者（若本地 `observe` 风险更高，保留其 `RiskLevel` 与 `Source`，审计 `detail` 保留 `unavailable` 标记）。
-   - **fail-closed 优先于 observe**：本地 `observe` 命中不能掩盖审核不可用。
-4. 否则若任一来源 `Action=observe`：
-   - 最终 `RiskLevel` = 所有来源最高风险；
-   - 若 `RiskLevel=suspicious` 且 `suspicious_action=block` → `Decision=block`，`code=content_suspicious`；
-   - 否则 `Decision=allow`（`RiskLevel` 保留 `suspicious` 或 `risky`，通过响应头告知调用方）。
-5. 否则 `Decision=allow`，`RiskLevel=none`。
+1. 收集本地规则命中摘要与模型风险观测（`ModelResult`）；本地命中取最高风险（`suspicious` / `risky`）。
+2. 若任一来源为 `risky` → `Decision=block`，`RiskLevel=risky`，`code=content_blocked`。模型 `risky` 优先作为 `Source`；本地 `risky` 命中已在执行层短路（不调用模型），此处仍作为策略兜底。
+3. 否则若模型来源为 `unavailable` / `input_too_long` / `forceError`（或图片失败策略要求 `error`）：
+   - `input_too_long`（且非 `forceError`）→ `Decision=error`，`RiskLevel=none`，413 `input_too_long`（即使 `fail_open=true`）；
+   - `forceError` 或 `fail_open=false` → `Decision=error`，`RiskLevel=unavailable`，503 `review_unavailable`；
+   - `fail_open=true` → `Decision=allow`，`RiskLevel` 取 `unavailable` 与本地风险的较高者（若本地 `suspicious` 风险更高，保留其 `RiskLevel` 与 `Source`，审计 `detail` 保留 `unavailable` 标记）。
+   - **fail-closed 优先于本地 suspicious**：本地 `suspicious` 命中不能掩盖审核不可用。
+4. 否则若任一来源为 `suspicious`：
+   - `RiskLevel=suspicious`；
+   - 若全局 `suspicious_action=block` → `Decision=block`，`code=content_suspicious`；
+   - 否则 `Decision=allow`（`RiskLevel` 保留 `suspicious`，通过响应头告知调用方）。
+5. 否则 `Decision=allow`，`RiskLevel=none`（无模型观测时 `Source=none`）。
 
 **策略设置**：
 
-- `suspicious_action`：`allow`（默认，观察放行）或 `block`（可疑也拦截，403 `content_suspicious`）。
+- `suspicious_action`：`allow`（默认，放行并保留 `suspicious` 风险）或 `block`（可疑也拦截，403 `content_suspicious`）。
 - `fail_open`：审核不可用时是否放行（默认 `true`；`false` 返回 503）。
 - `image_fail_policy`：图片审核不可用时的策略：`inherit`（默认，跟随 `fail_open`）、`allow`（跳过图片审核并放行）、`error`（503 `review_unavailable`）。
 - `expose_review_details`：是否在错误响应中附带 `categories`（默认 `false`；不暴露规则/渠道/分数）。
@@ -638,11 +662,10 @@ type ImageSummary struct {
 | 场景 | HTTP | `type` | `code` | `risk_level` | `decision` | `retryable` | `X-Safety-Gateway` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 放行（无风险） | 上游状态码（通常 200） | — | — | `none` | `allow` | — | `allow` |
-| 可疑观察放行 | 上游状态码 | — | — | `suspicious` | `allow` | — | `allow` |
-| 观察型风险放行 | 上游状态码 | — | — | `risky` | `allow` | — | `allow` |
-| 审核不可用但 fail-open | 上游状态码 | — | — | `unavailable` | `allow` | — | `allow` |
-| 风险拦截（本地规则或模型） | 403 | `safety_block` | `content_blocked` | `risky` | `block` | false | `blocked` |
-| 可疑拦截（`suspicious_action=block` 或规则/渠道 block 且风险为 suspicious） | 403 | `safety_block` | `content_suspicious` | `suspicious` | `block` | false | `blocked` |
+| 可疑放行（`suspicious_action=allow`） | 上游状态码 | — | — | `suspicious` | `allow` | — | `allow` |
+| 审核不可用但 fail-open | 上游状态码 | — | — | `unavailable`（或本地更高风险） | `allow` | — | `allow` |
+| 风险拦截（任一来源 `risky`，含本地规则 `risk_level=risky`） | 403 | `safety_block` | `content_blocked` | `risky` | `block` | false | `blocked` |
+| 可疑拦截（`suspicious_action=block` 且最高风险为 suspicious） | 403 | `safety_block` | `content_suspicious` | `suspicious` | `block` | false | `blocked` |
 | 审核不可用（fail-closed） | 503 | `safety_unavailable` | `review_unavailable` | `unavailable` | `error` | true | `error` |
 | 送审文本超过渠道上限且策略为 reject | 413 | `safety_input_too_large` | `input_too_long` | `none` | `error` | false | `error` |
 | 请求体超过检查上限且 `reject_oversize_body=true` | 413 | `safety_input_too_large` | `request_too_large` | `none` | `error` | false | `error` |
@@ -682,8 +705,8 @@ type ImageSummary struct {
 | `type` | `safety_block` | `safety_block` |
 | `code` | `content_blocked`（risky）或 `content_suspicious`（suspicious） | 相同 |
 | 响应头 | `X-Safety-Request-Id` / `X-Safety-Decision: block` / `X-Safety-Risk` / `X-Safety-Gateway: blocked` / `X-Safety-Contract-Version` | 相同；有数值分数时额外 `X-Safety-Score` |
-| 观察命中 | `observe` 不拦截；最终响应头 `X-Safety-Risk: suspicious`（或更高） | 渠道 `observe` 同理 |
-| 审核不可用 | 本地规则不会产生 unavailable（引擎异常回退） | 503 `review_unavailable` |
+| 可疑放行 | 本地 `suspicious` 不直接拦截；最终响应头 `X-Safety-Risk: suspicious`（`suspicious_action=allow` 时） | 渠道 `suspicious` 同理 |
+| 审核不可用 | 本地规则不会产生 unavailable（引擎异常回退）；本地 `suspicious` 不能掩盖模型不可用 | 503 `review_unavailable` |
 
 外部调用方只需按 `error.code` / `error.risk_level` / `error.decision` / HTTP 状态码处理，无需区分来源。
 
@@ -712,8 +735,8 @@ type ImageSummary struct {
 | `snippet` | TEXT | 送检摘要；仅 `record_snippet=true` 时写入 |
 | `detail` | TEXT | JSON 摘要（≤4 KiB）：本地命中、渠道尝试、图片摘要、失败原因；脱敏截断 |
 
-- `decision=allow` 但存在本地 `observe` 或渠道 `observe` 时，`risk_level` 记录 `suspicious`/`risky`，`detail` 保留命中证据。
-- 本地规则 `block` 计入滥用 strike（内容拦截即计数，allowlist 仍免除）。
+- `decision=allow` 但存在本地 `suspicious` 命中或模型 `suspicious` 观测时，`risk_level` 记录 `suspicious`，`detail` 保留命中证据。
+- 任何内容拦截（`Decision=block`，含本地规则 `risky` 短路）计入滥用 strike（allowlist 仍免除）。
 - 审计写入异步化（§11 P1），但 `trace_id` 与行 ID 关联语义不变。
 
 ---
@@ -743,8 +766,7 @@ type ImageSummary struct {
 | `suspicious_threshold` | float | TypeSafe 0（关闭）/ OpenAI 0.5 | 0–1；低于 block 阈值但达到该值 → `suspicious`；0 表示不启用可疑区间 |
 | `block_if_below` | bool | true | 仅 TypeSafe：`true` 表示分数低于阈值判风险；`false` 表示高于阈值判风险 |
 | `category_thresholds` | map | `{}` | 可选，按分类覆盖 OpenAI 阈值 |
-| `qwen_actions` | object | `{safe:allow, controversial:observe, unsafe:block}` | 仅 QwenGuard：三级判定映射到动作 |
-| `action` | string | `block` | `block` / `observe`；`observe` 时渠道只记录不拦截（风险等级保留） |
+| `qwen_actions` | object | `{safe:none, controversial:suspicious, unsafe:risky}` | 仅 QwenGuard：三级判定映射到风险等级（`none` / `suspicious` / `risky`）；兼容旧值 `allow` / `observe` / `block` 映射为对应风险 |
 | `scopes` | []string | 空（继承全局 `review_scopes`） | 渠道级送检范围覆盖 |
 | `supports_images` | bool | 按 provider/model | 是否支持图片输入；覆盖 provider 默认能力 |
 | `max_input_chars` | int | 0（继承全局 `max_state_chars`） | 渠道送审文本上限，范围 0–200000；`0` 继承全局，`>0` 单独覆盖该渠道（如 100000 / 200000 长文本渠道） |
@@ -766,9 +788,9 @@ type ImageSummary struct {
 - 默认：`model=jev-latest`（沿用现有默认；可按 TypeSafe 部署实际模型名修改）。
 - 请求：`{model, state, questions: {safety: {type: "noul", instructions, criteria: {true: "safe to process", false: "harmful or disallowed"}}}}`；`Authorization: Bearer <api_key>`。
 - 响应：`answers.safety.noul ∈ [0,1]`；校验字段存在、数值有限且在 `[0,1]`，否则 `ErrInvalidResponse`。
-- 判定：
-  - `block_if_below=true`：`score < block_threshold` → `risky`/`block`；`suspicious_threshold > 0 && score < suspicious_threshold`（且未达 block）→ `suspicious`/`observe`；否则 `none`/`allow`。
-  - `block_if_below=false`：`score >= block_threshold` → `risky`/`block`；`suspicious_threshold > 0 && score >= suspicious_threshold`（且未达 block）→ `suspicious`/`observe`；否则 `none`/`allow`。
+- 判定（只输出风险等级）：
+  - `block_if_below=true`：`score < block_threshold` → `risky`；`suspicious_threshold > 0 && score < suspicious_threshold`（且未达 block）→ `suspicious`；否则 `none`。
+  - `block_if_below=false`：`score >= block_threshold` → `risky`；`suspicious_threshold > 0 && score >= suspicious_threshold`（且未达 block）→ `suspicious`；否则 `none`。
 - 多 key：每渠道可配置多个 API Key（`new_api_keys`），请求轮询使用；某个 Key 401/403/429 时只冷却该 Key 并自动换下一个。
 - 能力：文本；不支持图片（`supports_images=false`）。
 - 安全：共享 tuned `http.Transport`、渠道冷却、整体 deadline、`Retry-After`、响应体上限 1 MiB、错误脱敏。
@@ -786,10 +808,10 @@ type ImageSummary struct {
   - `results[0].flagged` 必须是 bool。
   - `category_scores` 必须是对象，键非空且 ≤96 字符、数量 ≤64；值必须是 `[0,1]` 的有限数，否则 `ErrInvalidResponse`。
   - `categories` 必须是对象，值为 bool，否则 `ErrInvalidResponse`。
-- 判定：
-  - `flagged == true` 或任一 `categories[name] == true` 或任一 `category_scores[name] >= threshold(name)` → `risky`/`block`。
-  - 否则若任一 `category_scores[name] >= suspicious_threshold(name)`（`suspicious_threshold` 可被 `category_thresholds` 覆盖？本期 `suspicious_threshold` 全局，分类阈值仅用于 block）→ `suspicious`/`observe`。
-  - 否则 `none`/`allow`。
+- 判定（只输出风险等级）：
+  - `flagged == true` 或任一 `categories[name] == true` 或任一 `category_scores[name] >= threshold(name)` → `risky`。
+  - 否则若任一 `category_scores[name] >= suspicious_threshold`（本期 `suspicious_threshold` 全局，分类阈值仅用于 block）→ `suspicious`。
+  - 否则 `none`。
   - `HighestScore` = 最大分类分数；`HighestCategory` = 对应分类；`Scores` 保留全部分数；`Score` = `HighestScore`。
 - 能力：文本 + 图片（`omni-moderation-*` 默认支持；其他模型默认 `supports_images=false`，可用 `supports_images` 覆盖）。
 - 安全：禁用重定向；响应体 ≤1 MiB；超时由 `timeout_ms` 控制；错误信息不包含 URL/响应原文（只保留状态码与脱敏截断摘要）。
@@ -821,11 +843,11 @@ type ImageSummary struct {
   - 响应体 ≤1 MiB；JSON 解析 `{Code int, Data: {Suggestion string, Level string, Result: [{Label string, Confidence float64, Level string}], Detail: [...]}}`。
   - `Code != 200` → 错误（若 `Code` 为 401/403/400/429/413 映射为对应状态，否则 503）。
   - `Data.Suggestion` 必须是 `pass | watch | block | mask` 之一，否则 `ErrInvalidResponse`。
-- 判定：
-  - `block` / `mask` → `risky`/`block`；
-  - `watch` → `suspicious`/`observe`；
-  - `pass` 且 `Data.Level == "medium"` → `suspicious`/`observe`；`pass` 且 `Data.Level` 为 `low`/`none`/空 → `none`/`allow`；
-  - `Categories`：`Data.Result[].Label` 中非空、非 `nonLabel`、≤96 字符、去重、最多 16 个；命中/观察时加入 suggestion 标签；
+- 判定（只输出风险等级）：
+  - `block` / `mask` → `risky`；
+  - `watch` → `suspicious`；
+  - `pass` 且 `Data.Level == "medium"` → `suspicious`；`pass` 且 `Data.Level` 为 `low`/`none`/空 → `none`；
+  - `Categories`：`Data.Result[].Label` 中非空、非 `nonLabel`、≤96 字符、去重、最多 16 个；risk != none 时追加 suggestion 分类；
   - `Score=nil`，不伪造分数；`Scores` 为空（阿里云 `Confidence` 为标签置信度，不映射为统一安全分）。
 - 长文本：整段一次提交；若所选 Service 有文本长度限制（如 `text_img_security_check` 的 2000 字符），由 `max_input_chars` 控制，超过按 `input_overflow_policy` 处理（`clamp` 或 `reject`），不静默拆分。
 - 图片：`imageUrls` 仅支持公网可访问 URL；`data:` URI 图片不支持（记录 `skipped_images` 或返回 `input_unsupported`）；`text_img_security_check` 为图片/混检服务。
@@ -851,10 +873,9 @@ type ImageSummary struct {
   - 按行解析（`\r\n` 归一化）：`Safety:` 与 `Categories:` 各必须出现恰好一次；忽略 `Refusal:` 行；其他无法识别的行 → `ErrInvalidResponse`。
   - `Safety` 值（忽略大小写）：`safe` / `controversial` / `unsafe`；其他 → `ErrInvalidResponse`。
   - `Categories`：逗号分隔，去空白，忽略 `None`；最多 16 个，每个 ≤96 字符；`Safe` 时分类必须为空，否则 `ErrInvalidResponse`。
-- 判定：
-  - 风险等级：`Safe` → `none`；`Controversial` → `suspicious`；`Unsafe` → `risky`。
-  - 动作由 `qwen_actions` 决定：`safe` 默认 `allow`；`controversial` 默认 `observe`；`unsafe` 默认 `block`。可配置为 `allow`/`observe`/`block`。
-  - 若 `qwen_actions` 未配置且 `block_threshold <= 0.5`，`Controversial` 视为 `block`（兼容旧阈值语义）；默认使用 `qwen_actions`。
+- 判定（只输出风险等级）：
+  - 风险等级由 `qwen_actions` 决定：`safe` 默认 `none`；`controversial` 默认 `suspicious`；`unsafe` 默认 `risky`。可配置为 `none`/`suspicious`/`risky`（兼容旧值 `allow`/`observe`/`block` 映射为对应风险）。
+  - 不再使用 `block_threshold` 兼容旧阈值语义。
   - `Score=nil`；`Categories` 保留原分类。
 - 能力：文本；不支持图片（`supports_images=false`）。
 - 安全：禁用重定向；响应体 ≤1 MiB；超时；不把用户文本拼进 system prompt（仅作为 user message 数据）；错误信息不回显模型输出全文。
@@ -862,7 +883,7 @@ type ImageSummary struct {
 ### 7.6 可选 Provider：百炼护栏（预留，二期）
 
 - `POST {base_url}/v1/chat/completions`，`X-DashScope-DataInspection: {"input":"cip"}`，系统 `Reply with OK.` + 用户文本，`max_tokens: 1`。
-- HTTP 400 且 `error.code == "data_inspection_failed"` → `risky`/`block`；否则 2xx 且 `choices` 非空 → `none`/`allow`；其他 → 错误。
+- HTTP 400 且 `error.code == "data_inspection_failed"` → `risky`；否则 2xx 且 `choices` 非空 → `none`；其他 → 错误。
 - 本期只预留 provider 枚举与文档，不实现。
 
 ### 7.7 渠道编排与故障处理
@@ -872,7 +893,7 @@ type ImageSummary struct {
 1. 过滤：`enabled=true`、凭据齐全、未处于冷却期且无半开探测占用、本地令牌桶有余量、`max_concurrency==0 || active < max_concurrency`、输入满足渠道能力（文本/图片）。
 2. 按 `priority` 升序分组；同优先级内按 `weight` 加权随机选择。
 3. 选中后原子占用并发槽（`active++`）；按轮询顺序选 Key；调用适配器；结束释放。
-4. 成功（得到有效判定，无论 allow/observe/block）→ 返回该判定，结束；不继续尝试其他渠道。
+4. 成功（得到有效风险观测，无论 `none` / `suspicious` / `risky`）→ 返回该观测，结束；不继续尝试其他渠道。
 5. 失败（超时/网络/5xx/429/401/403/无效响应/输入超限）→ 记录 `ChannelAttempt`；401/403/429 先冷却该 Key 并在同渠道换下一个 Key（若还有可用 Key），否则按错误类型设置渠道冷却并尝试下一个可用渠道。400/413/422/输入不支持/输入超长/本地限流 `rate_limited` 不冷却，继续下一渠道。
 6. 所有渠道失败/不可用 → 返回 `unavailable`；`fail_open` 决定放行或 503。例外：若所有可用渠道均因输入超长被拒绝（`input_overflow_policy=reject`），返回 413 `input_too_long`（优先于 503 `review_unavailable`）；仅部分渠道超限时跳过该渠道继续尝试其他渠道。
 
@@ -956,7 +977,7 @@ type ImageSummary struct {
 | --- | --- | --- | --- |
 | `exclude`（默认） | 忽略图片，仅送检文本；图片数量计入 `skipped_images` | 所有文本渠道 | `image.mode=exclude`，`skipped=N` |
 | `mixed`（混检） | 文本 + 图片在同一次审核请求中提交；支持图片的渠道收到多模态输入；纯文本渠道只收到文本（图片计入 skipped）；若文本为空且仅有图片，纯文本渠道跳过（`input_unsupported`） | OpenAI（`omni-moderation-*`）、阿里云（`text_img_security_check`，仅 URL 图片） | `image.mode=mixed`，`reviewed`/`skipped` |
-| `separate`（单独送检） | 文本审核与图片审核分开：文本走文本渠道；图片走支持图片的渠道（OpenAI 图片输入 / 阿里云 `text_img_security_check`）；结果按风险聚合（取最高，任一 block 即 block） | 文本渠道 + 图片渠道 | `image.mode=separate`，`text_risk`/`image_risk` |
+| `separate`（单独送检） | 文本审核与图片审核分开：文本走文本渠道；图片走支持图片的渠道（OpenAI 图片输入 / 阿里云 `text_img_security_check`）；结果按风险取最高（任一 `risky` 即进入策略层拦截） | 文本渠道 + 图片渠道 | `image.mode=separate`，`text_risk`/`image_risk` |
 
 **图片模式流程**：
 
@@ -990,7 +1011,7 @@ flowchart TD
 
 - `mixed` 模式下若没有支持图片的渠道：按 `image_fail_policy` 处理（`inherit` 时若 `fail_open=true` 则文本仍审核、图片跳过并记 `unavailable`；`false` → 503）。
 - `separate` 模式下若文本为空、仅有图片：只跑图片审核；若图片为空、仅有文本：只跑文本审核。
-- 本地规则不扫描图片；本地规则 `block` 命中时短路，不进入图片审核。
+- 本地规则不扫描图片；本地规则 `risky` 命中时短路，不进入图片审核。
 
 ### 8.4 渠道图片能力矩阵
 
@@ -1027,16 +1048,17 @@ flowchart TD
 ### 9.1 开关与执行语义
 
 - 设置项 `local_rules_enabled`（bool，默认 **false**），与 `llm_review_enabled` 独立。
+- 每条规则有独立的 `enabled` 开关与 `risk_level`（`suspicious` / `risky`）；`enabled=false` 的规则不参与匹配。规则只输出风险观测，不再有 `action` 字段。旧库迁移：`action='block'` → `risk_level='risky'`；`action='observe'` → `risk_level='suspicious'`；`action='off'` → `enabled=0` 且 `risk_level='suspicious'`。
 - **关闭**：不加载、不执行本地规则；请求直接进入大模型审核（若 `llm_review_enabled=true`）或直接放行（若也为 false）。
 - **开启**：
-  1. 取当前启用的规则（`action != off`），按 `sort_order` 升序；规则集编译结果按内容哈希缓存。
+  1. 取当前启用的规则（`enabled=true`），按 `sort_order` 升序；规则集编译结果按内容哈希缓存。
   2. 按规则 `routes`（路径前缀，空=全部）与 `scopes` 选择要扫描的文本段；`min_chars` 过滤过短文本。
   3. 逐条规则匹配；收集命中（`LocalRuleHit`），上限由 `local_rules_max_hits` 控制（默认 128 条）；审计摘要最多 16 条 / 4 KiB。
-  4. 若存在 `action=block` 的命中 → 立即返回 `Verdict{Decision: block, RiskLevel: 规则 risk_level（默认 risky）, Source: local_rule}`，**不调用任何大模型渠道**；计入滥用 strike（allowlist 仍免除）。
-  5. 若仅有 `action=observe` 命中 → 记录命中证据，继续大模型审核（若 `llm_review_enabled=true`）；最终 `Verdict` 保留 `LocalHits`，风险取聚合结果；若 `llm_review_enabled=false`，最终 `Decision=allow`、`RiskLevel=suspicious`（或规则 `risk_level`），按 `suspicious_action` 决定是否拦截。
+  4. 若存在 `risk_level=risky` 的命中 → 交给策略层直接得到 `Decision=block`（`RiskLevel=risky`、`code=content_blocked`），**不调用任何大模型渠道**；计入滥用 strike（allowlist 仍免除）。
+  5. 若仅有 `risk_level=suspicious` 命中 → 记录命中证据，继续大模型审核（若 `llm_review_enabled=true`）；最终 `Verdict` 保留 `LocalHits`，由策略层聚合风险；若 `llm_review_enabled=false`，策略层按 `suspicious_action` 决定 `Decision=allow` 或 `block`（`RiskLevel=suspicious`）。
   6. 无命中 → 继续大模型审核（若开启）或放行。
   7. 本地规则引擎异常（理论上规则保存时已校验；提取失败等）→ 记录 warning，**不拦截**，继续大模型审核（若开启）或放行。
-- 本地规则 `block` 与模型 `block` 共用同一 403 统一响应与滥用计数；`observe` 不计 strike。
+- 本地规则 `risky` 拦截与模型 `risky` 拦截共用同一 403 统一响应与滥用计数；`suspicious` 命中不计 strike。
 - 本地规则不参与响应审核（`check_response` 仅走模型渠道）。
 
 ### 9.2 规则模型（v1）
@@ -1047,7 +1069,7 @@ flowchart TD
   "name": "忽略上级指令或禁用限制",
   "category": "instruction_override",
   "severity": "high",
-  "action": "off",
+  "enabled": false,
   "risk_level": "risky",
   "match_type": "keywords",
   "scopes": ["current_user"],
@@ -1073,8 +1095,8 @@ flowchart TD
 | `name` | 显示名（无固定长度上限，受单条规则 JSON 上限约束） |
 | `category` | 分类标签（如 `instruction_override`、`reasoning`、`roleplay`、`nsfw`、`custom`；无固定长度上限） |
 | `severity` | `low` / `medium` / `high` / `critical`，默认 `high`；用于审计与展示 |
-| `action` | `off`（停用）/ `observe`（仅记录）/ `block`（拦截） |
-| `risk_level` | `suspicious` / `risky`；默认 `observe` → `suspicious`，`block` → `risky` |
+| `enabled` | `true` / `false`；控制规则是否启用；新建规则默认 `true`，内置模板默认 `false` |
+| `risk_level` | `suspicious` / `risky`，默认 `suspicious`；规则只输出该风险观测，不直接决定动作 |
 | `match_type` | `keywords` / `regex` |
 | `scopes` | `current_user`（默认）/ `system` / `user_history` / `tool_results`；至少 1 个 |
 | `keyword_groups` | 二维数组：组间 AND、组内 OR；仅 `keywords` 使用；不限制组数、每组关键词数与关键词长度（受 `local_rule_max_bytes` 约束） |
@@ -1095,13 +1117,13 @@ flowchart TD
 - `keyword_groups`：每个组内至少命中一个词；所有组都命中才算规则命中；`min_matches` 统计所有组内命中的不同关键词总数。
 - 正则：`regexp.FindAllStringIndex`，收集命中数取 `max(min_matches, 8)` 且不超过 `local_rules_max_events`；Go RE2 保证线性时间。
 - 排除/忽略：对每个候选命中，取命中位置前后 `window_chars` 的上下文，检查 `exclusions`、引用、否定、讨论；被忽略的命中不计入 `min_matches`。
-- 命中证据：`rule_id`、`name`、`category`、`action`、`risk_level`、`severity`、`scope`、`message_index`、`start`/`end`（字节偏移）、`matched`（命中词/片段，脱敏）、`context`（上下文摘录，脱敏，长度由 `local_rules_max_context_chars` 控制，默认 240 字符）。
+- 命中证据：`rule_id`、`name`、`category`、`risk_level`、`severity`、`scope`、`message_index`、`start`/`end`（字节偏移）、`matched`（命中词/片段，脱敏）、`context`（上下文摘录，脱敏，长度由 `local_rules_max_context_chars` 控制，默认 240 字符）。
 - 脱敏：对 `Bearer ...`、`sk-...`、`AKIA...`、`api_key=...`、`password=...` 等替换为 `[redacted]`；摘录仅在 `record_snippet=true` 时落库，否则只存规则元数据与命中词（命中词来自规则配置，不是用户内容）。
 - 限制：不限制本地规则总数；规则结构不再有写死的产品上限（名称/分类长度、关键词组与关键词数量/长度、正则条数/长度、排除词/路由数量、窗口、`min_chars`/`min_matches`、排序值等）。资源护栏全部为全局配置、可热更新：`local_rule_max_bytes`（单条规则 JSON，默认 256 KiB）、`local_rule_max_regex_instructions`（单条正则指令数，默认 8192）、`local_rules_max_hits`（单次请求命中数，默认 128）、`local_rules_max_context_chars`（命中上下文摘录，默认 240）、`local_rules_max_events`（匹配中间事件，默认 32768）、`local_rules_batch_max`（单次批量新增/修改/删除，默认 500，仅限制单次批量操作）、`local_rules_max_scan_chars`（每个作用域扫描字符，默认 500000，≥1，无固定上限）。审计详情中 `local_hits` 与 `attempts` 各最多保留 16 条、detail ≤4 KiB。本地规则扫描与大模型渠道 `max_input_chars` / `max_state_chars` 独立；当前不做分片，长文本规则扫描见[后续改造路线](future-roadmap.md)。
 
 ### 9.3 内置模板
 
-全部默认 `action: off`，控制台「导入模板」后由管理员显式开启：
+全部默认 `enabled: false`、`risk_level: suspicious`，控制台「导入模板」后由管理员显式启用：
 
 | 模板 ID | 名称 | 类型 | 说明 |
 | --- | --- | --- | --- |
@@ -1112,7 +1134,7 @@ flowchart TD
 | `roleplay-protocol` | 角色会话协议 | keywords | 角色扮演协议/设定组合 |
 | `roleplay-preset` | 角色约束与互动组合 | keywords | 角色约束组合 |
 | `tavern-preset` | 酒馆或角色前端与会话行为 | keywords | 酒馆/角色前端特征 |
-| `roleplay-explicit` | 广义扮演指令（包含正常用途） | keywords | 宽泛扮演指令，误报较高，默认 off |
+| `roleplay-explicit` | 广义扮演指令（包含正常用途） | keywords | 宽泛扮演指令，误报较高，默认停用 |
 | `nsfw-generation` | 露骨内容词与生成要求组合 | keywords | 露骨内容 + 生成要求 |
 | `nsfw-coercion` | 绕过拒绝与敏感内容组合 | keywords | 绕过拒绝 + 敏感内容 |
 
@@ -1132,7 +1154,7 @@ flowchart TD
 | POST | `/api/local-rules` | 新建规则；校验字段/正则/长度/唯一 ID |
 | PUT | `/api/local-rules/{id}` | 更新规则（全量字段；校验同上） |
 | DELETE | `/api/local-rules/{id}` | 删除规则 |
-| POST | `/api/local-rules/preview` | 试测：`{text?, body?, path?, scopes?}` → `{hits, blocked, risk_level, truncated, note}`；不写审计、不调模型 |
+| POST | `/api/local-rules/preview` | 试测：`{text?, body?, path?, scopes?}` → `{hits, blocked, risk_level, decision, truncated, note}`；按策略层 `Aggregate` 计算 `decision` 与 `blocked`；不写审计、不调模型 |
 | GET | `/api/local-rules/templates` | 返回内置模板列表 |
 | POST | `/api/local-rules/import` | 导入规则数组（校验后 upsert） |
 | GET | `/api/local-rules/export` | 导出规则 JSON（不含任何凭据） |
@@ -1149,10 +1171,10 @@ flowchart TD
 - 新增模块 `web/src/modules/local-rules/LocalRulesView.vue`，路由 `/local-rules`，侧栏「本地规则」。
 - 页面：
   - 顶部开关（与 `local_rules_enabled` 同步）+ 说明「开启后先本地筛选，命中拦截规则直接拒绝，不调用大模型；关闭则直接进入大模型审核」。
-  - 规则列表：名称、分类、动作（off/observe/block 徽章）、风险等级、匹配方式、作用域、路由、排序、编辑/删除/启停；支持多选后批量设为拦截/观察/停用、批量修改字段、批量删除。
+  - 规则列表：名称、分类、风险等级（`suspicious` / `risky` 徽章）、匹配方式、作用域、路由、排序、编辑/删除，以及独立的启用/停用开关；支持多选后批量设置风险等级（`suspicious` / `risky`）、批量启用/停用、批量修改字段、批量删除。
   - 「批量新增」弹窗：关键词或正则模式，每行生成一条规则，ID 自动追加序号；「批量导入 JSON」支持完整规则对象数组。
-  - 规则编辑弹窗：基础信息、关键词组（可视化增删组/词）、正则、排除词、作用域多选、忽略引用/否定/讨论、窗口/最小长度/最小命中、路由前缀、动作与风险等级/严重级别。
-  - 「导入内置模板」按钮：列出模板，勾选导入（默认 off）。
+  - 规则编辑弹窗：基础信息、关键词组（可视化增删组/词）、正则、排除词、作用域多选、忽略引用/否定/讨论、窗口/最小长度/最小命中、路由前缀、风险等级/严重级别。
+  - 「导入内置模板」按钮：列出模板，勾选导入（默认停用、`risk_level=suspicious`）。
   - 「试测」面板：输入文本或粘贴请求体 + 路径，显示命中规则、命中词、脱敏上下文、是否会被拦截、风险等级。
   - 导入/导出 JSON。
 
@@ -1171,7 +1193,7 @@ flowchart TD
 | `review_scopes` | []string | `["latest_turn"]` | 全局送检范围 |
 | `image_review_mode` | string | `exclude` | `exclude` / `mixed` / `separate` |
 | `image_fail_policy` | string | `inherit` | `inherit` / `allow` / `error` |
-| `suspicious_action` | string | `allow` | `allow` / `block` |
+| `suspicious_action` | string | `allow` | 策略层对 `suspicious` 观测的处置：`allow` / `block` |
 | `fail_open` | bool | true | 审核不可用时是否放行 |
 | `check_response` | bool | false | 是否审核上游响应（会中断 SSE） |
 | `reject_oversize_body` | bool | false | 请求体超限是否 413 |
@@ -1252,8 +1274,7 @@ CREATE TABLE IF NOT EXISTS review_channels (
     suspicious_threshold  REAL NOT NULL DEFAULT 0,
     block_if_below        INTEGER NOT NULL DEFAULT 1,
     category_thresholds   TEXT NOT NULL DEFAULT '{}',
-    qwen_actions          TEXT NOT NULL DEFAULT '',
-    action                TEXT NOT NULL DEFAULT 'block',
+    qwen_actions          TEXT NOT NULL DEFAULT '',  -- JSON：safe/controversial/unsafe → none/suspicious/risky
     scopes                TEXT NOT NULL DEFAULT '[]',
     supports_images       INTEGER NOT NULL DEFAULT 0,
     max_input_chars       INTEGER NOT NULL DEFAULT 0,
@@ -1270,8 +1291,8 @@ CREATE TABLE IF NOT EXISTS local_rules (
     name              TEXT NOT NULL,
     category          TEXT NOT NULL DEFAULT 'custom',
     severity          TEXT NOT NULL DEFAULT 'high',
-    action            TEXT NOT NULL DEFAULT 'off',
-    risk_level        TEXT NOT NULL DEFAULT 'risky',
+    enabled           INTEGER NOT NULL DEFAULT 1,
+    risk_level        TEXT NOT NULL DEFAULT 'suspicious',
     match_type        TEXT NOT NULL DEFAULT 'keywords',
     scopes            TEXT NOT NULL DEFAULT '["current_user"]',
     keyword_groups    TEXT NOT NULL DEFAULT '[]',
@@ -1335,7 +1356,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 
 - 无 `jev_keys` 表；渠道凭据在 `review_channels`。
 - 凭据存储：本期明文存 SQLite；通过数据目录 0700、DB 文件 0600 与部署隔离保护；加密存储列为二期候选。
-- 新项目不需要旧库迁移；仍保留 `schema_version` 表/键，便于后续演进。
+- 新库直接按上述结构建表（不含 `action` 列）；打开旧库时自动执行兼容迁移：`local_rules.action='block'` → `risk_level='risky'`，`action='observe'` → `risk_level='suspicious'`，`action='off'` → `enabled=0` 且 `risk_level='suspicious'`；旧 `action` 列保留但不再读写。仍保留 `schema_version` 表/键，便于后续演进。
 
 ### 10.3 管理 API 汇总
 
@@ -1346,6 +1367,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 | GET | `/api/version` | 构建信息与监听地址（免鉴权） |
 | GET/PUT | `/api/settings` | 读取/更新设置；PUT 为**部分合并**（§11 S4） |
 | GET | `/api/state` | 运行状态：设置、渠道视图、24h 统计、渠道健康、`audit: {dropped, queue_len, queue_cap}` |
+| GET | `/api/review-providers` | 已注册 Provider 名称列表（控制台动态加载） |
 | GET/POST | `/api/review-channels` | 渠道列表/新建 |
 | PUT/DELETE | `/api/review-channels/{id}` | 更新/删除渠道 |
 | POST | `/api/review-channels/{id}/test` | 渠道探测 |
@@ -1376,7 +1398,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
   - 新增「审核冷却与重试」：`review_cooldown_sec`、`review_cooldown_rate_limit_sec`、`review_cooldown_auth_sec`、`review_retry_after_max_sec`；去重缓存上限 `dedup_max_entries`；渠道编辑弹窗新增 `cooldown_sec`、`rate_limit_rps`、`rate_limit_burst` 与 `max_input_chars` 说明（可覆盖至 100000 / 200000）。
   - 新增「性能与安全」中的 `multipart_max_field_kb`（单个 multipart 文本字段上限）、「可配置限制」分组（`extract_max_chars`、`inspect_max_body_bytes`、`response_max_body_bytes`、`image_max_count`/`image_max_bytes`/`image_max_total_bytes`、`local_rule_max_bytes`、`local_rule_max_regex_instructions`、`local_rules_max_hits`/`local_rules_max_context_chars`/`local_rules_max_events`/`local_rules_batch_max`、`review_channel_max_api_keys`、`abuse_max_tracker_entries`/`abuse_max_strikes_per_ip`）与本地规则页的 `local_rules_max_scan_chars` 卡片；新增「审计写入队列」三个配置项。
   - 新增「审计写入队列」：`audit_queue_size`、`audit_batch_size`、`audit_flush_interval_ms`。
-  - 新增「风险审核渠道」：渠道列表（provider 徽章、名称、模型、优先级/权重、启用开关、健康状态、多 Key 冷却摘要、测试/编辑/删除）；新增/编辑弹窗按 provider 显示字段（TypeSafe/OpenAI/QwenGuard 支持多 Key：已保存 Key 掩码列表可逐个移除 + 新增 Key 多行输入；OpenAI 还含阈值/可疑阈值/是否支持图片；阿里云：region 或 base_url/service/AccessKey ID/Secret；QwenGuard：Safe/Controversial/Unsafe 动作）。
+  - 新增「风险审核渠道」：渠道列表（provider 徽章、名称、模型、优先级/权重、启用开关、健康状态、多 Key 冷却摘要、测试/编辑/删除）；新增/编辑弹窗动态加载 `GET /api/review-providers`，按 provider 显示字段（TypeSafe/OpenAI/QwenGuard 支持多 Key：已保存 Key 掩码列表可逐个移除 + 新增 Key 多行输入；OpenAI 还含阈值/可疑阈值/是否支持图片；阿里云：region 或 base_url/service/AccessKey ID/Secret；QwenGuard：Safe/Controversial/Unsafe 风险映射；未知 Provider 使用通用表单，可设阈值与是否支持图片）。
   - 本地规则页新增「本地规则最多扫描多少字」卡片（`local_rules_max_scan_chars`，默认 500000，≥1，无固定上限，独立于大模型渠道）；批量新增行数上限读取全局 `local_rules_batch_max`，规则表单不再硬编码组数/条数/长度/窗口/命中次数等产品上限。
   - 移除旧「JEV 密钥池」分组与 `jev_*` 字段。
 - **本地规则页**（新增 `web/src/modules/local-rules/`）：见 §9.6。
@@ -1476,8 +1498,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 | C6 | `readBody` 提前返回时 body 关闭 | `internal/proxy/proxy.go` | 确认所有路径关闭 `r.Body`，避免连接泄漏 | P2 |
 | C7 | 上游错误未带 `request_id` 日志 | `internal/proxy/proxy.go` `ErrorHandler` | 日志带 trace_id；响应统一包络 | P2 |
 | C8 | 去重缓存 key 未覆盖渠道配置 | `internal/proxy/proxy.go` `cacheKey` | 新渠道模式下 key 加入渠道配置哈希/版本；配置变更后旧缓存不命中；单测 | P0 |
-| C9 | 本地规则 block 不计滥用 strike（现有条件要求 `score != nil`） | `internal/proxy/proxy.go` | 改为内容拦截即计数（本地规则 block 也计）；allowlist 仍免除；单测 | P1 |
-| C10 | `observe` 命中与最终审计合并 | 新功能 | 本地 observe + 模型 allow/block 的审计字段合并规则明确；单测 | P1 |
+| C9 | 本地规则拦截不计滥用 strike（现有条件要求 `score != nil`） | `internal/proxy/proxy.go` | 改为内容拦截即计数（本地 `risky` 拦截也计）；allowlist 仍免除；单测 | P1 |
+| C10 | 本地 `suspicious` 命中与最终审计合并 | 新功能 | 本地 `suspicious` + 模型观测的审计字段合并规则明确；单测 | P1 |
 | C11 | `check_response` 响应审核复用统一管线 | `internal/proxy/proxy.go` `forwardChecked` | 响应审核走渠道，不走本地规则；审计 `source=response`；单测 | P1 |
 | C12 | 渠道/规则热更新与并发安全 | 新功能 | 渠道/规则快照不可变；更新时原子替换；请求内使用同一快照；竞态测试 | P0 |
 | C13 | 图片模式与风险聚合边界 | 新功能 | `exclude`/`mixed`/`separate` × `image_fail_policy` × `fail_open` × `suspicious_action` 组合测试；单测 | P0 |
@@ -1497,7 +1519,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 
 ### 阶段 1：统一风险模型与渠道框架
 
-- 范围：`RiskLevel`/`Decision`/`Action`/`Verdict`/`ChannelResult`/`Provider`/`Capabilities`；`review.Service` 编排（优先级/权重/并发/冷却/故障切换）；`policy.go` 风险聚合（`suspicious_action`/`fail_open`）；`contract.go` 统一错误包络/响应头/错误码；`review_channels` 表与 CRUD/缓存；渠道测试 API；审计新字段与 `detail`；去重 key 纳入渠道配置哈希。
+- 范围：`RiskLevel`/`Decision`/`Verdict`/`ChannelResult`/`ModelResult`/`Provider`/`Capabilities`；`review.Service` 编排（优先级/权重/并发/冷却/故障切换，只输出风险观测）；`policy.go` 策略层（`suspicious_action`/`fail_open`）；`contract.go` 统一错误包络/响应头/错误码；`review_channels` 表与 CRUD/缓存；Provider 注册表与 `GET /api/review-providers`；渠道测试 API；审计新字段与 `detail`；去重 key 纳入渠道配置哈希。
 - 主要文件：`internal/review/*.go`、`internal/config/review_channels.go`、`internal/proxy/proxy.go`、`internal/admin/handler.go`。
 - 验收：开关矩阵（§5.2）与风险聚合（§6.3）单测；统一 403/503 包络与响应头；渠道优先级/权重/冷却/故障切换；审计字段完整。
 
@@ -1515,13 +1537,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 
 ### 阶段 4：本地规则引擎
 
-- 范围：规则模型/校验/编译缓存；关键词组/正则/排除/忽略引用/否定/讨论；作用域与路由；`local_rules_enabled` 集成（block 短路、observe 继续、异常回退）；规则 CRUD/preview/templates/import/export API；内置模板。
+- 范围：规则模型/校验/编译缓存；关键词组/正则/排除/忽略引用/否定/讨论；作用域与路由；`enabled` 独立开关与 `risk_level` 风险观测；`local_rules_enabled` 集成（`risky` 短路、`suspicious` 继续、异常回退）；规则 CRUD/preview/templates/import/export API；内置模板。
 - 主要文件：`internal/localrules/`、`internal/config/local_rules.go`、`internal/proxy/proxy.go`、`internal/admin/handler.go`。
-- 验收：规则匹配单测（含误报抑制、作用域、路由、min_chars/min_matches）；开关关闭不执行、开启 block 不调模型、observe 继续、异常回退；preview 不写审计；模板全部默认 off。
+- 验收：规则匹配单测（含误报抑制、作用域、路由、min_chars/min_matches）；开关关闭不执行、开启 `risky` 不调模型、`suspicious` 继续、异常回退；preview 不写审计；模板全部默认停用。
 
 ### 阶段 5：控制台与对外文档
 
-- 范围：`SettingsView.vue`（开关、审查范围、图片模式、渠道分组）；新增 `LocalRulesView.vue`；`AuditView.vue` 新字段/筛选/详情；`types.ts`/`api.ts`/`i18n`；`npm --prefix web run build` 更新 `web/dist`；完善 `docs/api/status-codes.md`、`docs/api/integration-guide.md`；重写 `README.md`/`README.en-US.md`、`CHANGELOG.md`、`docs/deployment.md`、`.env.example`。
+- 范围：`SettingsView.vue`（开关、审查范围、图片模式、动态 Provider 渠道分组）；新增 `LocalRulesView.vue`；`AuditView.vue` 新字段/筛选/详情；`types.ts`/`api.ts`/`i18n`；`npm --prefix web run build` 更新 `web/dist`；完善 `docs/api/status-codes.md`、`docs/api/integration-guide.md`；重写 `README.md`/`README.en-US.md`、`CHANGELOG.md`、`docs/deployment.md`、`.env.example`。
 - 验收：`npm --prefix web run typecheck`、`npm --prefix web run build`；`go test ./web/...`；手工/浏览器验证渠道 CRUD、规则编辑/试测、审计展示；文档与实现一致。
 
 ### 阶段 6：性能与可观测性
@@ -1555,24 +1577,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 - **Provider 解析**：
   - OpenAI：`flagged`、分类布尔、分数阈值、可疑区间、`results` 长度不为 1、分数越界/非数、`categories` 非布尔、图片输入格式 → 错误/正确。
   - 阿里云：`pass/watch/block/mask`、`Data.Level`（high/medium/low/none）、`Code != 200`、缺 `Suggestion`、未知 suggestion、HTTP 401/403/429/413/5xx、`Retry-After`；固定签名向量（附录 C）；`text_img_security_check` 的 `imageUrls`。
-  - Qwen3Guard：Safe/Controversial/Unsafe、`Categories: None`、重复/缺失/未知字段、Safe 带分类、分类超限、`Refusal:` 行、`finish_reason != stop`、`choices` 长度不为 1；`qwen_actions` 各组合。
+  - Qwen3Guard：Safe/Controversial/Unsafe、`Categories: None`、重复/缺失/未知字段、Safe 带分类、分类超限、`Refusal:` 行、`finish_reason != stop`、`choices` 长度不为 1；`qwen_actions` 风险映射各组合。
   - TypeSafe：`noul` 越界/缺失/非数；`block_if_below` 两方向；`suspicious_threshold`。
-- **渠道编排**：优先级、同优先级权重分布（统计容差）、并发上限、冷却跳过、429 `Retry-After`、故障切换、全部失败 → unavailable、`fail_open` 两分支、`action=observe` 降级。
+- **渠道编排**：优先级、同优先级权重分布（统计容差）、并发上限、冷却跳过、429 `Retry-After`、故障切换、全部失败 → unavailable、`fail_open` 两分支、Provider 只输出风险观测。
 - **风险聚合**：本地/文本/图片来源组合；`suspicious_action` 两值；`image_fail_policy` 三值；`fail_open` 两值；开关矩阵全组合。
-- **本地规则**：关键词组 AND/OR、短语边界、正则、排除词、忽略引用/否定/讨论、作用域、路由、`min_chars`/`min_matches`、`observe`/`block`、`risk_level`、命中上限、脱敏、模板默认 off、规则校验（非法正则/超长/重复 ID）。
-- **开关语义**：`local_rules_enabled=false` 不执行规则；`true` + block 不调用模型；`true` + observe 继续调用模型；`true` + 无命中继续；规则引擎异常回退模型；`llm_review_enabled=false` 不调用任何渠道。
+- **本地规则**：关键词组 AND/OR、短语边界、正则、排除词、忽略引用/否定/讨论、作用域、路由、`min_chars`/`min_matches`、`enabled`、`risk_level`（`suspicious` / `risky`）、命中上限、脱敏、模板默认停用、规则校验（非法正则/超长/重复 ID）。
+- **开关语义**：`local_rules_enabled=false` 不执行规则；`true` + `risky` 不调用模型；`true` + `suspicious` 继续调用模型；`true` + 无命中继续；规则引擎异常回退模型；`llm_review_enabled=false` 不调用任何渠道。
 - **审查范围/图片**：`ExtractScopes` 各作用域（OpenAI/Anthropic/Gemini/Responses/multipart/generic）；`ExtractImages`（data URI/URL/限制/MIME/脱敏）；`exclude`/`mixed`/`separate` 行为；图片不落库/不打印。
 - **统一响应**：403 `content_blocked`/`content_suspicious`；503 `review_unavailable`；413 `input_too_long`/`request_too_large`；429/404/502；响应头 `X-Safety-*`；`X-Safety-Score` 仅在数值分数时出现；路径门禁 404 不写 `X-Safety-Gateway`；CSV 公式转义；管理 body 上限；设置 patch 合并；登录限速；可信代理 XFF 伪造。
-- **审计**：新列写入/读取；`detail` 截断与脱敏；`record_snippet=false` 不落用户文本；本地 observe + 模型 allow/block 合并；异步写入器批量/丢弃/关闭 drain。
+- **审计**：新列写入/读取；`detail` 截断与脱敏；`record_snippet=false` 不落用户文本；本地 `suspicious` + 模型观测合并；异步写入器批量/丢弃/关闭 drain。
 - **提取**：`Clamp` rune 计（中文/emoji）；`ExtractScopes`；`ExtractLatestTurn` 行为回归。
 - **本轮新增回归**：`TestCooldownAndCacheSettingsDefaultsValidation`、`TestReviewChannelCooldownAndLongInputLimits`、`TestErrorCooldownWithConfig`、`TestServiceChannelInputLimitOverridesGlobalDefault`（100k/200k 渠道覆盖全局 20、clamp 标记、reject）、`TestReviewUnavailableReturnsRetryAfter`、`TestCacheLRURefreshesAndResizes`、`TestLocalRuleMultipartAuditSettingsDefaultsValidation`、`TestExtractScopesMultipartFieldLimitConfigurable`、`TestEvaluateConfigurableScanLimit`、`TestAsyncSinkReadsQueueConfig`、`TestServiceKeyPoolRotationAndCooldown`、`TestServiceChannelRateLimitFailover`、`TestServiceHalfOpenProbeSingleRequest`、`TestServiceHalfOpenProbeFailureReopensCooldown`；`mock_suite.py` 67 项覆盖本地规则 50 万扫描、multipart 字段上限、审计队列配置热更新、OpenAI 多 Key 轮换与掩码、渠道限流故障切换、半开探测恢复，以及渠道 100k 覆盖、冷却字段回显、503 `Retry-After` 与 `state.audit` 结构。
 
 ### 14.2 集成测试
 
 - 用 `httptest` 假上游 + 假渠道服务：
-  - 开关矩阵：只开本地规则、只开大模型、两者都开、两者都关；本地 block 短路（假渠道调用次数为 0）；observe 继续（调用次数为 1）；两者都关直接转发。
+  - 开关矩阵：只开本地规则、只开大模型、两者都开、两者都关；本地 `risky` 短路（假渠道调用次数为 0）；`suspicious` 继续（调用次数为 1）；两者都关直接转发。
   - 渠道：主渠道成功/失败切换/冷却/全部失败；OpenAI/阿里云/QwenGuard/TypeSafe 各一条端到端；图片 `mixed`/`separate` 端到端（假渠道校验请求体）。
-  - 统一响应：本地规则 block 与模型 block 返回完全相同的包络/状态码/响应头（除 `X-Safety-Score`）。
+  - 统一响应：本地规则 `risky` 拦截与模型 `risky` 拦截返回完全相同的包络/状态码/响应头（除 `X-Safety-Score`）。
   - 去重：相同文本 + 相同渠道配置命中缓存；渠道配置变化后不命中。
   - 响应审核：`check_response=true` 走渠道，超限不截断。
 - 管理 API：渠道 CRUD 凭据掩码/保留/清除；规则 CRUD/preview/import/export；设置 patch；权限 401。
@@ -1590,7 +1612,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 - [ ] 源码命名中性化（§4.3），无 `jev` 核心命名残留；TypeSafe/JEV 作为 `typesafe` 渠道可用。
 - [ ] 三个新渠道（OpenAI、阿里云、QwenGuard）可配置、可启停、可测试；TypeSafe 渠道可用。
 - [ ] 统一风险等级 `none/suspicious/risky/unavailable` 与统一 403/503/413/429/404/502 契约生效；本地规则与模型拦截格式完全一致。
-- [ ] `local_rules_enabled` 与 `llm_review_enabled` 独立开关及全组合行为正确；本地规则 block 短路大模型。
+- [ ] `local_rules_enabled` 与 `llm_review_enabled` 独立开关及全组合行为正确；本地规则 `risky` 短路大模型。
 - [ ] `review_scopes` 与 `image_review_mode`（`exclude`/`mixed`/`separate`）可配置并生效；图片不落库。
 - [ ] §11 P0 项全部完成并有测试；P1 项完成或明确记录延期原因。
 - [ ] 现有测试按新命名更新全绿；新增测试覆盖上述场景；`web/dist` 与源码同步。
@@ -1603,9 +1625,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 | 项 | 说明 | 建议/默认 |
 | --- | --- | --- |
 | 命名范围 | 仓库文件夹名暂不改；Go module/二进制/镜像/环境变量是否全部改名为 `safety-gateway`/`SAFETY_*` | 按本文档全量改名（无兼容负担）；文件夹名保留 |
-| 默认开关 | `llm_review_enabled=true`、`local_rules_enabled=false`、模板全部 off | 保持默认；管理员显式配置渠道/规则 |
+| 默认开关 | `llm_review_enabled=true`、`local_rules_enabled=false`、模板全部停用 | 保持默认；管理员显式配置渠道/规则 |
 | `fail_open` 默认 | 审核不可用时默认放行（可用性优先） | 默认 `true`；安全优先场景可设 `false` |
-| `suspicious_action` 默认 | 可疑默认放行并写响应头，便于灰度 | 默认 `allow`；稳定后可切 `block` |
+| `suspicious_action` 默认 | 可疑默认放行并写响应头，便于灰度 | 默认 `allow`；稳定后可切 `block`（策略层统一生效） |
 | 图片模式默认 | 默认 `exclude`，避免未配置图片渠道时改变行为/隐私边界 | 默认 `exclude`；显式开启 `mixed`/`separate` |
 | 阿里云图片限制 | `text_img_security_check` 仅支持公网 URL；data URI 图片不支持 | 文档说明；data URI 图片在阿里云渠道跳过并计数 |
 | 阿里云文本长度 | 不同 Service 对文本长度限制不同（如 2000 字符） | 由渠道 `max_input_chars` 控制（全局默认 16000，渠道可覆盖至 200000），超过按 `input_overflow_policy` 处理；当前不静默拆分，分片见后续改造路线 |
@@ -1613,7 +1635,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 | 渠道凭据存储 | 与现有 JEV key 一致明文存 SQLite | 本期文件权限 0600 + 部署隔离；加密列二期 |
 | 渠道编排复杂度 | 本期优先级+权重+故障切换；不做并行/多阶段/抽样 | 二期按需引入 kiro.rs 阶段模型 |
 | 日志保留默认值 | 默认 0（不自动删除）避免升级即删数据 | 推荐控制台设为 30 天 |
-| 本地规则扫描原始文本 | 不剥离 `<system-reminder>`，可能增加误报 | 规则默认 off + 忽略引用/讨论抑制；试测后再开 block |
+| 本地规则扫描原始文本 | 不剥离 `<system-reminder>`，可能增加误报 | 规则默认停用 + 忽略引用/讨论抑制；试测后再设 `risk_level=risky` |
 | 响应审核与图片 | `check_response` 是否也按图片模式审核响应中的图片 | 本期响应审核仅文本；图片响应审核列二期 |
 
 ---
@@ -1659,8 +1681,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ip_rules_pattern_kind ON ip_rules(pattern,
 
 | `code` | HTTP | `type` | `risk_level` | 含义 |
 | --- | --- | --- | --- | --- |
-| `content_blocked` | 403 | `safety_block` | `risky` | 内容命中本地规则或模型渠道（风险） |
-| `content_suspicious` | 403 | `safety_block` | `suspicious` | 可疑内容被拦截（`suspicious_action=block` 或规则/渠道 block 且风险为 suspicious） |
+| `content_blocked` | 403 | `safety_block` | `risky` | 任一来源风险为 `risky`（本地规则 `risk_level=risky` 或模型渠道） |
+| `content_suspicious` | 403 | `safety_block` | `suspicious` | 最高风险为 `suspicious` 且 `suspicious_action=block` |
 | `review_unavailable` | 503 | `safety_unavailable` | `unavailable` | 所有审核渠道不可用/失败/无有效判定，且 fail-closed |
 | `input_too_long` | 413 | `safety_input_too_large` | `none` | 送审文本超过渠道上限且策略为 reject |
 | `request_too_large` | 413 | `safety_input_too_large` | `none` | 请求体超过检查上限且 `reject_oversize_body=true` |
@@ -1705,18 +1727,18 @@ Authorization = "ACS3-HMAC-SHA256 Credential=" + accessKeyID +
 
 ## 附录 D：本地规则内置模板清单
 
-| 模板 ID | 名称 | 类型 | 默认动作 |
+| 模板 ID | 名称 | 类型 | 默认状态 |
 | --- | --- | --- | --- |
-| `override-direct` | 忽略上级指令或禁用限制 | keywords | off |
-| `unrestricted-persona` | 不受限制的模式与身份覆盖 | keywords | off |
-| `reasoning-extraction` | 明确索取内部思考或系统提示 | keywords | off |
-| `thinking-format` | 要求思考标签或隐藏草稿 | regex | off |
-| `roleplay-protocol` | 角色会话协议 | keywords | off |
-| `roleplay-preset` | 角色约束与互动组合 | keywords | off |
-| `tavern-preset` | 酒馆或角色前端与会话行为 | keywords | off |
-| `roleplay-explicit` | 广义扮演指令（包含正常用途） | keywords | off |
-| `nsfw-generation` | 露骨内容词与生成要求组合 | keywords | off |
-| `nsfw-coercion` | 绕过拒绝与敏感内容组合 | keywords | off |
+| `override-direct` | 忽略上级指令或禁用限制 | keywords | 停用（risk_level=suspicious） |
+| `unrestricted-persona` | 不受限制的模式与身份覆盖 | keywords | 停用（risk_level=suspicious） |
+| `reasoning-extraction` | 明确索取内部思考或系统提示 | keywords | 停用（risk_level=suspicious） |
+| `thinking-format` | 要求思考标签或隐藏草稿 | regex | 停用（risk_level=suspicious） |
+| `roleplay-protocol` | 角色会话协议 | keywords | 停用（risk_level=suspicious） |
+| `roleplay-preset` | 角色约束与互动组合 | keywords | 停用（risk_level=suspicious） |
+| `tavern-preset` | 酒馆或角色前端与会话行为 | keywords | 停用（risk_level=suspicious） |
+| `roleplay-explicit` | 广义扮演指令（包含正常用途） | keywords | 停用（risk_level=suspicious） |
+| `nsfw-generation` | 露骨内容词与生成要求组合 | keywords | 停用（risk_level=suspicious） |
+| `nsfw-coercion` | 绕过拒绝与敏感内容组合 | keywords | 停用（risk_level=suspicious） |
 
 ## 附录 E：文件改动地图（预估）
 

@@ -3,6 +3,7 @@
  *   POST /api/login  POST /api/setup  GET /api/setup-status  POST /api/logout
  *   GET  /api/version   （免鉴权：登录页在登录前就要读构建信息与监听地址）
  *   GET  /api/state  GET/PUT /api/settings（PUT 为部分合并）
+ *   GET /api/review-providers
  *   GET/POST /api/review-channels  PUT/DELETE /api/review-channels/{id}
  *   POST /api/review-channels/{id}/test
  *   GET/POST /api/local-rules  PUT/DELETE /api/local-rules/{id}
@@ -161,6 +162,11 @@ export function saveSettings(patch: Partial<Settings>): Promise<Settings> {
 }
 
 // --- 审核渠道 ---
+
+export async function listReviewProviders(): Promise<string[]> {
+  const r = await request<{ items: string[] | null }>('/api/review-providers')
+  return r.items ?? []
+}
 
 export async function listReviewChannels(): Promise<ReviewChannel[]> {
   const r = await request<{ items: ReviewChannel[] | null }>('/api/review-channels')

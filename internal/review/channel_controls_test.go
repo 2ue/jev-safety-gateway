@@ -41,12 +41,12 @@ func TestServiceKeyPoolRotationAndCooldown(t *testing.T) {
 		ID: "oa", Name: "OpenAI pool", Provider: "openai", Enabled: true, Priority: 10,
 		BaseURL: srv.URL, Model: "omni-moderation-latest",
 		NewAPIKeys:     []string{"sk-bad-key-123456", "sk-rate-key-123456", "sk-good-key-123456"},
-		BlockThreshold: 0.65, SuspiciousThreshold: 0.5, Action: "block",
+		BlockThreshold: 0.65, SuspiciousThreshold: 0.5,
 	})
 	svc := review.NewService(store)
 
 	res := svc.Review(context.Background(), review.ReviewRequest{Text: "first"})
-	if !res.Evaluated || res.Unavailable || res.ChannelID != "oa" || res.Action != review.ActionAllow {
+	if !res.Evaluated || res.Unavailable || res.ChannelID != "oa" {
 		t.Fatalf("first result = %+v, want oa allow", res)
 	}
 	if len(res.Attempts) != 3 {
@@ -99,12 +99,12 @@ func TestServiceChannelRateLimitFailover(t *testing.T) {
 	c2 := fakeTypesafe(t, 0.9, 0, &c2Calls)
 	addChannel(t, store, config.ReviewChannel{
 		ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10,
-		BaseURL: c1.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BaseURL: c1.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
 		RateLimitRPS: 1, RateLimitBurst: 1,
 	})
 	addChannel(t, store, config.ReviewChannel{
 		ID: "c2", Name: "C2", Provider: "typesafe", Enabled: true, Priority: 20,
-		BaseURL: c2.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BaseURL: c2.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
 	})
 	svc := review.NewService(store)
 
@@ -158,12 +158,12 @@ func TestServiceHalfOpenProbeSingleRequest(t *testing.T) {
 	c2 := fakeTypesafe(t, 0.9, 0, &c2Calls)
 	addChannel(t, store, config.ReviewChannel{
 		ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10,
-		BaseURL: c1.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BaseURL: c1.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
 		CooldownSec: 1,
 	})
 	addChannel(t, store, config.ReviewChannel{
 		ID: "c2", Name: "C2", Provider: "typesafe", Enabled: true, Priority: 20,
-		BaseURL: c2.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BaseURL: c2.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
 	})
 	svc := review.NewService(store)
 
@@ -226,12 +226,12 @@ func TestServiceHalfOpenProbeFailureReopensCooldown(t *testing.T) {
 	c2 := fakeTypesafe(t, 0.9, 0, &c2Calls)
 	addChannel(t, store, config.ReviewChannel{
 		ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10,
-		BaseURL: c1.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BaseURL: c1.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
 		CooldownSec: 1,
 	})
 	addChannel(t, store, config.ReviewChannel{
 		ID: "c2", Name: "C2", Provider: "typesafe", Enabled: true, Priority: 20,
-		BaseURL: c2.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BaseURL: c2.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
 	})
 	svc := review.NewService(store)
 

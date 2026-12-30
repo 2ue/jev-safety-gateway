@@ -1,11 +1,12 @@
 package review
 
-import "strings"
+import (
+	"strings"
+)
 
 type source struct {
 	kind         string // local | model
 	risk         RiskLevel
-	action       Action
 	unavailable  bool
 	inputTooLong bool
 	forceError   bool
@@ -13,13 +14,16 @@ type source struct {
 	model        ModelResult
 }
 
-// Aggregate combines local rule hits and the LLM review result into the final
-// verdict. Order: block > unavailable/input-too-long > observe > allow.
+// Aggregate combines local rule hits and the LLM review observation into the
+// final gateway verdict. Detection sources only report risk; this policy layer
+// is the single place that turns risk into allow, block or error.
 //
-// The unavailable branch runs before observe so fail-closed still rejects a
-// request when a local observe hit exists but the LLM review failed. With
-// fail-open the request is allowed and keeps the higher of the local observe
-// risk and "unavailable".
+// Order: risky > unavailable/input-too-long > suspicious > clean allow.
+//
+// The unavailable branch runs before suspicious so fail-closed still rejects a
+// request when a local suspicious hit exists but the LLM review failed. With
+// fail-open the request is allowed and keeps the higher of the local risk and
+// "unavailable".
 func Aggregate(localHits []LocalRuleHit, model ModelResult, opts PolicyOptions) Verdict {
 	v := Verdict{
 		LocalHits: localHits,
@@ -32,28 +36,23 @@ func Aggregate(localHits []LocalRuleHit, model ModelResult, opts PolicyOptions) 
 		v.Image.Mode = ImageExclude
 	}
 
-	localRisk, localAction, localHit, localReason := summarizeLocalHits(localHits)
+	localRisk, localHit, localReason := summarizeLocalHits(localHits)
 	modelReason := modelReasonText(model)
 
 	var sources []source
-	if localAction != "" {
-		sources = append(sources, source{kind: "local", risk: localRisk, action: localAction, hit: localHit})
+	if localRisk != "" {
+		sources = append(sources, source{kind: "local", risk: localRisk, hit: localHit})
 	}
 	if model.Evaluated {
 		ms := source{kind: "model", model: model}
-		if model.Unavailable {
+		if model.Unavailable || model.RiskLevel == RiskUnavailable {
 			ms.unavailable = true
 			ms.risk = MaxRisk(RiskUnavailable, model.RiskLevel)
 		} else {
 			ms.risk = model.RiskLevel
-			ms.action = model.Action
-			if ms.risk == "" {
+			if ms.risk == "" || !ValidRiskLevel(ms.risk) {
 				ms.risk = RiskNone
 			}
-			if ms.action == "" {
-				ms.action = ActionAllow
-			}
-			normalizeSource(&ms)
 		}
 		if model.InputTooLong {
 			ms.inputTooLong = true
@@ -64,11 +63,11 @@ func Aggregate(localHits []LocalRuleHit, model ModelResult, opts PolicyOptions) 
 		sources = append(sources, ms)
 	}
 
-	// 1. Any explicit block wins.
+	// 1. Any risky observation blocks.
 	var blockSrc *source
 	for i := range sources {
 		s := &sources[i]
-		if s.action != ActionBlock || s.unavailable {
+		if s.risk != RiskRisky || s.unavailable {
 			continue
 		}
 		if blockSrc == nil || RiskRank(s.risk) > RiskRank(blockSrc.risk) ||
@@ -78,15 +77,8 @@ func Aggregate(localHits []LocalRuleHit, model ModelResult, opts PolicyOptions) 
 	}
 	if blockSrc != nil {
 		v.Decision = DecisionBlock
-		v.RiskLevel = blockSrc.risk
-		if v.RiskLevel != RiskSuspicious {
-			v.RiskLevel = RiskRisky
-		}
-		if v.RiskLevel == RiskSuspicious {
-			v.ErrorCode = CodeContentSuspicious
-		} else {
-			v.ErrorCode = CodeContentBlocked
-		}
+		v.RiskLevel = RiskRisky
+		v.ErrorCode = CodeContentBlocked
 		applySource(&v, *blockSrc)
 		if blockSrc.kind == "local" {
 			v.Reason = localReason
@@ -129,8 +121,8 @@ func Aggregate(localHits []LocalRuleHit, model ModelResult, opts PolicyOptions) 
 			v.RiskLevel = RiskUnavailable
 		}
 		switch {
-		case localAction != "" && RiskRank(localRisk) > RiskRank(modelSrc.risk):
-			applySource(&v, source{kind: "local", risk: localRisk, action: localAction, hit: localHit})
+		case localRisk != "" && RiskRank(localRisk) > RiskRank(modelSrc.risk):
+			applySource(&v, source{kind: "local", risk: localRisk, hit: localHit})
 		case RiskRank(modelSrc.risk) >= RiskRank(RiskSuspicious):
 			applySource(&v, *modelSrc)
 		default:
@@ -144,31 +136,29 @@ func Aggregate(localHits []LocalRuleHit, model ModelResult, opts PolicyOptions) 
 		return v
 	}
 
-	// 3. Observe: record the highest risk; suspicious_action decides blocking.
-	var observeSrc *source
+	// 3. Suspicious: record the highest risk; the global policy option decides
+	// whether suspicious content is blocked or allowed.
+	var suspiciousSrc *source
 	for i := range sources {
 		s := &sources[i]
-		if s.action != ActionObserve {
+		if s.unavailable || s.risk != RiskSuspicious {
 			continue
 		}
-		if observeSrc == nil || RiskRank(s.risk) > RiskRank(observeSrc.risk) ||
-			(RiskRank(s.risk) == RiskRank(observeSrc.risk) && s.kind == "model") {
-			observeSrc = s
+		if suspiciousSrc == nil || RiskRank(s.risk) > RiskRank(suspiciousSrc.risk) ||
+			(RiskRank(s.risk) == RiskRank(suspiciousSrc.risk) && s.kind == "model") {
+			suspiciousSrc = s
 		}
 	}
-	if observeSrc != nil {
-		v.RiskLevel = observeSrc.risk
-		if v.RiskLevel != RiskSuspicious && v.RiskLevel != RiskRisky {
-			v.RiskLevel = RiskSuspicious
-		}
-		if v.RiskLevel == RiskSuspicious && opts.SuspiciousAction == ActionBlock {
+	if suspiciousSrc != nil {
+		v.RiskLevel = RiskSuspicious
+		if strings.EqualFold(strings.TrimSpace(opts.SuspiciousAction), "block") {
 			v.Decision = DecisionBlock
 			v.ErrorCode = CodeContentSuspicious
 		} else {
 			v.Decision = DecisionAllow
 		}
-		applySource(&v, *observeSrc)
-		if observeSrc.kind == "local" {
+		applySource(&v, *suspiciousSrc)
+		if suspiciousSrc.kind == "local" {
 			v.Reason = joinReasons(localReason, modelReason)
 		} else {
 			v.Reason = joinReasons(modelReason, localReason)
@@ -188,21 +178,6 @@ func Aggregate(localHits []LocalRuleHit, model ModelResult, opts PolicyOptions) 
 		v.Reason = "no risk detected"
 	}
 	return v
-}
-
-func normalizeSource(s *source) {
-	if s.action == ActionBlock && s.risk == RiskNone {
-		s.risk = RiskRisky
-	}
-	if s.action == ActionObserve && s.risk == RiskNone {
-		s.risk = RiskSuspicious
-	}
-	if s.risk == RiskRisky && s.action == ActionAllow {
-		s.action = ActionBlock
-	}
-	if s.risk == RiskSuspicious && s.action == ActionAllow {
-		s.action = ActionObserve
-	}
 }
 
 func applySource(v *Verdict, src source) {
@@ -239,36 +214,28 @@ func applySource(v *Verdict, src source) {
 	v.ReviewSuggested = m.ReviewSuggested
 }
 
-func summarizeLocalHits(hits []LocalRuleHit) (risk RiskLevel, action Action, chosen LocalRuleHit, reason string) {
-	var blockHit, observeHit *LocalRuleHit
+func summarizeLocalHits(hits []LocalRuleHit) (risk RiskLevel, chosen LocalRuleHit, reason string) {
+	var best *LocalRuleHit
+	var bestRisk RiskLevel
 	for i := range hits {
 		h := &hits[i]
-		switch h.Action {
-		case ActionBlock:
-			if blockHit == nil || RiskRank(h.Risk) > RiskRank(blockHit.Risk) {
-				blockHit = h
-			}
-		case ActionObserve:
-			if observeHit == nil || RiskRank(h.Risk) > RiskRank(observeHit.Risk) {
-				observeHit = h
-			}
-		}
-	}
-	if blockHit != nil {
-		r := blockHit.Risk
-		if r != RiskSuspicious {
-			r = RiskRisky
-		}
-		return r, ActionBlock, *blockHit, "local rule blocked: " + blockHit.RuleName
-	}
-	if observeHit != nil {
-		r := observeHit.Risk
+		r := h.Risk
 		if r != RiskRisky {
 			r = RiskSuspicious
 		}
-		return r, ActionObserve, *observeHit, "local rule observed: " + observeHit.RuleName
+		if best == nil || RiskRank(r) > RiskRank(bestRisk) {
+			best = h
+			bestRisk = r
+		}
 	}
-	return "", "", LocalRuleHit{}, ""
+	if best == nil {
+		return "", LocalRuleHit{}, ""
+	}
+	name := best.RuleName
+	if name == "" {
+		name = best.RuleID
+	}
+	return bestRisk, *best, "local rule " + string(bestRisk) + ": " + name
 }
 
 func modelReasonText(m ModelResult) string {
@@ -281,12 +248,12 @@ func modelReasonText(m ModelResult) string {
 	switch {
 	case m.InputTooLong:
 		return "review input too long"
-	case m.Unavailable:
+	case m.Unavailable || m.RiskLevel == RiskUnavailable:
 		return "all review channels unavailable"
-	case m.Action == ActionBlock:
-		return "blocked by " + m.Source
-	case m.Action == ActionObserve:
-		return "observed by " + m.Source
+	case m.RiskLevel == RiskRisky:
+		return "risky by " + m.Source
+	case m.RiskLevel == RiskSuspicious:
+		return "suspicious by " + m.Source
 	case m.Source != "":
 		return "allowed by " + m.Source
 	default:

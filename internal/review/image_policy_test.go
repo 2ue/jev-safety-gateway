@@ -14,7 +14,7 @@ func checkImagePolicyResult(t *testing.T, policy string, res review.ModelResult)
 	t.Helper()
 	switch policy {
 	case "allow":
-		if res.Unavailable || res.ForceError || res.RiskLevel != review.RiskNone || res.Action != review.ActionAllow {
+		if res.Unavailable || res.ForceError || res.RiskLevel != review.RiskNone {
 			t.Errorf("result = %+v, want allow/none", res)
 		}
 	case "error":
@@ -49,14 +49,14 @@ func TestServiceObserveWithImageUnavailable(t *testing.T) {
 				set.FailOpen = tc.failOpen
 				store := newStore(t, set)
 				ts := fakeTypesafe(t, 0.6, 0, nil)
-				addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: ts.URL, Model: "m", BlockThreshold: 0.5, SuspiciousThreshold: 0.8, BlockIfBelow: true, Action: "block"})
+				addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: ts.URL, Model: "m", BlockThreshold: 0.5, SuspiciousThreshold: 0.8, BlockIfBelow: true})
 				bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					w.WriteHeader(http.StatusInternalServerError)
 				}))
 				t.Cleanup(bad.Close)
-				addChannel(t, store, config.ReviewChannel{ID: "o1", Name: "O1", Provider: "openai", Enabled: true, Priority: 20, BaseURL: bad.URL, Model: "omni-moderation-latest", BlockThreshold: 0.8, SuspiciousThreshold: 0.5, Action: "block"})
+				addChannel(t, store, config.ReviewChannel{ID: "o1", Name: "O1", Provider: "openai", Enabled: true, Priority: 20, BaseURL: bad.URL, Model: "omni-moderation-latest", BlockThreshold: 0.8, SuspiciousThreshold: 0.5})
 				res := review.NewService(store).Review(context.Background(), review.ReviewRequest{Text: "hello", Images: []review.ImageRef{img}, ImageMode: mode})
-				v := review.Aggregate(nil, res, review.PolicyOptions{FailOpen: tc.failOpen, ImageFailPolicy: tc.policy, SuspiciousAction: review.ActionAllow})
+				v := review.Aggregate(nil, res, review.PolicyOptions{FailOpen: tc.failOpen, ImageFailPolicy: tc.policy, SuspiciousAction: "allow"})
 				if v.Decision != tc.wantDecision || v.RiskLevel != tc.wantRisk || v.ErrorCode != tc.wantErr {
 					t.Errorf("verdict = %+v, want decision=%s risk=%s err=%s", v, tc.wantDecision, tc.wantRisk, tc.wantErr)
 				}
@@ -75,7 +75,7 @@ func TestServiceImageFailPolicyAllowEdgeCases(t *testing.T) {
 				set.ImageFailPolicy = policy
 				store := newStore(t, set)
 				srv := fakeTypesafe(t, 0.9, 0, nil)
-				addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block"})
+				addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true})
 				res := review.NewService(store).Review(context.Background(), review.ReviewRequest{Images: []review.ImageRef{img}, ImageMode: review.ImageMixed})
 				checkImagePolicyResult(t, policy, res)
 				if res.Image.SkippedReason != "no_image_channel" {
@@ -95,7 +95,7 @@ func TestServiceImageFailPolicyAllowEdgeCases(t *testing.T) {
 					w.WriteHeader(http.StatusInternalServerError)
 				}))
 				t.Cleanup(bad.Close)
-				addChannel(t, store, config.ReviewChannel{ID: "o1", Name: "O1", Provider: "openai", Enabled: true, Priority: 10, BaseURL: bad.URL, Model: "omni-moderation-latest", BlockThreshold: 0.65, SuspiciousThreshold: 0.5, Action: "block"})
+				addChannel(t, store, config.ReviewChannel{ID: "o1", Name: "O1", Provider: "openai", Enabled: true, Priority: 10, BaseURL: bad.URL, Model: "omni-moderation-latest", BlockThreshold: 0.65, SuspiciousThreshold: 0.5})
 				res := review.NewService(store).Review(context.Background(), review.ReviewRequest{Images: []review.ImageRef{img}, ImageMode: review.ImageMixed})
 				checkImagePolicyResult(t, policy, res)
 				if res.Image.SkippedReason != "image_review_failed" {
@@ -112,7 +112,7 @@ func TestServiceImageFailPolicyAllowEdgeCases(t *testing.T) {
 				set.ImageFailPolicy = policy
 				store := newStore(t, set)
 				srv := fakeTypesafe(t, 0.9, 0, nil)
-				addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block"})
+				addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true})
 				res := review.NewService(store).Review(context.Background(), review.ReviewRequest{Images: []review.ImageRef{img}, ImageMode: review.ImageSeparate})
 				checkImagePolicyResult(t, policy, res)
 				if res.Image.SkippedReason != "no_image_channel" {
@@ -132,7 +132,7 @@ func TestServiceImageFailPolicyAllowEdgeCases(t *testing.T) {
 					w.WriteHeader(http.StatusInternalServerError)
 				}))
 				t.Cleanup(bad.Close)
-				addChannel(t, store, config.ReviewChannel{ID: "o1", Name: "O1", Provider: "openai", Enabled: true, Priority: 10, BaseURL: bad.URL, Model: "omni-moderation-latest", BlockThreshold: 0.65, SuspiciousThreshold: 0.5, Action: "block"})
+				addChannel(t, store, config.ReviewChannel{ID: "o1", Name: "O1", Provider: "openai", Enabled: true, Priority: 10, BaseURL: bad.URL, Model: "omni-moderation-latest", BlockThreshold: 0.65, SuspiciousThreshold: 0.5})
 				res := review.NewService(store).Review(context.Background(), review.ReviewRequest{Images: []review.ImageRef{img}, ImageMode: review.ImageSeparate})
 				checkImagePolicyResult(t, policy, res)
 				if res.Image.SkippedReason != "image_review_failed" {
@@ -147,9 +147,9 @@ func TestServiceImageFailPolicyAllowEdgeCases(t *testing.T) {
 		set.ImageFailPolicy = "allow"
 		store := newStore(t, set)
 		srv := fakeTypesafe(t, 0.9, 0, nil)
-		addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block"})
+		addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true})
 		res := review.NewService(store).Review(context.Background(), review.ReviewRequest{Text: "hello", Images: []review.ImageRef{img}, ImageMode: review.ImageSeparate})
-		if res.Unavailable || res.RiskLevel != review.RiskNone || res.Action != review.ActionAllow {
+		if res.Unavailable || res.RiskLevel != review.RiskNone {
 			t.Errorf("result = %+v, want text allow/none", res)
 		}
 	})
@@ -161,7 +161,7 @@ func TestServiceImageFailPolicyAllowEdgeCases(t *testing.T) {
 				set.ImageFailPolicy = policy
 				store := newStore(t, set)
 				srv := fakeTypesafe(t, 0.9, 0, nil)
-				addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block", MaxInputChars: 5, InputOverflowPolicy: "reject"})
+				addChannel(t, store, config.ReviewChannel{ID: "c1", Name: "C1", Provider: "typesafe", Enabled: true, Priority: 10, BaseURL: srv.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, MaxInputChars: 5, InputOverflowPolicy: "reject"})
 				res := review.NewService(store).Review(context.Background(), review.ReviewRequest{Text: "1234567890", Images: []review.ImageRef{img}, ImageMode: review.ImageMixed})
 				if !res.InputTooLong || res.ErrorCode != review.CodeInputTooLong {
 					t.Errorf("result = %+v, want input_too_long", res)

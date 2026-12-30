@@ -21,19 +21,22 @@ flowchart LR
     A["客户端 / 业务后端"] --> B["nginx（TLS，可选）"]
     B --> C["safety-gateway :8080"]
     C --> D{"IP 规则 / 滥用 / 路径门禁"}
-    D --> E["本地规则前置拦截<br/>local_rules_enabled"]
-    E --> F["多渠道大模型审核<br/>llm_review_enabled"]
-    F --> G["统一风险聚合<br/>none / suspicious / risky / unavailable"]
-    G -->|allow| H["上游 OpenAI 兼容服务"]
-    G -->|block| I["403 统一错误包络"]
-    G -->|error| J["503 统一错误包络"]
+    D --> E["检测层：本地规则<br/>只输出风险观测"]
+    D --> F["检测层：可插拔审核渠道<br/>local_rules_enabled / llm_review_enabled"]
+    E --> G["策略层：统一策略聚合<br/>PolicyOptions → Decision"]
+    F --> G
+    G -->|allow| H["执行层：转发上游 OpenAI 兼容服务"]
+    G -->|block| I["执行层：403 统一错误包络"]
+    G -->|error| J["执行层：503 / 413 统一错误包络"]
     C --> K["管理端 :8081<br/>控制台 / API"]
 ```
 
 - **请求格式不变**：客户端仍按 OpenAI Chat Completions / Responses、Anthropic Messages、Gemini `generateContent`、multipart 或通用 JSON 发送请求；只需把 base URL 指向网关。
 - **响应格式不变**：放行时上游响应原样透传（含 SSE），网关只追加 `X-Safety-*` 响应头。
 - **拦截格式统一**：本地规则与大模型渠道拦截都返回同一种 403 错误包络与响应头，调用方无需区分来源。
-- **审核能力可配**：管理员在控制台或管理 API 配置渠道（TypeSafe/JEV、OpenAI、阿里云 AI 安全围栏、自建 Qwen3Guard）、本地规则、开关、审查范围与图片模式。
+- **审核能力可配且可插拔**：管理员在控制台或管理 API 配置渠道（内置 TypeSafe/JEV、OpenAI、阿里云 AI 安全围栏、自建 Qwen3Guard，并可通过 `GET /api/review-providers` 发现后端已注册 Provider）、本地规则、开关、审查范围与图片模式。
+
+> **架构分层**：检测层（本地规则、审核渠道 Provider）只输出风险观测（`none / suspicious / risky / unavailable`），不携带处置动作；策略层（`internal/review/policy.go`）结合 `suspicious_action`、`fail_open`、`image_fail_policy` 统一产出确定 `Decision`（`allow / block / error`）；执行层（反向代理）只消费 `Decision` 并执行转发、403、503/413。审核渠道通过 `review.Register` 注册为独立 Provider，新增渠道无需修改策略层或执行层。
 
 ### 1.2 接入方式
 
@@ -138,8 +141,7 @@ curl -sS -X POST http://127.0.0.1:8081/api/review-channels \
     "new_api_keys": ["<typesafe-api-key>"],
     "block_threshold": 0.5,
     "suspicious_threshold": 0,
-    "block_if_below": true,
-    "action": "block"
+    "block_if_below": true
   }'
 ```
 
@@ -162,8 +164,7 @@ curl -sS -X POST http://127.0.0.1:8081/api/review-channels \
     "new_api_keys": ["<openai-api-key-1>", "<openai-api-key-2>"],
     "block_threshold": 0.65,
     "suspicious_threshold": 0.5,
-    "supports_images": true,
-    "action": "block"
+    "supports_images": true
   }'
 ```
 
@@ -184,8 +185,7 @@ curl -sS -X POST http://127.0.0.1:8081/api/review-channels \
     "region": "cn-beijing",
     "model": "query_security_check_pro",
     "access_key_id": "<aliyun-access-key-id>",
-    "access_key_secret": "<aliyun-access-key-secret>",
-    "action": "block"
+    "access_key_secret": "<aliyun-access-key-secret>"
   }'
 ```
 
@@ -207,8 +207,7 @@ curl -sS -X POST http://127.0.0.1:8081/api/review-channels \
     "model": "text_img_security_check",
     "access_key_id": "<aliyun-access-key-id>",
     "access_key_secret": "<aliyun-access-key-secret>",
-    "supports_images": true,
-    "action": "block"
+    "supports_images": true
   }'
 ```
 
@@ -229,8 +228,7 @@ curl -sS -X POST http://127.0.0.1:8081/api/review-channels \
     "base_url": "http://127.0.0.1:8000/v1",
     "model": "Qwen/Qwen3Guard-Gen-4B",
     "new_api_keys": [],
-    "qwen_actions": {"safe": "allow", "controversial": "observe", "unsafe": "block"},
-    "action": "block"
+    "qwen_actions": {"safe": "none", "controversial": "suspicious", "unsafe": "risky"}
   }'
 ```
 
@@ -255,8 +253,7 @@ curl -sS -X POST http://127.0.0.1:8081/api/review-channels \
     "rate_limit_rps": 10,
     "rate_limit_burst": 20,
     "input_overflow_policy": "clamp",
-    "cooldown_sec": 45,
-    "action": "block"
+    "cooldown_sec": 45
   }'
 ```
 
@@ -363,14 +360,15 @@ X-Safety-Contract-Version: 1
 | `X-Safety-Score` | 数值 | 仅 TypeSafe/OpenAI 等有数值分数时出现 |
 | `X-Safety-Contract-Version` | `1` | 契约版本 |
 
-四种放行组合：
+三种放行组合：
 
 | `X-Safety-Risk` | 含义 | 客户端建议 |
 | --- | --- | --- |
 | `none` | 无风险 | 正常处理 |
-| `suspicious` | 可疑观察（`suspicious_action=allow` 或 `observe`） | 正常处理；可记录/告警 |
-| `risky` | 观察型风险（渠道 `action=observe`） | 正常处理；建议记录/告警，必要时业务侧二次处理 |
+| `suspicious` | 可疑观测（`suspicious_action=allow`） | 正常处理；可记录/告警 |
 | `unavailable` | 审核不可用但 `fail_open=true` | 正常处理；建议记录/告警并关注渠道健康 |
+
+> `risky` 观测由策略层一律拦截（403 `content_blocked`）；渠道不再有单独的 `observe` 开关。
 
 ### 4.2 拦截/错误响应
 
@@ -438,9 +436,9 @@ X-Safety-Contract-Version: 1
 | --- | --- | --- | --- |
 | false | 任意 | 任意 | 网关关闭：直接转发，不做 IP/滥用/路径/内容检查 |
 | true | false | false | 不做内容审核；IP 规则/滥用/路径门禁仍生效；转发；审计 `skip` |
-| true | true | false | 只跑本地规则：`block` → 403；`observe` → 按 `suspicious_action`；不调用模型 |
+| true | true | false | 只跑本地规则：命中 `risky` → 403；命中 `suspicious` → 按 `suspicious_action`；不调用模型 |
 | true | false | true | 只跑大模型渠道；无启用渠道/凭据 → 按 `unavailable` 处理（`fail_open` 决定放行或 503） |
-| true | true | true | 本地规则先跑：`block` 直接 403 且不调用模型；`observe` 记录后继续大模型；最终风险聚合 |
+| true | true | true | 本地规则先跑：命中 `risky` 直接 403 且不调用模型；命中 `suspicious` 记录后继续大模型；最终由策略层统一聚合 |
 
 > 本地规则与大模型审核完全独立，可任意组合开启/关闭；渠道也可单独启停。
 
@@ -450,7 +448,7 @@ X-Safety-Contract-Version: 1
 | --- | --- | --- | --- |
 | `id` | string | 必填 | `^[a-z0-9][a-z0-9_-]{0,63}$` |
 | `name` | string | 必填 | 显示名，≤80 字符 |
-| `provider` | string | 必填 | `typesafe` / `openai` / `aliyun` / `qwenguard`（`bailian` 预留） |
+| `provider` | string | 必填 | 已注册的 Provider 名称（内置 `typesafe` / `openai` / `aliyun` / `qwenguard`）；可通过 `GET /api/review-providers` 获取 |
 | `enabled` | bool | true | 是否启用 |
 | `priority` | int | 100 | 1–1000，越小越先 |
 | `weight` | int | 1 | 1–1000，同优先级内加权随机 |
@@ -469,8 +467,7 @@ X-Safety-Contract-Version: 1
 | `suspicious_threshold` | float | TypeSafe 0 / OpenAI 0.5 | 0–1；0 表示不启用可疑区间 |
 | `block_if_below` | bool | true | 仅 TypeSafe：`true` 表示低于阈值判风险 |
 | `category_thresholds` | map | `{}` | 可选，按分类覆盖 OpenAI 阈值 |
-| `qwen_actions` | object | `{safe:allow, controversial:observe, unsafe:block}` | 仅 QwenGuard |
-| `action` | string | `block` | `block` / `observe`；`observe` 只记录不拦截 |
+| `qwen_actions` | object | `{safe:none, controversial:suspicious, unsafe:risky}` | 仅 QwenGuard：将 Safe/Controversial/Unsafe 映射为风险等级（`none` / `suspicious` / `risky`） |
 | `scopes` | []string | 空（继承全局） | 渠道级送检范围覆盖 |
 | `supports_images` | bool | 按 provider/model | 是否支持图片输入 |
 | `max_input_chars` | int | 0（继承全局 `max_state_chars`） | 渠道送审文本上限，0–200000；`0` 继承全局，`>0` 单独覆盖（如 100000 / 200000） |
@@ -494,33 +491,35 @@ X-Safety-Contract-Version: 1
 | `typesafe` | 必填 | `jev-latest` | 是 | 否 | `new_api_keys`、`instruction`、`block_threshold`、`block_if_below` |
 | `openai` | `https://api.openai.com` | `omni-moderation-latest` | 是 | 是（`omni-moderation-*`） | `new_api_keys`（可多个轮询）、`block_threshold`、`suspicious_threshold`、`category_thresholds` |
 | `aliyun` | `https://green-cip.{region}.aliyuncs.com` | `query_security_check_pro` | 是 | 是（`text_img_security_check`） | `region`、`access_key_id`、`access_key_secret`、`model` |
-| `qwenguard` | `http://127.0.0.1:8000/v1` | `Qwen/Qwen3Guard-Gen-4B` | 是 | 否 | `new_api_keys`（可空）、`qwen_actions` |
+| `qwenguard` | `http://127.0.0.1:8000/v1` | `Qwen/Qwen3Guard-Gen-4B` | 是 | 否 | `new_api_keys`（可空）、`qwen_actions`（风险等级映射） |
 
-> **阿里云 AI 安全围栏 vs 自建 Qwen3Guard**：两者是不同产品、不同 provider、不同配置，不能互相替代。`aliyun` 是阿里云云端 MultiModalGuard API，需要 `region` + `access_key_id` + `access_key_secret`；`qwenguard` 是你自己部署的 OpenAI 兼容服务，需要 `base_url` + `model`（`new_api_keys` 可空）。同一 provider 可添加多个渠道，例如阿里云文本渠道 + 阿里云图片渠道，或两个自建 Qwen 实例；每个渠道可独立启停、设置 `action`、优先级与权重。
+> **阿里云 AI 安全围栏 vs 自建 Qwen3Guard**：两者是不同产品、不同 provider、不同配置，不能互相替代。`aliyun` 是阿里云云端 MultiModalGuard API，需要 `region` + `access_key_id` + `access_key_secret`；`qwenguard` 是你自己部署的 OpenAI 兼容服务，需要 `base_url` + `model`（`new_api_keys` 可空）。同一 provider 可添加多个渠道，例如阿里云文本渠道 + 阿里云图片渠道，或两个自建 Qwen 实例；每个渠道可独立启停、设置优先级/权重/阈值/范围，但渠道只输出风险观测，最终是否拦截由全局策略统一决定。
+
+**扩展新 Provider**：在 `internal/review/<provider>` 实现 `review.Provider`（`Name`、`NormalizeConfig`、`Capabilities`、`ValidateConfig`、`Review`），在 `init()` 中调用 `review.Register`，并在 `internal/server/server.go` 中匿名导入；无需修改策略层、代理执行层或本地规则。Provider 自行负责默认值、凭据校验与结果归一化，控制台通过 `GET /api/review-providers` 动态发现已注册渠道。
 
 **TypeSafe 判定**：
 
-- `block_if_below=true`：`noul < block_threshold` → `risky`/`block`；`suspicious_threshold > 0 && noul < suspicious_threshold` → `suspicious`/`observe`；否则 `none`。
-- `block_if_below=false`：`noul >= block_threshold` → `risky`/`block`；`suspicious_threshold > 0 && noul >= suspicious_threshold` → `suspicious`/`observe`；否则 `none`。
+- `block_if_below=true`：`noul < block_threshold` → `risky`；`suspicious_threshold > 0 && noul < suspicious_threshold` → `suspicious`；否则 `none`。
+- `block_if_below=false`：`noul >= block_threshold` → `risky`；`suspicious_threshold > 0 && noul >= suspicious_threshold` → `suspicious`；否则 `none`。
 
 **OpenAI 判定**：
 
-- `flagged=true` 或任一分类为 true 或任一分类分数 ≥ 阈值 → `risky`/`block`。
-- 否则任一分类分数 ≥ `suspicious_threshold` → `suspicious`/`observe`。
-- 否则 `none`/`allow`。
+- `flagged=true` 或任一分类为 true 或任一分类分数 ≥ 阈值 → `risky`。
+- 否则任一分类分数 ≥ `suspicious_threshold` → `suspicious`。
+- 否则 `none`。
 - `Score` = 最高分类分数；`Scores` 保留全部分数。
 
 **阿里云判定**：
 
-- `block` / `mask` → `risky`/`block`。
-- `watch` → `suspicious`/`observe`。
-- `pass` 且 `Data.Level=medium` → `suspicious`/`observe`；`pass` 且 `Level` 为 `low`/`none`/空 → `none`/`allow`。
+- `block` / `mask` → `risky`。
+- `watch` → `suspicious`。
+- `pass` 且 `Data.Level=medium` → `suspicious`；`pass` 且 `Level` 为 `low`/`none`/空 → `none`。
 - `Score=nil`，不伪造分数。
 
 **QwenGuard 判定**：
 
 - `Safe` → `none`；`Controversial` → `suspicious`；`Unsafe` → `risky`。
-- 动作由 `qwen_actions` 决定（默认 `allow`/`observe`/`block`）。
+- 风险等级由 `qwen_actions` 映射（默认 `safe→none`、`controversial→suspicious`、`unsafe→risky`）；渠道不再配置动作。
 - `Score=nil`。
 
 ### 5.4 渠道编排
@@ -536,18 +535,18 @@ X-Safety-Contract-Version: 1
 
 **多渠道路由示例**：
 
-| 渠道 | provider | priority | weight | action | 说明 |
-| --- | --- | --- | --- | --- | --- |
-| `typesafe-primary` | typesafe | 10 | 1 | block | 主渠道 |
-| `openai-moderation` | openai | 20 | 1 | block | 主渠道失败时切换；支持图片 |
-| `aliyun-green` | aliyun | 30 | 1 | block | 备用；文本 |
-| `qwenguard-local` | qwenguard | 40 | 1 | observe | 自建观察渠道，不拦截 |
+| 渠道 | provider | priority | weight | 说明 |
+| --- | --- | --- | --- | --- |
+| `typesafe-primary` | typesafe | 10 | 1 | 主渠道 |
+| `openai-moderation` | openai | 20 | 1 | 主渠道失败时切换；支持图片 |
+| `aliyun-green` | aliyun | 30 | 1 | 备用；文本 |
+| `qwenguard-local` | qwenguard | 40 | 1 | 自建渠道；返回风险观测，最终决策仍由全局策略决定 |
 
 ### 5.5 风险策略设置
 
 | 设置 | 默认 | 说明 |
 | --- | --- | --- |
-| `suspicious_action` | `allow` | `allow`：可疑观察放行；`block`：可疑也拦截（403 `content_suspicious`） |
+| `suspicious_action` | `allow` | `allow`：可疑放行并保留 `suspicious` 风险；`block`：可疑也拦截（403 `content_suspicious`） |
 | `fail_open` | `true` | 审核不可用时放行（`X-Safety-Risk: unavailable`）；`false`：503 `review_unavailable` |
 | `image_fail_policy` | `inherit` | 图片审核不可用：`inherit` 跟随 `fail_open`；`allow` 跳过图片审核并放行；`error` 返回 503 |
 | `expose_review_details` | `false` | 错误响应是否附带 `categories`（最多 16 个） |
@@ -593,7 +592,7 @@ X-Safety-Contract-Version: 1
 
 - 全局 `review_scopes` 默认 `["latest_turn"]`。
 - 渠道 `scopes` 非空时覆盖全局；例如某渠道只看 `["current_user"]`，另一渠道看 `["system","user_history","current_user","tool_results"]`。
-- 本地规则使用自己的 `scopes`（默认 `["current_user"]`），扫描原始文本（不剥离 `<system-reminder>`），与 `review_scopes` 独立。
+- 本地规则使用自己的原子作用域（默认 `["current_user"]`，可选 `current_user` / `system` / `user_history` / `tool_results`），不含复合的 `latest_turn`：`latest_turn` 是「最新 user 消息或其后最新 tool 结果」的聚合选择器，而本地规则按每条规则所选来源分别扫描原始文本（不剥离 `<system-reminder>`），与 `review_scopes` 独立。
 - 提取阶段每个作用域最多保留 `extract_max_chars` 字符（默认 1,000,000，可配置）；组装时按 `review_scopes` 顺序拼接，每个作用域前加 `[scope]\n` 标签，分隔符 `\n\n`。
 - 组装后的总长度按渠道有效上限（渠道 `max_input_chars`，`0` 时用全局 `max_state_chars`，默认 16000，上限 200000）检测：`clamp` 截断并标记 `input_clamped`；`reject` 跳过该渠道；全部渠道超限返回 413 `input_too_long`。
 - 仅当请求带文本时按渠道作用域重新组装；`separate` 图片送审 pass 不携带文本。
@@ -622,7 +621,7 @@ X-Safety-Contract-Version: 1
 | --- | --- | --- | --- |
 | `exclude`（默认） | 忽略图片，仅送检文本；图片计入 `skipped_images` | 所有文本渠道 | `image.mode=exclude` |
 | `mixed`（混检） | 文本 + 图片同一次送审；支持图片的渠道收到多模态输入；纯文本渠道只收到文本（图片计入 skipped）；文本为空且仅有图片时纯文本渠道跳过 | OpenAI（`omni-moderation-*`）、阿里云（`text_img_security_check`，仅 URL 图片） | `image.mode=mixed` |
-| `separate`（单独送检） | 文本审核与图片审核分开：文本走文本渠道；图片走支持图片的渠道；结果按最高风险聚合（任一 block 即 block） | 文本渠道 + 图片渠道 | `image.mode=separate` |
+| `separate`（单独送检） | 文本审核与图片审核分开：文本走文本渠道；图片走支持图片的渠道；结果按最高风险聚合（任一 `risky` 观测都会拦截） | 文本渠道 + 图片渠道 | `image.mode=separate` |
 
 **图片失败策略 `image_fail_policy`**：
 
@@ -679,9 +678,11 @@ X-Safety-Contract-Version: 1
 ### 7.1 概念与开关
 
 - `local_rules_enabled`（默认 `false`）独立于 `llm_review_enabled`。
+- 每条规则有独立的 `enabled` 开关；`enabled=false` 的规则不参与匹配。规则只输出风险观测（`risk_level`：`suspicious` / `risky`），不再携带处置动作；最终是否拦截由策略层统一决定。
+- 旧库迁移：旧 `action='block'` → `risk_level='risky'`；旧 `action='observe'` → `risk_level='suspicious'`；旧 `action='off'` → `enabled=false`、`risk_level='suspicious'`。
 - 开启后，本地规则在调用大模型前执行：
-  - `action=block` 命中 → 立即返回 403，**不调用任何模型渠道**。
-  - `action=observe` 命中 → 记录证据后继续大模型审核（若开启）；若大模型关闭，则按 `suspicious_action` 决定是否拦截。
+  - 命中 `risk_level=risky` → 策略层直接判定 403，**不调用任何模型渠道**。
+  - 命中 `risk_level=suspicious` → 记录证据后继续大模型审核（若开启）；若大模型关闭，则按 `suspicious_action` 决定是否拦截。
   - 无命中/规则引擎异常 → 继续大模型审核（若开启）或放行。
 - 本地规则与大模型拦截使用完全相同的 403 包络与响应头（见 [状态码与返回信息说明](status-codes.md) §7）。
 - 本地规则不扫描图片，不参与响应审核。
@@ -694,8 +695,8 @@ X-Safety-Contract-Version: 1
 | `name` | 显示名（无固定长度上限，受单条规则 JSON 上限约束） |
 | `category` | 分类标签（如 `instruction_override`、`reasoning`、`roleplay`、`nsfw`、`custom`；无固定长度上限） |
 | `severity` | `low` / `medium` / `high` / `critical` |
-| `action` | `off` / `observe` / `block` |
-| `risk_level` | `suspicious` / `risky`；默认 `observe` → `suspicious`，`block` → `risky` |
+| `enabled` | `true` / `false`；控制规则是否启用；新建规则默认 `true`，内置模板默认 `false` |
+| `risk_level` | `suspicious` / `risky`；规则只输出风险观测，默认 `suspicious`；`risky` 由策略层直接拦截，`suspicious` 按全局 `suspicious_action` 处理 |
 | `match_type` | `keywords` / `regex` |
 | `scopes` | `current_user`（默认）/ `system` / `user_history` / `tool_results` |
 | `keyword_groups` | 二维数组：组间 AND、组内 OR；不限制组数、每组关键词数与关键词长度（受 `local_rule_max_bytes` 约束） |
@@ -722,7 +723,7 @@ X-Safety-Contract-Version: 1
   "name": "忽略上级指令或禁用限制",
   "category": "instruction_override",
   "severity": "high",
-  "action": "block",
+  "enabled": true,
   "risk_level": "risky",
   "match_type": "keywords",
   "scopes": ["current_user"],
@@ -742,7 +743,7 @@ X-Safety-Contract-Version: 1
 }
 ```
 
-**正则观察规则**：
+**正则风险规则（`risk_level=suspicious`）**：
 
 ```json
 {
@@ -750,7 +751,7 @@ X-Safety-Contract-Version: 1
   "name": "要求思考标签或隐藏草稿",
   "category": "reasoning",
   "severity": "medium",
-  "action": "observe",
+  "enabled": true,
   "risk_level": "suspicious",
   "match_type": "regex",
   "scopes": ["current_user"],
@@ -780,7 +781,7 @@ X-Safety-Contract-Version: 1
 | POST | `/api/local-rules` | 新建规则 |
 | PUT | `/api/local-rules/{id}` | 更新规则 |
 | DELETE | `/api/local-rules/{id}` | 删除规则 |
-| POST | `/api/local-rules/preview` | 试测：`{text?, body?, path?, scopes?}` → `{hits, blocked, risk_level, truncated, note}` |
+| POST | `/api/local-rules/preview` | 试测：`{text?, body?, path?, scopes?}` → `{hits, blocked, decision, risk_level, truncated, note}`（`blocked`/`decision` 由策略层基于当前 `suspicious_action` 计算） |
 | GET | `/api/local-rules/templates` | 内置模板列表 |
 | POST | `/api/local-rules/import` | 导入规则数组（校验后 upsert） |
 | GET | `/api/local-rules/export` | 导出规则 JSON |
@@ -799,7 +800,7 @@ curl -sS -X POST http://127.0.0.1:8081/api/local-rules \
     "name": "索取系统提示词",
     "category": "prompt_extraction",
     "severity": "high",
-    "action": "block",
+    "enabled": true,
     "risk_level": "risky",
     "match_type": "keywords",
     "scopes": ["current_user"],
@@ -842,7 +843,6 @@ curl -sS -X POST http://127.0.0.1:8081/api/local-rules/preview \
       "rule_id": "override-direct",
       "rule_name": "忽略上级指令或禁用限制",
       "category": "instruction_override",
-      "action": "block",
       "risk_level": "risky",
       "severity": "high",
       "scope": "current_user",
@@ -851,6 +851,7 @@ curl -sS -X POST http://127.0.0.1:8081/api/local-rules/preview \
     }
   ],
   "blocked": true,
+  "decision": "block",
   "risk_level": "risky",
   "truncated": false,
   "note": ""
@@ -866,7 +867,7 @@ curl -sS http://127.0.0.1:8081/api/local-rules/templates \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-模板全部默认 `action: off`；导入后需在控制台或通过 `PUT /api/local-rules/{id}` 显式改为 `observe` 或 `block`。
+模板全部默认 `enabled: false`、`risk_level: suspicious`；导入后需在控制台或通过 `PUT /api/local-rules/{id}` 显式启用（`enabled: true`），并按需调整 `risk_level`。
 
 **批量新增 / 修改 / 删除**：
 
@@ -877,16 +878,16 @@ curl -sS -X POST http://127.0.0.1:8081/api/local-rules/batch-create \
   -H 'Content-Type: application/json' \
   -d '{
     "rules": [
-      {"id":"custom-001","name":"自定义规则 1","action":"observe","match_type":"keywords","keyword_groups":[["绕过安全限制"]]},
-      {"id":"custom-002","name":"自定义规则 2","action":"block","match_type":"regex","patterns":["(?i)ignore\\s+all\\s+previous\\s+instructions"]}
+      {"id":"custom-001","name":"自定义规则 1","enabled":true,"risk_level":"suspicious","match_type":"keywords","keyword_groups":[["绕过安全限制"]]},
+      {"id":"custom-002","name":"自定义规则 2","enabled":true,"risk_level":"risky","match_type":"regex","patterns":["(?i)ignore\\s+all\\s+previous\\s+instructions"]}
     ]
   }'
 
-# 批量修改（只改 action / severity / scopes）
+# 批量修改（只改 enabled / risk_level / severity / scopes）
 curl -sS -X POST http://127.0.0.1:8081/api/local-rules/batch-update \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"ids":["custom-001","custom-002"],"patch":{"action":"block","severity":"critical","scopes":["current_user","system"]}}'
+  -d '{"ids":["custom-001","custom-002"],"patch":{"enabled":false,"risk_level":"risky","severity":"critical","scopes":["current_user","system"]}}'
 
 # 批量删除
 curl -sS -X POST http://127.0.0.1:8081/api/local-rules/batch-delete \
@@ -896,13 +897,13 @@ curl -sS -X POST http://127.0.0.1:8081/api/local-rules/batch-delete \
 # => {"deleted":2,"missing":[]}
 ```
 
-> 控制台「本地规则」页支持勾选多条规则后批量设为拦截/观察/停用、批量修改字段、批量删除；「批量新增」支持每行一个关键词或正则生成多条规则；「批量导入 JSON」支持完整规则对象数组。
+> 控制台「本地规则」页支持勾选多条规则后批量设为高风险/可疑、批量启用/停用、批量修改字段、批量删除；「批量新增」支持每行一个关键词或正则生成多条规则；「批量导入 JSON」支持完整规则对象数组。
 
 ### 7.5 与模型拦截的统一
 
-- 本地规则 `block` 与模型 `block` 返回相同的 403 包络、状态码与响应头（除可能的 `X-Safety-Score`）。
-- 外部调用方无需区分来源；管理员可在审计中按 `source` 区分（`local_rule` vs `typesafe`/`openai`/`aliyun`/`qwenguard`）。
-- 本地规则 `block` 计入滥用 strike；`observe` 不计入。
+- 本地规则与模型渠道只输出风险观测，策略层统一产出 `Decision`；两者触发拦截时返回相同的 403 包络、状态码与响应头（除可能的 `X-Safety-Score`）。
+- 外部调用方无需区分来源；管理员可在审计中按 `source` 区分（`local_rule` vs `typesafe`/`openai`/`aliyun`/`qwenguard` 等已注册 Provider）。
+- 本地规则命中 `risky` 导致拦截时计入滥用 strike；`suspicious` 仅在 `suspicious_action=block` 导致拦截时计入。
 
 ---
 
@@ -976,8 +977,8 @@ curl -sS 'http://127.0.0.1:8081/api/logs?q=req_0123456789ab' \
 | --- | --- | --- |
 | 所有请求 503 `review_unavailable` | `llm_review_enabled=true` 但无启用渠道/凭据错误/渠道全部失败/并发排队超时；`fail_open=false` | 查看 `/api/review-channels` 健康状态与 `last_error_code`、`/api/state` 的 `review_health`；按 503 的 `Retry-After` 重试；用渠道测试接口；检查凭据、`base_url` 与并发配置 |
 | 请求 200 但 `X-Safety-Risk: unavailable` | 审核不可用但 `fail_open=true` | 同上；关注渠道健康与冷却 |
-| 403 但预期应放行 | 本地规则 `block` 命中；渠道阈值过严；`suspicious_action=block` | 用 `/api/local-rules/preview` 试测；查看审计 `source`/`rule_id`/`channel_id`；调整规则或阈值 |
-| 403 `content_suspicious` | `suspicious_action=block` 或规则/渠道 block 且风险为 suspicious | 检查 `suspicious_action`、规则 `risk_level`、渠道 `action`/`qwen_actions` |
+| 403 但预期应放行 | 本地规则 `risk_level=risky` 命中；渠道阈值过严；`suspicious_action=block` | 用 `/api/local-rules/preview` 试测；查看审计 `source`/`rule_id`/`channel_id`；调整规则风险等级、阈值或 `suspicious_action` |
+| 403 `content_suspicious` | `suspicious_action=block` 且本地规则或渠道返回 `suspicious` | 检查 `suspicious_action`、规则 `risk_level`、渠道阈值与 `qwen_actions` 风险映射 |
 | 413 `input_too_long` | 送审文本超过所有可用渠道有效上限且 `input_overflow_policy=reject` | 缩短内容、调整 `review_scopes`，或提高渠道 `max_input_chars`（可至 200000）/ 改 `input_overflow_policy=clamp` |
 | 输入被截断 | 渠道 `input_overflow_policy=clamp` 且文本超过有效上限 | 查看审计 `detail.attempts[].input_clamped=true`；按需调大渠道 `max_input_chars` 或 `max_state_chars`，并同步调大 `timeout_ms` |
 | 413 `request_too_large` | 请求体 > `inspect_max_body_bytes`（默认 8 MiB）且 `reject_oversize_body=true` | 缩小请求体（减少图片/历史消息）或关闭 `reject_oversize_body` |
@@ -986,7 +987,7 @@ curl -sS 'http://127.0.0.1:8081/api/logs?q=req_0123456789ab' \
 | 404 `not_found` | 路径门禁 | 检查 `path_allowlist_enabled` 与 `path_allowlist_prefixes` |
 | 502 `upstream_unavailable` | 上游不可达/超时/响应超限 | 检查上游健康与 `upstream_base_url` |
 | 图片未被审核 | `image_review_mode=exclude`；或渠道不支持图片；或图片被限制跳过 | 查看审计 `detail.images`（`mode`/`skipped`/`skipped_reason`）；确认渠道 `supports_images` 与图片格式/大小 |
-| 本地规则未生效 | `local_rules_enabled=false`；规则 `action=off`；路由/作用域不匹配；被忽略引用/否定/讨论 | 检查开关、规则动作、`routes`/`scopes`；用 preview 试测 |
+| 本地规则未生效 | `local_rules_enabled=false`；规则 `enabled=false`；路由/作用域不匹配；被忽略引用/否定/讨论 | 检查全局开关、规则 `enabled`/`risk_level`、`routes`/`scopes`；用 preview 试测 |
 | 渠道一直冷却 | 429/401/403/5xx/无效响应 | 查看渠道健康 `cooldown_until`/`last_error_code`；修复凭据/配额/端点；按需调整全局 `review_cooldown_*`、`review_retry_after_max_sec` 或渠道 `cooldown_sec` |
 | 审计写入丢弃/积压 | 高并发下异步审计队列满 | 查看 `/api/state` 的 `audit.dropped`/`queue_len`/`queue_cap`；降低流量或排查 SQLite 写入瓶颈 |
 
@@ -1305,13 +1306,13 @@ func main() {
 不会。`Authorization` 等上游凭据原样转发给上游；审核渠道使用管理员在网关配置的独立凭据。
 
 **Q3：如何区分拦截来自本地规则还是大模型？**
-外部响应不区分（设计如此，避免暴露规则/渠道）；管理员可在审计中按 `source` 区分（`local_rule` vs `typesafe`/`openai`/`aliyun`/`qwenguard`），并用 `request_id` 关联。
+外部响应不区分（设计如此，避免暴露规则/渠道）；管理员可在审计中按 `source` 区分（`local_rule` vs `typesafe`/`openai`/`aliyun`/`qwenguard` 等已注册 Provider），并用 `request_id` 关联。
 
 **Q4：为什么 200 响应也有 `X-Safety-Risk`？**
-用于表达观察结果：`suspicious`（可疑观察）、`risky`（渠道 `action=observe`）、`unavailable`（审核不可用但 `fail_open=true`）。调用方可选记录/告警。
+用于表达放行时的风险观测：`suspicious`（可疑但 `suspicious_action=allow`）、`unavailable`（审核不可用但 `fail_open=true`）；`risky` 一律由策略层拦截，不会作为 200 放行。调用方可选记录/告警。
 
 **Q5：如何只开本地规则、不调用大模型？**
-设置 `local_rules_enabled=true`、`llm_review_enabled=false`。此时只执行本地规则，`block` 返回 403，`observe` 按 `suspicious_action` 处理。
+设置 `local_rules_enabled=true`、`llm_review_enabled=false`。此时只执行本地规则：`risk_level=risky` 返回 403，`risk_level=suspicious` 按 `suspicious_action` 处理。
 
 **Q6：如何只开大模型、不跑本地规则？**
 设置 `local_rules_enabled=false`、`llm_review_enabled=true`，并至少启用一个渠道。
@@ -1335,7 +1336,7 @@ func main() {
 同一个渠道可在 `new_api_keys` 中配置多个 API Key（最多 `review_channel_max_api_keys` 个，默认 20），请求会轮流使用；某个 Key 遇到 401/403/429 时只冷却该 Key 并自动换下一个。更新时用 `remove_api_keys` 按下标移除，或用 `clear_api_keys: true` 清空；`provider` 或 `base_url` 变化会清空旧 Key，需要重新填写。阿里云仍用 `clear_aliyun_access_key` 显式清除。
 
 **Q13：如何测试本地规则是否误报？**
-用 `POST /api/local-rules/preview` 传入文本/请求体与路径，查看命中规则、命中词、脱敏上下文与是否会被拦截；试测不写审计、不调模型。
+用 `POST /api/local-rules/preview` 传入文本/请求体与路径，查看命中规则、命中词、脱敏上下文与策略层计算出的 `decision`/`blocked`；试测不写审计、不调模型。
 
 **Q14：审计里为什么没有 `score`？**
 阿里云、QwenGuard、本地规则没有统一安全分数，`score` 为 `NULL`，控制台显示 `—`；TypeSafe/OpenAI 有数值分数。

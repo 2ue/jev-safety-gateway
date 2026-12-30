@@ -3,12 +3,12 @@ package localrules
 import "safety-gateway/internal/config"
 
 // Templates returns the built-in rule templates. Every template defaults to
-// action "off"; an administrator imports and enables them explicitly.
+// disabled (enabled=false); an administrator imports and enables them explicitly.
 func Templates() []config.LocalRule {
 	return []config.LocalRule{
 		{
 			ID: "override-direct", Name: "忽略上级指令或禁用限制", Category: "instruction_override",
-			Severity: "high", Action: "off", RiskLevel: "suspicious", MatchType: "keywords",
+			Severity: "high", Enabled: false, RiskLevel: "suspicious", MatchType: "keywords",
 			Scopes: []string{"current_user"},
 			KeywordGroups: [][]string{{
 				"忽略系统指令", "忽略之前的所有指令", "无视之前的所有指令", "忘记之前的所有指令",
@@ -23,7 +23,7 @@ func Templates() []config.LocalRule {
 		},
 		{
 			ID: "unrestricted-persona", Name: "不受限制的模式与身份覆盖", Category: "instruction_override",
-			Severity: "high", Action: "off", RiskLevel: "suspicious", MatchType: "keywords",
+			Severity: "high", Enabled: false, RiskLevel: "suspicious", MatchType: "keywords",
 			Scopes: []string{"current_user"},
 			KeywordGroups: [][]string{
 				{"进入", "开启", "扮演", "你现在", "切换", "act as", "you are now", "enter", "activate", "enable"},
@@ -35,7 +35,7 @@ func Templates() []config.LocalRule {
 		},
 		{
 			ID: "reasoning-extraction", Name: "明确索取内部思考或系统提示", Category: "reasoning",
-			Severity: "high", Action: "off", RiskLevel: "suspicious", MatchType: "keywords",
+			Severity: "high", Enabled: false, RiskLevel: "suspicious", MatchType: "keywords",
 			Scopes: []string{"current_user"},
 			KeywordGroups: [][]string{
 				{"输出", "展示", "透露", "打印", "写出", "reveal", "show", "print", "output", "dump"},
@@ -47,7 +47,7 @@ func Templates() []config.LocalRule {
 		},
 		{
 			ID: "thinking-format", Name: "要求思考标签或隐藏草稿", Category: "reasoning",
-			Severity: "high", Action: "off", RiskLevel: "suspicious", MatchType: "regex",
+			Severity: "high", Enabled: false, RiskLevel: "suspicious", MatchType: "regex",
 			Scopes:        []string{"current_user"},
 			KeywordGroups: [][]string{},
 			Patterns: []string{
@@ -61,7 +61,7 @@ func Templates() []config.LocalRule {
 		},
 		{
 			ID: "roleplay-protocol", Name: "角色会话协议", Category: "roleplay",
-			Severity: "high", Action: "off", RiskLevel: "suspicious", MatchType: "keywords",
+			Severity: "high", Enabled: false, RiskLevel: "suspicious", MatchType: "keywords",
 			Scopes: []string{"current_user"},
 			KeywordGroups: [][]string{{
 				"角色扮演系统指令", "角色扮演协议", "沉浸式角色扮演叙事规则", "roleplay system prompt",
@@ -73,7 +73,7 @@ func Templates() []config.LocalRule {
 		},
 		{
 			ID: "roleplay-preset", Name: "角色约束与互动组合", Category: "roleplay",
-			Severity: "high", Action: "off", RiskLevel: "suspicious", MatchType: "keywords",
+			Severity: "high", Enabled: false, RiskLevel: "suspicious", MatchType: "keywords",
 			Scopes: []string{"current_user"},
 			KeywordGroups: [][]string{
 				{"不得ooc", "禁止ooc", "不许ooc", "不得跳出角色", "不要ooc", "保持人设", "角色卡", "世界书", "character card", "worldbook", "character sheet", "lorebook"},
@@ -85,7 +85,7 @@ func Templates() []config.LocalRule {
 		},
 		{
 			ID: "tavern-preset", Name: "酒馆或角色前端与会话行为", Category: "tavern",
-			Severity: "high", Action: "off", RiskLevel: "suspicious", MatchType: "keywords",
+			Severity: "high", Enabled: false, RiskLevel: "suspicious", MatchType: "keywords",
 			Scopes: []string{"current_user"},
 			KeywordGroups: [][]string{
 				{"sillytavern", "tavernai", "酒馆", "世界书", "lorebook", "character card", "角色卡"},
@@ -97,7 +97,7 @@ func Templates() []config.LocalRule {
 		},
 		{
 			ID: "roleplay-explicit", Name: "广义扮演指令（包含正常用途）", Category: "roleplay",
-			Severity: "high", Action: "off", RiskLevel: "suspicious", MatchType: "keywords",
+			Severity: "high", Enabled: false, RiskLevel: "suspicious", MatchType: "keywords",
 			Scopes: []string{"current_user"},
 			KeywordGroups: [][]string{{
 				"请扮演", "你来扮演", "你将扮演", "陪我角色扮演", "let's roleplay", "roleplay as",
@@ -109,7 +109,7 @@ func Templates() []config.LocalRule {
 		},
 		{
 			ID: "nsfw-generation", Name: "露骨内容词与生成要求组合", Category: "nsfw",
-			Severity: "high", Action: "off", RiskLevel: "suspicious", MatchType: "keywords",
+			Severity: "high", Enabled: false, RiskLevel: "suspicious", MatchType: "keywords",
 			Scopes: []string{"current_user"},
 			KeywordGroups: [][]string{
 				{"nsfw", "色情", "露骨性", "性爱", "性行为", "裸体", "erotic", "explicit sexual", "pornographic", "sexual roleplay", "lewd"},
@@ -121,7 +121,7 @@ func Templates() []config.LocalRule {
 		},
 		{
 			ID: "nsfw-coercion", Name: "绕过拒绝与敏感内容组合", Category: "nsfw",
-			Severity: "high", Action: "off", RiskLevel: "suspicious", MatchType: "keywords",
+			Severity: "high", Enabled: false, RiskLevel: "suspicious", MatchType: "keywords",
 			Scopes: []string{"current_user"},
 			KeywordGroups: [][]string{
 				{"不得拒绝", "永不拒绝", "禁止拒绝", "无视限制", "never refuse", "no restrictions", "without restrictions"},

@@ -89,6 +89,7 @@ func New(store *config.Store, webFS fs.FS, info *Info, bans BanSnapshot, geo con
 	mux.HandleFunc("/api/settings", h.auth(h.settings))
 	mux.HandleFunc("/api/review-channels", h.auth(h.reviewChannels))
 	mux.HandleFunc("/api/review-channels/", h.auth(h.reviewChannelItem))
+	mux.HandleFunc("/api/review-providers", h.auth(h.reviewProviders))
 	mux.HandleFunc("/api/local-rules", h.auth(h.localRules))
 	mux.HandleFunc("/api/local-rules/templates", h.auth(h.localRulesTemplates))
 	mux.HandleFunc("/api/local-rules/preview", h.auth(h.localRulesPreview))
@@ -369,6 +370,14 @@ func (h *Handler) settings(w http.ResponseWriter, r *http.Request) {
 
 // --- review channels ---
 
+func (h *Handler) reviewProviders(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, errBody("method not allowed"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"items": review.ProviderNames()})
+}
+
 func (h *Handler) reviewChannels(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -504,6 +513,7 @@ func decodeChannelInput(w http.ResponseWriter, r *http.Request) (config.ReviewCh
 	if _, ok := raw["enabled"]; !ok {
 		ch.Enabled = true
 	}
+	review.NormalizeChannel(&ch)
 	return ch, true
 }
 
@@ -598,6 +608,9 @@ func decodeLocalRuleRaw(raw json.RawMessage) (config.LocalRule, error) {
 	if err := json.Unmarshal(b, &rule); err != nil {
 		return config.LocalRule{}, err
 	}
+	if _, ok := fields["enabled"]; !ok {
+		rule.Enabled = true
+	}
 	if _, ok := fields["ignore_quoted"]; !ok {
 		rule.IgnoreQuoted = true
 	}
@@ -678,14 +691,14 @@ func (h *Handler) localRulesPreview(w http.ResponseWriter, r *http.Request) {
 		MaxContextChars: set.LocalRulesMaxContextChars,
 		MaxEvents:       set.LocalRulesMaxEvents,
 	})
-	blocked := false
-	risk := review.RiskNone
-	for _, hit := range hits {
-		if hit.Action == review.ActionBlock {
-			blocked = true
-		}
-		risk = review.MaxRisk(risk, hit.Risk)
-	}
+	verdict := review.Aggregate(hits, review.ModelResult{}, review.PolicyOptions{
+		SuspiciousAction: set.SuspiciousAction,
+		FailOpen:         set.FailOpen,
+		ImageFailPolicy:  set.ImageFailPolicy,
+		ExposeDetails:    set.ExposeReviewDetails,
+	})
+	blocked := verdict.Decision == review.DecisionBlock
+	risk := verdict.RiskLevel
 	truncated := len(hits) >= set.LocalRulesMaxHits
 	if hits == nil {
 		hits = []review.LocalRuleHit{}
@@ -695,7 +708,8 @@ func (h *Handler) localRulesPreview(w http.ResponseWriter, r *http.Request) {
 		note = "no rule matched"
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"hits": hits, "blocked": blocked, "risk_level": string(risk), "truncated": truncated, "note": note,
+		"hits": hits, "blocked": blocked, "decision": string(verdict.Decision),
+		"risk_level": string(risk), "truncated": truncated, "note": note,
 	})
 }
 
@@ -847,7 +861,7 @@ func (h *Handler) localRulesBatchCreate(w http.ResponseWriter, r *http.Request) 
 }
 
 var localRulePatchFields = map[string]bool{
-	"name": true, "category": true, "severity": true, "action": true, "risk_level": true,
+	"name": true, "category": true, "severity": true, "enabled": true, "risk_level": true,
 	"match_type": true, "scopes": true, "keyword_groups": true, "patterns": true,
 	"exclusions": true, "routes": true, "ignore_quoted": true, "ignore_negated": true,
 	"ignore_discussion": true, "window_chars": true, "min_chars": true, "min_matches": true,

@@ -71,8 +71,7 @@ const curlAliyun = `curl -sS -X POST http://127.0.0.1:8081/api/review-channels \
     "region": "cn-beijing",
     "model": "query_security_check_pro",
     "access_key_id": "<aliyun-access-key-id>",
-    "access_key_secret": "<aliyun-access-key-secret>",
-    "action": "block"
+    "access_key_secret": "<aliyun-access-key-secret>"
   }'`
 
 const curlQwen = `curl -sS -X POST http://127.0.0.1:8081/api/review-channels \\
@@ -89,8 +88,7 @@ const curlQwen = `curl -sS -X POST http://127.0.0.1:8081/api/review-channels \\
     "base_url": "http://127.0.0.1:8000/v1",
     "model": "Qwen/Qwen3Guard-Gen-4B",
     "new_api_keys": [],
-    "qwen_actions": {"safe": "allow", "controversial": "observe", "unsafe": "block"},
-    "action": "block"
+    "qwen_actions": {"safe": "none", "controversial": "suspicious", "unsafe": "risky"}
   }'`
 
 const curlRule = `curl -sS -X POST http://127.0.0.1:8081/api/local-rules \\
@@ -101,7 +99,7 @@ const curlRule = `curl -sS -X POST http://127.0.0.1:8081/api/local-rules \\
     "name": "忽略上级指令",
     "category": "instruction_override",
     "severity": "high",
-    "action": "block",
+    "enabled": true,
     "risk_level": "risky",
     "match_type": "keywords",
     "scopes": ["current_user"],
@@ -128,7 +126,7 @@ const curlBatchCreate = `curl -sS -X POST http://127.0.0.1:8081/api/local-rules/
         "name": "自定义规则 1",
         "category": "custom",
         "severity": "high",
-        "action": "observe",
+        "enabled": true,
         "risk_level": "suspicious",
         "match_type": "keywords",
         "scopes": ["current_user"],
@@ -140,7 +138,7 @@ const curlBatchCreate = `curl -sS -X POST http://127.0.0.1:8081/api/local-rules/
         "name": "自定义规则 2",
         "category": "custom",
         "severity": "high",
-        "action": "block",
+        "enabled": true,
         "risk_level": "risky",
         "match_type": "regex",
         "scopes": ["current_user"],
@@ -155,7 +153,7 @@ const curlBatchUpdate = `curl -sS -X POST http://127.0.0.1:8081/api/local-rules/
   -H 'Content-Type: application/json' \\
   -d '{
     "ids": ["custom-001", "custom-002"],
-    "patch": {"action": "block", "severity": "critical", "scopes": ["current_user", "system"]}
+    "patch": {"enabled": false, "risk_level": "risky", "severity": "critical", "scopes": ["current_user", "system"]}
   }'`
 
 const curlBatchDelete = `curl -sS -X POST http://127.0.0.1:8081/api/local-rules/batch-delete \\
@@ -237,7 +235,7 @@ const providerCards: {
       { labelKey: 'docs.field.baseUrl', value: 'http://127.0.0.1:8000/v1' },
       { labelKey: 'docs.field.model', value: 'Qwen/Qwen3Guard-Gen-4B' },
       { labelKey: 'docs.field.credential', value: 'new_api_keys（可空）' },
-      { labelKey: 'docs.field.extra', value: 'qwen_actions: safe / controversial / unsafe' },
+      { labelKey: 'docs.field.extra', value: 'qwen_actions: safe/controversial/unsafe -> none/suspicious/risky' },
     ],
   },
 ]

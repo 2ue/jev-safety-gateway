@@ -91,13 +91,13 @@
 
 ### 3.4 编排与聚合
 
-- **单渠道内**：按分片顺序或 `chunk_concurrency` 并发调用同一渠道；每个分片沿用渠道的 `timeout_ms`、`action`、阈值与 `qwen_actions`。
-- **提前终止**：任一分片得到 `block` 且该渠道 `action=block` 时，取消剩余分片并返回 `block`（节省成本）；审计记录已执行/已取消分片数。
-- **聚合顺序**：建议 `block > unavailable > suspicious/observe > allow`：
-  - 任一分片 `block` → 最终 `block`；
-  - 否则任一分片 `unavailable` / 超时 / 无效响应（且没有其他分片 `block`）→ 该渠道结果按 `unavailable` 处理，再由 `fail_open` / `image_fail_policy` 决定放行或 503（**不让已审核分片的 allow 掩盖未审核分片**）；
-  - 否则取最高 `suspicious`/风险与最高分数/分类并集；
-  - 全部 `allow` → `allow`。
+- **单渠道内**：按分片顺序或 `chunk_concurrency` 并发调用同一渠道；每个分片沿用渠道的 `timeout_ms`、阈值与 `qwen_actions`，只输出风险观测。
+- **提前终止**：任一分片得到 `risky` 时，取消剩余分片并返回 `risky` 观测（节省成本）；审计记录已执行/已取消分片数。
+- **聚合顺序**：分片结果按 `risky > unavailable > suspicious > none` 聚合为渠道风险观测，再由策略层 `review.Aggregate` 统一产出 `Decision`：
+  - 任一分片 `risky` → 该渠道观测为 `risky`（策略层拦截）；
+  - 否则任一分片 `unavailable` / 超时 / 无效响应 → 该渠道结果按 `unavailable` 处理，再由 `fail_open` / `image_fail_policy` 决定放行或 503（**不让已审核分片的 `none` 掩盖未审核分片**）；
+  - 否则取最高 `suspicious` 风险与最高分数/分类并集；
+  - 全部分片 `none` → 该渠道观测为 `none`。
 - **分数**：TypeSafe 取最差分片 `noul`（最接近风险方向）；OpenAI 取最高分类分数并合并分类；阿里云/QwenGuard 无统一分数，不伪造。
 - **故障切换**：同一渠道分片失败时，建议“任一分片不可用即该渠道不可用，切换下一渠道”，避免同一请求跨渠道拼接结果导致语义不一致。
 - **总预算**：受 `chunk_timeout_ms`、渠道 `timeout_ms`、请求剩余 deadline 与 `review_queue_timeout_ms` 共同约束；超时后取消未完成分片，按 `unavailable` 处理。
@@ -120,7 +120,7 @@
 ### 3.7 分片测试计划
 
 - **单元测试**：UTF-8/中文/emoji 不在 rune 中间切分；段落/行/句子/空白/固定窗口边界；代码块、URL、base64 长串；超长无标点文本；`chunk_overlap_chars=0` / 非 0；`chunk_max_count` 上限与 `reject`/`clamp`；确定性（重复调用 hash 相同）；空分片跳过。
-- **聚合矩阵**：block+suspicious、block+unavailable、unavailable+allow、all allow、all unavailable；`fail_open` 两分支；`action=observe`；`suspicious_action` 两分支；图片 separate 不被分片影响。
+- **聚合矩阵**：risky+suspicious、risky+unavailable、unavailable+none、all none、all unavailable；`fail_open` 两分支；本地 `suspicious` 与分片聚合；`suspicious_action` 两分支；图片 separate 不被分片影响。
 - **Provider 契约**：mock 渠道断言每个分片 ≤ 渠道 `max_input_chars` 与 `chunk_max_chars`；TypeSafe 取最差分、OpenAI 分类并集、阿里云/QwenGuard 无分数。
 - **取消/超时**：分片提前 block 取消剩余；请求取消不泄漏 goroutine；总预算超时。
 - **审计/脱敏**：`detail.chunks` 结构、≤4 KiB、不含原文/base64；`record_snippet=false` 不落文本。
@@ -152,8 +152,8 @@
 | L3 消息级缓存 | 单实例/Redis | `message_hash + role + scope + channel_config_hash + policy_version` | 后续 | 多轮重复消息/系统提示/工具结果复用；注意最新轮次语义与上下文变化 |
 | L4 Redis 分布式 | 多实例 | 带前缀的 L2/L3 key | 可选 | 只在多实例部署时启用；故障降级到 L1；不缓存原始 prompt |
 
-- **策略版本**：把阈值、`action`、`qwen_actions`、`instruction`、`review_scopes`、`image_review_mode`、分片参数等纳入 hash/版本，任何变更自动失效。
-- **缓存内容**：仅判定结果（risk/action/categories/score/error_code/延迟参考/创建时间），不存原文、图片、base64、凭据；block 是否缓存需确认合规策略（建议与当前语义一致：成功判定可缓存，unavailable 不缓存；如不允许缓存 block，可配置 `cache_block_verdicts`）。
+- **策略版本**：把阈值、`qwen_actions`、`instruction`、`suspicious_action`、`review_scopes`、`image_review_mode`、分片参数等纳入 hash/版本，任何变更自动失效。
+- **缓存内容**：仅判定结果（risk_level/decision/categories/score/error_code/延迟参考/创建时间），不存原文、图片、base64、凭据；是否缓存拦截结果需确认合规策略（建议与当前语义一致：成功风险观测可缓存，unavailable 不缓存；如不允许缓存拦截，可配置 `cache_block_verdicts`）。
 - **单飞与击穿**：单实例继续 singleflight；多实例可选 Redis 锁（SET NX PX）或允许少量重复调用（简单优先），并加随机 TTL 抖动避免雪崩。
 - **容量与淘汰**：L1 条目上限 + 可选字节上限（按近似大小统计）；Redis 设置 maxmemory-policy 与 TTL；指标暴露 entries/hits/misses/evictions。
 - **隐私**：key 使用 SHA-256（或带密钥 HMAC，防离线字典推断短文本）；Redis 访问需 TLS/密码/网络隔离；不把 key 原文写日志。
@@ -176,7 +176,7 @@
 ### 4.4 缓存测试计划
 
 - Key 稳定性/碰撞（不同文本/作用域/渠道配置/策略版本）；渠道配置变更失效；分片参数变更失效。
-- LRU 淘汰、TTL、`Resize`、并发 singleflight（已有回归需保持）；失败不缓存；block/observe 语义。
+- LRU 淘汰、TTL、`Resize`、并发 singleflight（已有回归需保持）；失败不缓存；`risky`/`suspicious` 风险观测与策略决策语义。
 - `miniredis` 模拟 Redis：命中/未命中/TTL/超时/断连降级/重启空缓存；并发击穿；TTL 抖动。
 - 隐私：Redis 中不出现原文/base64/凭据；日志脱敏。
 - 压测：缓存命中率、内存占用、Redis 延迟与故障时 P95；单实例 vs Redis 对比。
@@ -298,7 +298,7 @@
 | 层级 | 覆盖 | 工具/方式 |
 | --- | --- | --- |
 | 单元测试 | 分片器、聚合矩阵、缓存 key/淘汰/TTL、限流/熔断、本地规则长文本、配置校验 | `go test ./...`，纯函数优先 |
-| 组件/集成 | mock provider 按分片返回 allow/block/unavailable；Redis `miniredis`；取消/超时；审计 detail；统一错误包络 | `httptest` + 现有 mock 脚本 |
+| 组件/集成 | mock provider 按分片返回 none/suspicious/risky/unavailable；Redis `miniredis`；取消/超时；审计 detail；统一错误包络 | `httptest` + 现有 mock 脚本 |
 | 端到端 | 100k/200k 请求经代理→分片→mock 渠道→聚合；图片 separate；SSE；管理 API/控制台 | `mock_suite.py` 扩展、`e2e.py` |
 | 异常/韧性 | 渠道超时/429/5xx、冷却/半开、Redis 断连、审计队列满、客户端断开、并发去重 | `mock_resilience.py` 扩展 |
 | 性能 | 顺序/并发/长文本/缓存命中/本地规则 200k/审计写入 | 基准 + 压测脚本，记录 P50/P95/P99、RPS、内存、CPU、渠道调用数 |

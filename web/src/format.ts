@@ -233,56 +233,6 @@ export function riskStyle(level: string | undefined | null): RiskStyle {
   }
 }
 
-export interface ActionStyle {
-  label: string
-  badge: string
-  dot: string
-}
-
-interface ActionSpec extends Omit<ActionStyle, 'label'> {
-  labelKey: MessageKey
-}
-
-const ACTION_SPECS: Record<string, ActionSpec> = {
-  allow: {
-    labelKey: 'action.allow',
-    badge: 'bg-secondary-container/30 text-secondary',
-    dot: 'bg-secondary',
-  },
-  observe: {
-    labelKey: 'action.observe',
-    badge: 'bg-tertiary-container/40 text-tertiary',
-    dot: 'bg-tertiary',
-  },
-  block: {
-    labelKey: 'action.block',
-    badge: 'bg-error-container text-error',
-    dot: 'bg-error',
-  },
-  off: {
-    labelKey: 'action.off',
-    badge: 'bg-surface-bright text-on-surface-variant',
-    dot: 'bg-outline',
-  },
-}
-
-const UNKNOWN_ACTION: ActionSpec = {
-  labelKey: 'action.off',
-  badge: 'bg-surface-container-high text-on-surface-variant',
-  dot: 'bg-outline',
-}
-
-export function actionStyle(action: string | undefined | null): ActionStyle {
-  const spec = ACTION_SPECS[action ?? ''] ?? UNKNOWN_ACTION
-  return {
-    get label() {
-      return t(spec.labelKey)
-    },
-    badge: spec.badge,
-    dot: spec.dot,
-  }
-}
-
 const SOURCE_KEYS: Record<string, MessageKey> = {
   local_rule: 'source.local_rule',
   typesafe: 'source.typesafe',

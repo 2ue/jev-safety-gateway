@@ -6,13 +6,12 @@ import SelectMenu from '../../components/SelectMenu.vue'
 import * as api from '../../api'
 import { confirmDialog } from '../../confirm'
 import { useConsole } from '../../console'
-import { actionStyle, riskStyle, scopeLabel, severityLabel } from '../../format'
+import { riskStyle, scopeLabel, severityLabel } from '../../format'
 import { useI18n } from '../../i18n'
 import { useBodyScrollLock } from '../../scrollLock'
 import type { MessageKey } from '../../i18n/zh'
 import type {
   LocalRule,
-  LocalRuleAction,
   LocalRulePreviewResponse,
   LocalRuleTemplate,
   MatchType,
@@ -44,7 +43,7 @@ function flash(text: string, ok: boolean): void {
 
 const rulesEnabled = computed(() => settings.value.local_rules_enabled)
 const switchBusy = ref(false)
-const enabledCount = computed(() => rules.value.filter((r) => r.action !== 'off').length)
+const enabledCount = computed(() => rules.value.filter((r) => r.enabled).length)
 
 const scanLimitDraft = ref(0)
 const scanLimitSaving = ref(false)
@@ -82,9 +81,6 @@ async function saveScanLimit(): Promise<void> {
   }
 }
 
-/** 记住每条规则停用前的动作，便于启停切换时恢复。 */
-const lastActive = ref<Record<string, 'observe' | 'block'>>({})
-
 async function loadRules(): Promise<void> {
   loading.value = true
   loadError.value = ''
@@ -93,11 +89,6 @@ async function loadRules(): Promise<void> {
     rules.value = list
     const existing = new Set(list.map((r) => r.id))
     selectedIds.value = selectedIds.value.filter((id) => existing.has(id))
-    const next: Record<string, 'observe' | 'block'> = { ...lastActive.value }
-    for (const r of list) {
-      if (r.action === 'observe' || r.action === 'block') next[r.id] = r.action
-    }
-    lastActive.value = next
   } catch (e) {
     loadError.value = t('rules.loadError', { msg: e instanceof Error ? e.message : String(e) })
   } finally {
@@ -121,20 +112,13 @@ async function toggleSwitch(e?: Event): Promise<void> {
 }
 
 async function toggleRule(rule: LocalRule, e?: Event): Promise<void> {
-  let next: LocalRuleAction
-  if (rule.action === 'off') {
-    next = lastActive.value[rule.id] ?? 'observe'
-  } else {
-    lastActive.value = { ...lastActive.value, [rule.id]: rule.action }
-    next = 'off'
-  }
   try {
-    await api.updateLocalRule(rule.id, { ...rule, action: next })
+    await api.updateLocalRule(rule.id, { ...rule, enabled: !rule.enabled })
     await loadRules()
   } catch (err) {
     flash(t('rules.actionError', { msg: err instanceof Error ? err.message : String(err) }), false)
     const input = e?.target as HTMLInputElement | undefined
-    if (input) input.checked = rule.action !== 'off'
+    if (input) input.checked = rule.enabled
   }
 }
 
@@ -178,17 +162,26 @@ function clearSelection(): void {
   selectedIds.value = []
 }
 
-async function batchSetAction(action: LocalRuleAction): Promise<void> {
+async function batchSetRisk(risk: 'suspicious' | 'risky'): Promise<void> {
   if (!selectedIds.value.length || batchBusy.value) return
   batchBusy.value = true
   try {
-    const patch: api.LocalRulePatch =
-      action === 'block'
-        ? { action, risk_level: 'risky' }
-        : action === 'observe'
-          ? { action, risk_level: 'suspicious' }
-          : { action }
-    const saved = await api.batchUpdateLocalRules(selectedIds.value, patch)
+    const saved = await api.batchUpdateLocalRules(selectedIds.value, { risk_level: risk })
+    await loadRules()
+    void refresh()
+    flash(t('rules.batch.updated', { n: saved.length }), true)
+  } catch (e) {
+    flash(t('rules.actionError', { msg: e instanceof Error ? e.message : String(e) }), false)
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+async function batchSetEnabled(enabled: boolean): Promise<void> {
+  if (!selectedIds.value.length || batchBusy.value) return
+  batchBusy.value = true
+  try {
+    const saved = await api.batchUpdateLocalRules(selectedIds.value, { enabled })
     await loadRules()
     void refresh()
     flash(t('rules.batch.updated', { n: saved.length }), true)
@@ -230,14 +223,14 @@ const batchEditOpen = ref(false)
 const batchEditError = ref('')
 const batchEditSaving = ref(false)
 const batchEdit = ref({
-  setAction: false,
-  action: 'observe' as LocalRuleAction,
   setSeverity: false,
   severity: 'high' as Severity,
   setRisk: false,
   risk_level: 'risky' as 'suspicious' | 'risky',
   setCategory: false,
   category: '',
+  setEnabled: false,
+  enabled: true,
   setScopes: false,
   scopes: ['current_user'],
   setSort: false,
@@ -248,14 +241,14 @@ function openBatchEdit(): void {
   if (!selectedIds.value.length) return
   batchEditError.value = ''
   batchEdit.value = {
-    setAction: false,
-    action: 'observe',
     setSeverity: false,
     severity: 'high',
     setRisk: false,
     risk_level: 'risky',
     setCategory: false,
     category: '',
+    setEnabled: false,
+    enabled: true,
     setScopes: false,
     scopes: ['current_user'],
     setSort: false,
@@ -280,7 +273,6 @@ async function saveBatchEdit(): Promise<void> {
   batchEditError.value = ''
   const b = batchEdit.value
   const patch: api.LocalRulePatch = {}
-  if (b.setAction) patch.action = b.action
   if (b.setSeverity) patch.severity = b.severity
   if (b.setRisk) patch.risk_level = b.risk_level
   if (b.setCategory) {
@@ -291,6 +283,7 @@ async function saveBatchEdit(): Promise<void> {
     }
     patch.category = category
   }
+  if (b.setEnabled) patch.enabled = b.enabled
   if (b.setScopes) {
     if (!b.scopes.length) {
       batchEditError.value = t('rules.form.err.scopes')
@@ -334,7 +327,7 @@ const batchAdd = ref({
   name_prefix: t('rules.batch.defaultNamePrefix'),
   category: 'custom',
   severity: 'high' as Severity,
-  action: 'off' as LocalRuleAction,
+  enabled: true,
   risk_level: 'risky' as 'suspicious' | 'risky',
   scopes: ['current_user'],
   text: '',
@@ -363,7 +356,7 @@ function openBatchAdd(): void {
     name_prefix: t('rules.batch.defaultNamePrefix'),
     category: 'custom',
     severity: 'high',
-    action: 'off',
+    enabled: true,
     risk_level: 'risky',
     scopes: ['current_user'],
     text: '',
@@ -421,7 +414,7 @@ async function saveBatchAdd(): Promise<void> {
     name: `${namePrefix} ${i + 1}`,
     category,
     severity: b.severity,
-    action: b.action,
+    enabled: b.enabled,
     risk_level: b.risk_level,
     match_type: b.mode,
     scopes: [...b.scopes],
@@ -467,12 +460,6 @@ const severityOptions = computed(() => [
   { value: 'critical', label: t('severity.critical') },
 ])
 
-const actionOptions = computed(() => [
-  { value: 'off', label: t('action.off') },
-  { value: 'observe', label: t('action.observe') },
-  { value: 'block', label: t('action.block') },
-])
-
 const riskOptions = computed(() => [
   { value: 'suspicious', label: t('risk.suspicious') },
   { value: 'risky', label: t('risk.risky') },
@@ -490,7 +477,7 @@ interface RuleForm {
   name: string
   category: string
   severity: Severity
-  action: LocalRuleAction
+  enabled: boolean
   risk_level: 'suspicious' | 'risky'
   match_type: MatchType
   scopes: string[]
@@ -513,7 +500,7 @@ function emptyRuleForm(): RuleForm {
     name: '',
     category: 'custom',
     severity: 'high',
-    action: 'off',
+    enabled: true,
     risk_level: 'risky',
     match_type: 'keywords',
     scopes: ['current_user'],
@@ -554,7 +541,7 @@ function openEditRule(rule: LocalRule): void {
     name: rule.name,
     category: rule.category || 'custom',
     severity: rule.severity || 'high',
-    action: rule.action || 'off',
+    enabled: rule.enabled,
     risk_level: rule.risk_level || 'risky',
     match_type: rule.match_type || 'keywords',
     scopes: [...(rule.scopes ?? ['current_user'])],
@@ -653,7 +640,7 @@ async function saveRule(): Promise<void> {
     name: f.name.trim(),
     category: f.category.trim() || 'custom',
     severity: f.severity,
-    action: f.action,
+    enabled: f.enabled,
     risk_level: f.risk_level,
     match_type: f.match_type,
     scopes: [...f.scopes],
@@ -733,7 +720,7 @@ function templateToRule(tpl: LocalRuleTemplate): LocalRule {
     name: tpl.name,
     category: tpl.category || 'custom',
     severity: tpl.severity || 'high',
-    action: tpl.action || 'off',
+    enabled: tpl.enabled ?? false,
     risk_level: tpl.risk_level || 'risky',
     match_type: tpl.match_type || 'keywords',
     scopes: [...(tpl.scopes ?? ['current_user'])],
@@ -1189,9 +1176,6 @@ onBeforeUnmount(() => {
                     <span class="text-caption-2 font-caption-2 text-outline mono">{{ h.rule_id }}</span>
                   </div>
                   <div class="flex items-center gap-1.5 shrink-0">
-                    <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-code-badge font-code-badge" :class="actionStyle(h.action).badge">
-                      {{ actionStyle(h.action).label }}
-                    </span>
                     <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-code-badge font-code-badge" :class="riskStyle(h.risk_level).badge">
                       {{ riskStyle(h.risk_level).label }}
                     </span>
@@ -1238,28 +1222,37 @@ onBeforeUnmount(() => {
               type="button"
               class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-error-container/50 hover:bg-error-container text-error text-caption-2 font-caption-2 transition-colors disabled:opacity-50"
               :disabled="batchBusy"
-              @click="batchSetAction('block')"
+              @click="batchSetRisk('risky')"
             >
               <Icon name="ban" class="text-[13px]" />
-              <span>{{ t('rules.batch.setBlock') }}</span>
+              <span>{{ t('rules.batch.setRisky') }}</span>
             </button>
             <button
               type="button"
               class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-tertiary-container/40 hover:bg-tertiary-container/70 text-tertiary text-caption-2 font-caption-2 transition-colors disabled:opacity-50"
               :disabled="batchBusy"
-              @click="batchSetAction('observe')"
+              @click="batchSetRisk('suspicious')"
             >
               <Icon name="eye" class="text-[13px]" />
-              <span>{{ t('rules.batch.setObserve') }}</span>
+              <span>{{ t('rules.batch.setSuspicious') }}</span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-secondary-container/40 hover:bg-secondary-container/70 text-secondary text-caption-2 font-caption-2 transition-colors disabled:opacity-50"
+              :disabled="batchBusy"
+              @click="batchSetEnabled(true)"
+            >
+              <Icon name="check-circle" class="text-[13px]" />
+              <span>{{ t('rules.batch.setEnable') }}</span>
             </button>
             <button
               type="button"
               class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-surface-container-high hover:bg-surface-container-highest text-on-surface-variant text-caption-2 font-caption-2 transition-colors disabled:opacity-50"
               :disabled="batchBusy"
-              @click="batchSetAction('off')"
+              @click="batchSetEnabled(false)"
             >
               <Icon name="filter-off" class="text-[13px]" />
-              <span>{{ t('rules.batch.setOff') }}</span>
+              <span>{{ t('rules.batch.setDisable') }}</span>
             </button>
             <button
               type="button"
@@ -1306,7 +1299,6 @@ onBeforeUnmount(() => {
               </th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('rules.col.name') }}</th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('rules.col.category') }}</th>
-              <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('rules.col.action') }}</th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('rules.col.risk') }}</th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('rules.col.matchType') }}</th>
               <th class="px-space-sm py-2.5 font-medium whitespace-nowrap">{{ t('rules.col.scopes') }}</th>
@@ -1340,12 +1332,6 @@ onBeforeUnmount(() => {
                 <span class="block text-caption-2 font-caption-2 text-outline">{{ severityLabel(r.severity) }}</span>
               </td>
               <td class="px-space-sm py-2.5 whitespace-nowrap">
-                <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-code-badge font-code-badge" :class="actionStyle(r.action).badge">
-                  <span class="h-1.5 w-1.5 rounded-full" :class="actionStyle(r.action).dot"></span>
-                  {{ actionStyle(r.action).label }}
-                </span>
-              </td>
-              <td class="px-space-sm py-2.5 whitespace-nowrap">
                 <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-code-badge font-code-badge" :class="riskStyle(r.risk_level).badge">
                   {{ riskStyle(r.risk_level).label }}
                 </span>
@@ -1375,8 +1361,8 @@ onBeforeUnmount(() => {
               </td>
               <td class="px-space-sm py-2.5 text-right">
                 <div class="inline-flex items-center justify-end gap-1.5 flex-wrap">
-                  <label class="relative inline-flex items-center cursor-pointer" :title="r.action === 'off' ? t('rules.toggleEnable') : t('rules.toggleDisable')">
-                    <input class="sr-only peer" type="checkbox" :checked="r.action !== 'off'" @change="toggleRule(r, $event)" />
+                  <label class="relative inline-flex items-center cursor-pointer" :title="r.enabled ? t('rules.toggleDisable') : t('rules.toggleEnable')">
+                    <input class="sr-only peer" type="checkbox" :checked="r.enabled" :aria-label="r.enabled ? t('rules.toggleDisable') : t('rules.toggleEnable')" @change="toggleRule(r, $event)" />
                     <span class="w-9 h-5 bg-surface-container-highest rounded-full peer peer-checked:bg-secondary-container peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all shadow-sm"></span>
                   </label>
                   <button
@@ -1480,10 +1466,6 @@ onBeforeUnmount(() => {
                 <SelectMenu v-model="form.severity" :options="severityOptions" :aria-label="t('rules.form.severity')" />
               </div>
               <div class="flex flex-col gap-1.5">
-                <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('rules.form.action') }}</span>
-                <SelectMenu v-model="form.action" :options="actionOptions" :aria-label="t('rules.form.action')" />
-              </div>
-              <div class="flex flex-col gap-1.5">
                 <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('rules.form.risk') }}</span>
                 <SelectMenu v-model="form.risk_level" :options="riskOptions" :aria-label="t('rules.form.risk')" />
               </div>
@@ -1491,6 +1473,10 @@ onBeforeUnmount(() => {
                 <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('rules.form.matchType') }}</span>
                 <SelectMenu v-model="form.match_type" :options="matchTypeOptions" :aria-label="t('rules.form.matchType')" />
               </div>
+              <label class="flex items-center gap-2 p-space-sm rounded-xl bg-surface-container-low/70 shadow-inset cursor-pointer self-end">
+                <input v-model="form.enabled" type="checkbox" class="h-4 w-4 accent-primary" />
+                <span class="text-caption-1 font-caption-1 text-on-surface">{{ t('rules.form.enabled') }}</span>
+              </label>
             </div>
 
             <div class="flex flex-col gap-1.5">
@@ -1952,13 +1938,13 @@ onBeforeUnmount(() => {
                 <SelectMenu v-model="batchAdd.severity" :options="severityOptions" :aria-label="t('rules.form.severity')" />
               </div>
               <div class="flex flex-col gap-1.5">
-                <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('rules.form.action') }}</span>
-                <SelectMenu v-model="batchAdd.action" :options="actionOptions" :aria-label="t('rules.form.action')" />
-              </div>
-              <div class="flex flex-col gap-1.5">
                 <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('rules.form.risk') }}</span>
                 <SelectMenu v-model="batchAdd.risk_level" :options="riskOptions" :aria-label="t('rules.form.risk')" />
               </div>
+              <label class="flex items-center gap-2 p-space-sm rounded-xl bg-surface-container-low/70 shadow-inset cursor-pointer self-end">
+                <input v-model="batchAdd.enabled" type="checkbox" class="h-4 w-4 accent-primary" />
+                <span class="text-caption-1 font-caption-1 text-on-surface">{{ t('rules.form.enabled') }}</span>
+              </label>
             </div>
 
             <div class="flex flex-col gap-1.5">
@@ -2063,10 +2049,13 @@ onBeforeUnmount(() => {
 
             <div class="flex flex-col gap-space-sm p-space-md rounded-xl bg-surface-container-low/70 shadow-inset">
               <label class="flex items-center gap-2 cursor-pointer">
-                <input v-model="batchEdit.setAction" type="checkbox" class="h-4 w-4 accent-primary" />
-                <span class="text-caption-1 font-caption-1 text-on-surface">{{ t('rules.form.action') }}</span>
+                <input v-model="batchEdit.setEnabled" type="checkbox" class="h-4 w-4 accent-primary" />
+                <span class="text-caption-1 font-caption-1 text-on-surface">{{ t('rules.form.enabled') }}</span>
               </label>
-              <SelectMenu v-model="batchEdit.action" :options="actionOptions" :aria-label="t('rules.form.action')" :disabled="!batchEdit.setAction" />
+              <label class="flex items-center gap-2 cursor-pointer" :class="!batchEdit.setEnabled ? 'opacity-50' : ''">
+                <input v-model="batchEdit.enabled" type="checkbox" class="h-4 w-4 accent-primary" :disabled="!batchEdit.setEnabled" />
+                <span class="text-caption-1 font-caption-1 text-on-surface">{{ batchEdit.enabled ? t('common.enabled') : t('common.disabled') }}</span>
+              </label>
             </div>
 
             <div class="grid grid-cols-1 md:grid-cols-2 gap-space-md">

@@ -1,18 +1,17 @@
 name: Release
 
-# Tag push publishes all-platform artifacts; workflow_dispatch packages a branch without
-# creating a Release.
+# A v* tag push publishes the GHCR image, the GitHub Release and all platform
+# packages. Branch pushes never publish anything.
 on:
   push:
     tags: ['v*']
-  workflow_dispatch:
 
 permissions:
   contents: write   # gh release create
   packages: write   # push ghcr.io image
 
 jobs:
-  # Version is resolved once here and shared by all three artifacts, so no platform can
+  # Version is resolved once here and shared by all artifacts, so no platform can
   # disagree about what it built.
   identity:
     runs-on: ubuntu-latest
@@ -30,17 +29,20 @@ jobs:
         name: Resolve version
         run: |
           set -euo pipefail
-          # web/package.json is the single source of truth (same as scripts/build-local-test.ps1);
-          # a v* tag wins over it.
+          # Release version comes from the tag (v0.01 -> 0.01). web/package.json
+          # is the default for local builds and is checked here to catch a
+          # forgotten version bump.
+          version="${GITHUB_REF_NAME#v}"
+          if [ -z "${version}" ]; then
+            echo "::error::release tag must look like v<version>, e.g. v0.01"
+            exit 1
+          fi
           base="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' web/package.json | head -n1)"
-          base="${base:-0.0.0}"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            version="${GITHUB_REF_NAME#v}"
-          else
-            version="${base}-dev.$(git rev-parse --short HEAD)"
+          if [ -n "${base}" ] && [ "${base}" != "${version}" ]; then
+            echo "::warning::tag version ${version} differs from web/package.json version ${base}"
           fi
           {
-            echo "version=$version"
+            echo "version=${version}"
             echo "commit=$(git rev-parse --short HEAD)"
             echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             # ghcr.io only accepts lowercase paths but github.repository keeps its case
@@ -48,7 +50,7 @@ jobs:
             # and get rejected at push time. Lowercase it.
             echo "image=ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           } >> "$GITHUB_OUTPUT"
-          echo "version=$version"
+          echo "version=${version}"
 
   build:
     needs: identity
@@ -126,6 +128,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: docker/setup-qemu-action@v3
+
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -140,12 +144,13 @@ jobs:
           images: ${{ needs.identity.outputs.image }}
           tags: |
             type=raw,value=${{ needs.identity.outputs.version }}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=latest
             type=sha,prefix=sha-
 
       - uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -184,6 +189,7 @@ jobs:
           set -eux
           gh release create "v${VERSION}" \
             --repo "${{ github.repository }}" \
+            --verify-tag \
             --title "v${VERSION}" \
             --generate-notes \
             artifacts/*.tar.gz artifacts/*.zip

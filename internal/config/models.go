@@ -310,8 +310,7 @@ type ReviewChannel struct {
 	SuspiciousThreshold float64            `json:"suspicious_threshold"`
 	BlockIfBelow        bool               `json:"block_if_below"`
 	CategoryThresholds  map[string]float64 `json:"category_thresholds,omitempty"`
-	QwenActions         map[string]string  `json:"qwen_actions,omitempty"`
-	Action              string             `json:"action"`
+	QwenActions         map[string]string  `json:"qwen_actions,omitempty"` // QwenGuard safety -> risk level (none|suspicious|risky)
 	Scopes              []string           `json:"scopes,omitempty"`
 	SupportsImages      bool               `json:"supports_images"`
 	MaxInputChars       int                `json:"max_input_chars"`
@@ -364,7 +363,7 @@ type LocalRule struct {
 	Name             string     `json:"name"`
 	Category         string     `json:"category"`
 	Severity         string     `json:"severity"`
-	Action           string     `json:"action"`
+	Enabled          bool       `json:"enabled"`
 	RiskLevel        string     `json:"risk_level"`
 	MatchType        string     `json:"match_type"`
 	Scopes           []string   `json:"scopes"`

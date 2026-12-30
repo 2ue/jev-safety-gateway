@@ -73,7 +73,6 @@ type compiledRule struct {
 	name             string
 	category         string
 	severity         string
-	action           review.Action
 	risk             review.RiskLevel
 	matchType        string
 	scopes           []review.Scope
@@ -97,8 +96,7 @@ var (
 func activeRules(rules []config.LocalRule) []config.LocalRule {
 	active := make([]config.LocalRule, 0, len(rules))
 	for _, r := range rules {
-		action := strings.ToLower(strings.TrimSpace(r.Action))
-		if action == "" || action == "off" {
+		if !r.Enabled {
 			continue
 		}
 		active = append(active, r)
@@ -130,7 +128,7 @@ func cachedEngine(key string, active []config.LocalRule) *Engine {
 	return e
 }
 
-// NewEngine compiles the active rules (action != off) sorted by sort_order.
+// NewEngine compiles the enabled rules sorted by sort_order.
 // Results are cached by a hash of the active rule set.
 func NewEngine(rules []config.LocalRule) *Engine {
 	active := activeRules(rules)
@@ -175,7 +173,6 @@ func ruleSetKey(rules []config.LocalRule) string {
 		writeStr(r.Name)
 		writeStr(r.Category)
 		writeStr(r.Severity)
-		writeStr(r.Action)
 		writeStr(r.RiskLevel)
 		writeStr(r.MatchType)
 		writeStrs(r.Scopes)
@@ -205,7 +202,6 @@ func compile(rules []config.LocalRule) *Engine {
 			name:             r.Name,
 			category:         r.Category,
 			severity:         r.Severity,
-			action:           review.Action(strings.ToLower(strings.TrimSpace(r.Action))),
 			matchType:        strings.ToLower(strings.TrimSpace(r.MatchType)),
 			ignoreQuoted:     r.IgnoreQuoted,
 			ignoreNegated:    r.IgnoreNegated,
@@ -215,9 +211,6 @@ func compile(rules []config.LocalRule) *Engine {
 			minMatches:       r.MinMatches,
 			routes:           append([]string(nil), r.Routes...),
 			exclusions:       make([]string, 0, len(r.Exclusions)),
-		}
-		if cr.action != review.ActionObserve && cr.action != review.ActionBlock {
-			continue
 		}
 		if cr.matchType == "" {
 			cr.matchType = "keywords"
@@ -236,11 +229,7 @@ func compile(rules []config.LocalRule) *Engine {
 		}
 		cr.risk = review.RiskLevel(strings.ToLower(strings.TrimSpace(r.RiskLevel)))
 		if cr.risk != review.RiskSuspicious && cr.risk != review.RiskRisky {
-			if cr.action == review.ActionBlock {
-				cr.risk = review.RiskRisky
-			} else {
-				cr.risk = review.RiskSuspicious
-			}
+			cr.risk = review.RiskSuspicious
 		}
 		for _, s := range r.Scopes {
 			sc := review.Scope(strings.ToLower(strings.TrimSpace(s)))
@@ -359,7 +348,6 @@ func (e *Engine) EvaluateWithOptions(texts map[review.Scope]string, path string,
 				RuleID:   r.id,
 				RuleName: r.name,
 				Category: r.category,
-				Action:   r.action,
 				Risk:     r.risk,
 				Severity: r.severity,
 				Scope:    sc,

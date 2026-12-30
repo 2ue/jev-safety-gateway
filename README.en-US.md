@@ -6,7 +6,7 @@
 
 **🛡️ Content-safety filtering gateway for LLM API traffic**
 
-[![Release](https://img.shields.io/github/v/release/dark-hxx/jev-safety-gateway?logo=github&label=release&color=4c6ef5)](https://github.com/dark-hxx/jev-safety-gateway/releases/latest)
+[![Release](https://img.shields.io/github/v/release/2ue/jev-safety-gateway?logo=github&label=release&color=4c6ef5)](https://github.com/2ue/jev-safety-gateway/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Vue 3](https://img.shields.io/badge/Vue-3-42b883?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
 [![SQLite](https://img.shields.io/badge/SQLite-no%20CGO-003B57?logo=sqlite&logoColor=white)](https://pkg.go.dev/modernc.org/sqlite)
@@ -47,9 +47,9 @@ flowchart LR
   - `/v1/images/*` (`prompt`), Gemini `:generateContent` (`contents[].parts[].text`)
   - unknown paths fall back to generic text collection, minimizing misses
 - ✅ **Anti-bypass hardening (pre-evaluation sanitization)** — strips client-injected context such as `<system-reminder>`, and decodes base64 segments in place before evaluation, so the safety signal is neither diluted nor smuggled past via encoding (base64 decode-before-check is on by default, toggleable in the console)
-- ✅ **Multi-channel review** — four independent provider modules: TypeSafe/JEV, OpenAI Moderations, Alibaba Cloud AI Safety Guardrail and self-hosted Qwen3Guard; multiple channels can be added per provider, with priority, weight, concurrency limit, timeout, failover and cooldown, managed, toggled and tested in the console
-- ✅ **Local rule pre-interception** — keyword / regex rules with boundary, quote, negation, discussion and exclusion context checks, independently switchable; supports single and batch create, batch update and batch delete; a `block` hit rejects immediately without calling the model, while an `observe` hit is recorded and review continues
-- ✅ **Unified risk levels and external contract** — unified `none / suspicious / risky / unavailable` risk levels and `allow / block / error` decisions, unified JSON error envelope and `X-Safety-*` response headers; supports `suspicious_action`, `fail_open`, `image_fail_policy`
+- ✅ **Pluggable multi-channel review** — channels are pluggable Provider adapters: the backend registry manages capabilities, defaults and validation, with built-in TypeSafe/JEV, OpenAI Moderations, Alibaba Cloud AI Safety Guardrail and self-hosted Qwen3Guard; multiple channels can be added per provider, with priority, weight, concurrency limit, timeout, failover and cooldown, managed, toggled and tested in the console; adding a channel only requires implementing and registering a Provider, with no policy or execution changes
+- ✅ **Local rule pre-interception** — keyword / regex rules with boundary, quote, negation, discussion and exclusion context checks, independently switchable; supports single and batch create, batch update and batch delete; rules only report risk observations (`suspicious` / `risky`): a `risky` hit is blocked by the policy layer without calling the model, while a `suspicious` hit is recorded and review continues under `suspicious_action`
+- ✅ **Detection / policy / execution layers** — detection (local rules + review channels) only emits `none / suspicious / risky / unavailable` risk observations; the policy layer produces the deterministic `Decision` (`allow / block / error`); execution (reverse proxy) only consumes decisions and forwards or returns 403/503/413; the external contract uses a unified JSON envelope and `X-Safety-*` headers and supports `suspicious_action`, `fail_open`, `image_fail_policy`
 - ✅ **Review scopes and image modes** — configurable review scopes (latest turn / current user / system prompt / user history / tool outputs); images support `exclude`, `mixed` and `separate` modes
 - ✅ **Independent switches** — local rules and LLM review can be toggled separately; turning off the master switch forwards everything directly
 - ✅ **Abuse protection** — per-source-IP sliding-window tracking; frequent attackers are temporarily banned, and banned requests are rejected outright without spending tokens
@@ -108,7 +108,7 @@ mkdir -p ./data ./geoip && sudo chown -R 10001:10001 ./data   # required on Linu
 docker run -d --name safety-gateway --restart unless-stopped \
   -p 8080:8080 -p 127.0.0.1:8081:8081 \
   -v "$PWD/data:/data" -v "$PWD/geoip:/geoip:ro" \
-  ghcr.io/dark-hxx/jev-safety-gateway:latest
+  ghcr.io/2ue/jev-safety-gateway:latest
 ```
 
 - The filtering proxy listens on `:8080` (nginx forwards here); the admin console listens on `127.0.0.1:8081` (**loopback only**)
@@ -126,7 +126,7 @@ Then point client traffic at the gateway (or route it through nginx, see `nginx/
 
 ## 📦 Installation
 
-Prebuilt packages and images are all on [GitHub Releases](https://github.com/dark-hxx/jev-safety-gateway/releases).
+Prebuilt packages are on [GitHub Releases](https://github.com/2ue/jev-safety-gateway/releases); Docker images are on [GHCR](https://github.com/2ue/jev-safety-gateway/pkgs/container/jev-safety-gateway).
 
 After installing, open `http://127.0.0.1:8081`, set the admin password → fill in the upstream URL → add at least one review channel, and you are serving traffic.
 
@@ -137,7 +137,7 @@ After installing, open `http://127.0.0.1:8081`, set the admin password → fill 
 **Option 2: `docker compose` (clone the source and build locally; easier to orchestrate alongside new-api etc.)**
 
 ```bash
-git clone https://github.com/dark-hxx/jev-safety-gateway.git
+git clone https://github.com/2ue/jev-safety-gateway.git
 cd jev-safety-gateway
 cp .env.example .env               # fill in upstream URL / admin password as needed
 mkdir -p ./data ./geoip
@@ -148,7 +148,7 @@ docker compose up -d --build
 The bundled `docker-compose.yml` already covers port mappings, the `./data` and `./geoip` bind mounts, and the log cap — edit `.env`, no need to touch it.
 
 - **The directory is mounted, not the single `.db` file**: SQLite runs in WAL mode, so committed data lives in the `-wal` until a checkpoint; mounting only the `.db` would leave `-wal` / `-shm` in the container's writable layer, discarded whenever the container is recreated. Backing up means archiving the whole `./data/` directory, and **you must never delete any single file inside it**.
-- To use the prebuilt image instead of building: replace the `build:` block with `image: ghcr.io/dark-hxx/safety-gateway:latest` and drop `args:` (this path has no `.env` hook, so the upstream URL / admin password can only be set in the console, and review channels are configured there too).
+- To use the prebuilt image instead of building: replace the `build:` block with `image: ghcr.io/2ue/jev-safety-gateway:latest` and drop `args:` (this path has no `.env` hook, so the upstream URL / admin password can only be set in the console, and review channels are configured there too). Image tags are the version (initially `0.01`), `latest` and `sha-<short commit>`, published automatically by GitHub Actions on `v*` tag pushes.
 - If your upstream lives in another compose project / container and the gateway cannot resolve it, see "Joining another compose project's network" in [docs/deployment.md](docs/deployment.md).
 
 Upgrading: `git pull && docker compose up -d --build`.
@@ -158,7 +158,7 @@ Upgrading: `git pull && docker compose up -d --build`.
 One command: it auto-detects the architecture, pulls the latest Release, and installs an auto-start service (re-run it to upgrade):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dark-hxx/jev-safety-gateway/master/deploy/linux/install-remote.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/2ue/jev-safety-gateway/master/deploy/linux/install-remote.sh | sudo bash
 ```
 
 <details>
@@ -166,9 +166,9 @@ curl -fsSL https://raw.githubusercontent.com/dark-hxx/jev-safety-gateway/master/
 
 ```bash
 # For ARM64 replace amd64 with arm64; set VER to the latest version on the Releases page
-VER=1.0.1
+VER=0.01
 curl -fL -o safety-gateway.tar.gz \
-  https://github.com/dark-hxx/jev-safety-gateway/releases/download/v${VER}/safety-gateway-${VER}-linux-amd64.tar.gz
+  https://github.com/2ue/jev-safety-gateway/releases/download/v${VER}/safety-gateway-${VER}-linux-amd64.tar.gz
 tar xzf safety-gateway.tar.gz && cd safety-gateway-${VER}-linux-amd64
 sudo ./install.sh
 ```
@@ -198,7 +198,7 @@ Download `safety-gateway-<version>-windows-amd64.zip`, extract it, and in an **A
 | `review_scopes` | Review scopes (`latest_turn` / `current_user` / `system` / `user_history` / `tool_results`) | `["latest_turn"]` |
 | `image_review_mode` | Image mode: `exclude` / `mixed` / `separate` | `exclude` |
 | `image_fail_policy` | Image review failure policy: `inherit` / `allow` / `error` | `inherit` |
-| `suspicious_action` | Handling of suspicious content: `allow` (observe) / `block` | `allow` |
+| `suspicious_action` | Policy-layer handling of `suspicious` risk observations: `allow` / `block` | `allow` |
 | `fail_open` | Whether to pass when review channels are unavailable | `true` |
 | `expose_review_details` | Include `categories` in error responses | `false` |
 | `check_response` | Also audit the upstream response body (enabling this stops streaming) | `false` |
@@ -249,11 +249,11 @@ Download `safety-gateway-<version>-windows-amd64.zip`, extract it, and in an **A
 | `path_allowlist_prefixes` | Comma-separated allowlist prefixes, unioned with the built-in endpoint table | `/v1/,/v1beta/` |
 | `abuse_count_unknown_path` | Count rejected unknown paths as abuse strikes | `false` |
 
-Review channels (`review_channels` table) and local rules (`local_rules` table) are not listed above; manage them from the console's Settings → Review Channels and Local Rules pages, or via the admin APIs `/api/review-channels` and `/api/local-rules`. Channels support TypeSafe/JEV, OpenAI, Alibaba Cloud AI Safety Guardrail and Qwen3Guard; local rules ship with 10 built-in templates, all disabled by default.
+Review channels (`review_channels` table) and local rules (`local_rules` table) are not listed above; manage them from the console's Settings → Review Channels and Local Rules pages, or via the admin APIs `/api/review-channels` and `/api/local-rules`. Channels support registered Providers including TypeSafe/JEV, OpenAI, Alibaba Cloud AI Safety Guardrail and Qwen3Guard (discover them via `GET /api/review-providers`); local rules ship with 10 built-in templates, all disabled by default.
 
 Channel-level settings also include `max_input_chars` (`0` inherits global `max_state_chars`; `>0` overrides per channel up to 200000, e.g. 100000 / 200000 for long-input channels), `input_overflow_policy` (`clamp` truncates and marks `input_clamped` in the audit attempt / `reject` skips that channel), `cooldown_sec` (`0` inherits the global defaults; `>0` overrides general/rate-limit/auth cooldowns for that channel, while `Retry-After` still wins), `rate_limit_rps` / `rate_limit_burst` (per-channel token bucket; 0 means unlimited; when exhausted the request fails over to another channel without waiting), `new_api_keys` / `remove_api_keys` (one channel can store up to `review_channel_max_api_keys` (default 20) API keys rotated per request; a key returning 401/403/429 is cooled down individually and the next key is tried automatically; changing provider or base URL clears saved keys) and `scopes`.
 
-Evaluation logic: local rules first evaluate keyword/regex rules with context conditions; a `block` hit returns 403 immediately. Otherwise text and images are extracted according to the review scopes and sent to enabled review channels. TypeSafe/JEV sends a `noul` question and returns a 0–1 score (closer to 1 = safer); OpenAI / Alibaba Cloud / Qwen3Guard responses are normalized to `none / suspicious / risky`. The final aggregation order is `block > unavailable/input-too-long > observe > allow`; a block returns **403** with the unified error envelope:
+Evaluation logic: the detection layer first evaluates local keyword/regex rules with context conditions and emits risk observations (`suspicious` / `risky`); a `risky` hit is blocked directly by the policy layer and skips the model. Otherwise text and images are extracted according to the review scopes and sent to enabled review channels. TypeSafe/JEV sends a `noul` question and returns a 0–1 score (closer to 1 = safer); OpenAI / Alibaba Cloud / Qwen3Guard responses are normalized to `none / suspicious / risky`. The policy layer aggregates in the order `risky > unavailable/input-too-long > suspicious > allow`: `risky` always blocks, while `suspicious_action` decides whether `suspicious` is allowed or returns 403. A block returns **403** with the unified error envelope:
 
 ```json
 {
@@ -275,7 +275,7 @@ See [docs/api/status-codes.md](docs/api/status-codes.md) for the full status-cod
 
 - **Configurable review scopes** — by default only the newest user turn is evaluated, without the system prompt or history, so harmful content can't be diluted; extend to current user, system prompt, user history, tool outputs, etc. in the console
 - **Automatic pre-evaluation sanitization** — strips `<system-reminder>` injected context and decodes long base64 runs to prevent bypass (toggleable in the console)
-- **Local rule pre-interception** — keyword/regex rules with boundary, quote, negation, discussion and exclusion context checks; a `block` hit rejects without calling the model, an `observe` hit is recorded and review continues
+- **Local rule pre-interception** — keyword/regex rules with boundary, quote, negation, discussion and exclusion context checks; a `risk_level=risky` hit rejects without calling the model, a `risk_level=suspicious` hit is recorded and review continues, with the policy layer applying `suspicious_action`
 - **Three image modes** — `exclude` drops images, `mixed` sends text and images together, `separate` reviews text and images in separate passes; image failure policy is `inherit` / `allow` / `error`
 - **If no text can be extracted, forward as-is** — bytes untouched; SSE / chunked / large files (> `inspect_max_body_bytes`, default 8 MiB) are unaffected
 - **`max_state_chars` defaults to 16000** — this is the global default cap; a channel can override it via `max_input_chars` up to 100000 / 200000 (`0` inherits the global value). Raise the channel `timeout_ms` and `review_queue_timeout_ms` when increasing it. Local rules use an independent `local_rules_max_scan_chars` (default 500000, no fixed upper bound) and are unaffected by LLM channel limits; chunking is still not implemented, see the [future roadmap](docs/features/future-roadmap.md)
@@ -410,14 +410,14 @@ cmd/safety-gateway/        entrypoint, env bootstrap; Windows service entry (ent
 internal/config/           SQLite store: settings, review channels, local rules, logs, stats
 internal/extract/          text and image extraction by API path and review scope
 internal/localrules/       local rule engine (keyword/regex, context checks, templates)
-internal/review/           review core: types, provider interface, registry, orchestration, policy, contract
+internal/review/           review core: types, provider interface & registry, orchestration, policy layer, contract
   typesafe/                TypeSafe / JEV provider
   openai/                  OpenAI Moderations provider
   aliyun/                  Alibaba Cloud AI Safety Guardrail provider (ACS3 signing)
   qwenguard/               self-hosted Qwen3Guard provider
 internal/verdictcache/     review verdict dedup cache
 internal/audit/            asynchronous batched audit log writer
-internal/proxy/            filtering reverse proxy (local rules → review → pass/block)
+internal/proxy/            execution layer: filtering reverse proxy (consumes Decision → forward/403/503)
 internal/logx/             logging (SAFETY_LOG_FILE file output + size-based rotation)
 internal/admin/            admin API + password auth + embedded console
 internal/server/           two-listener assembly (proxy :8080 / console 127.0.0.1:8081)

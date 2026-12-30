@@ -2,18 +2,21 @@
 
 按版本汇总项目变更，最新版本在前。
 
-## 未发布（多渠道审核与本地规则）
+## v0.01
+
+> 版本号自 `v0.01` 重新初始化；下方 `v1.0.1` / `v1.0.0` 为历史版本记录。
 
 ### 新增
 
-- 多渠道审核：内置 TypeSafe/JEV、OpenAI Moderations、阿里云 AI 安全围栏、自建 Qwen3Guard 四类 provider；渠道支持优先级、权重、并发上限、超时、故障切换、冷却与测试。
-- 本地规则前置拦截：关键词/正则规则支持边界、引用、否定、讨论、排除、窗口与 `min_matches`，内置 10 个默认关闭的模板；命中 `block` 短路不调用模型，命中 `observe` 记录后继续送审。
+- 可插拔多渠道审核：渠道作为 Provider 适配器接入，统一 `Name` / `Capabilities` / `NormalizeConfig` / `ValidateConfig` / `Review` 契约与注册表，内置 TypeSafe/JEV、OpenAI Moderations、阿里云 AI 安全围栏、自建 Qwen3Guard；新增 `GET /api/review-providers` 供控制台动态发现，新增渠道只需实现并注册 Provider，无需修改策略层或执行层；渠道支持优先级、权重、并发上限、超时、故障切换、冷却与测试。
+- 检测 / 策略 / 执行分层：检测层（本地规则 + 审核渠道）只输出 `RiskLevel` 风险观测；策略层（`review.Aggregate`）统一产出确定 `Decision`（`allow` / `block` / `error`）；执行层（反向代理）只消费 `Decision` 执行转发、403 与 503/413。
+- 本地规则前置拦截：关键词/正则规则支持边界、引用、否定、讨论、排除、窗口与 `min_matches`，内置 10 个默认停用的模板；规则使用独立 `enabled` 开关与 `risk_level`（`suspicious` / `risky`），不再有 `action` 字段；命中 `risky` 短路不调用模型，命中 `suspicious` 记录后继续送审并由 `suspicious_action` 统一决定。
 - 统一风险等级（`none` / `suspicious` / `risky` / `unavailable`）与对外契约：统一错误包络、稳定错误码、`X-Safety-*` 响应头；新增 `docs/api/status-codes.md` 与 `docs/api/integration-guide.md`。
 - 审查范围可配置（最新一轮 / 全部对话 / 系统提示 / 工具输出等）；图片支持 `exclude` / `mixed` / `separate` 三种模式与 `image_fail_policy`。
 - 本地规则与大模型审核独立开关；`suspicious_action`、`fail_open`、`expose_review_details`、`trusted_proxies`、`log_retention_days` 等策略项。
 - 控制台新增「本地规则」页、审核渠道管理、审查范围/图片模式配置；审计页新增来源/渠道/规则/风险/分类筛选与详情展示；仪表盘与 IP 分析新增风险分布、来源分布、规则命中与渠道使用统计。
-- 本地规则批量操作：新增 `POST /api/local-rules/batch-create`、`batch-update`、`batch-delete`；控制台支持多选后批量设为拦截/观察/停用、批量修改字段、批量删除，以及按行批量新增关键词/正则规则。
-- 控制台新增「接入文档」左侧菜单页：快速接入、统一响应与状态码、四类审核渠道配置（明确区分阿里云 AI 安全围栏与自建 Qwen3Guard）、本地规则批量 API、审查范围/图片模式、审计排障与上线检查清单，并提供完整 Markdown 文档下载。
+- 本地规则批量操作：新增 `POST /api/local-rules/batch-create`、`batch-update`、`batch-delete`；控制台支持多选后批量设置风险等级（`suspicious` / `risky`）、批量启用/停用、批量修改字段、批量删除，以及按行批量新增关键词/正则规则。
+- 控制台新增「接入文档」左侧菜单页：快速接入、统一响应与状态码、可插拔审核渠道（Provider）配置与扩展说明（含阿里云 AI 安全围栏与自建 Qwen3Guard）、本地规则批量 API、审查范围/图片模式、审计排障与上线检查清单，并提供完整 Markdown 文档下载。
 - 审核渠道支持同一 provider 配置多个渠道；禁用状态允许先保存占位配置（如阿里云暂未填 AccessKey、自建 Qwen 暂未启动），启用时再校验完整 provider 配置。
 - 管理 API 新增 `/api/review-channels`、`/api/local-rules`（含 preview/templates/import/export）、`/api/logs/facets`、`/api/logs/export-token` 等；管理响应增加安全头、CSP、1 MiB 请求体限制、登录限速、会话上限与一次性导出 token。
 - 全局与渠道级配置抽离：全局新增 `dedup_max_entries`（默认 100000）、`review_cooldown_sec`（30）、`review_cooldown_rate_limit_sec`（60）、`review_cooldown_auth_sec`（300）、`review_retry_after_max_sec`（600）；渠道新增 `cooldown_sec`（0 继承全局，>0 覆盖常规/限流/鉴权冷却，`Retry-After` 优先）。
@@ -26,8 +29,14 @@
 - 渠道级限流与半开探测：新增渠道 `rate_limit_rps` / `rate_limit_burst` 令牌桶（超出时直接标记 `rate_limited` 并故障切换，不排队等待）；渠道冷却到期后只放行一个半开探测请求，探测期间其他请求记录 `half_open` 并切换渠道，成功恢复、失败重新冷却；健康接口返回 `half_open` 与每 Key 状态。
 - 新增后续改造路线文档 [docs/features/future-roadmap.md](docs/features/future-roadmap.md)，记录分片、消息级/分片缓存、Redis、开源库评估、同类项目借鉴与压测计划。
 
+### 发布
+
+- 初始版本号设为 `0.01`；`.github/workflows/release.yml` 仅在推送 `v*` 标签时触发，自动构建 `linux/amd64` / `linux/arm64` Docker 镜像并推送至 `ghcr.io/2ue/jev-safety-gateway`（`0.01`、`latest`、`sha-<短提交>`），同时生成三平台发布包与 GitHub Release。
+
 ### 改进与修复
 
+- 本地规则与渠道配置移除 `action` 语义：本地规则使用独立的 `enabled` 开关与 `risk_level`（`suspicious` / `risky`，默认 `suspicious`），渠道只输出风险观测；旧库迁移将 `local_rules.action='block'` 转为 `risk_level='risky'`、`action='observe'` 转为 `risk_level='suspicious'`、`action='off'` 转为 `enabled=0` 且 `risk_level='suspicious'`；旧 `qwen_actions` 值 `allow/observe/block` 在适配器中兼容映射为 `none/suspicious/risky`。控制台表格/表单/批量新增/批量编辑/批量操作、导入导出、模板（默认 `enabled=false`、`risk_level=suspicious`）及 API 文档同步调整。
+- Provider 配置默认值统一由 `NormalizeConfig` 产出，控制台按 `GET /api/review-providers` 动态渲染渠道表单；本地规则预览按策略层 `Aggregate` 返回 `decision` 与 `risk_level`。
 - 模块与命名中性化：Go module 改为 `safety-gateway`，入口改为 `cmd/safety-gateway`，二进制/服务名改为 `safety-gateway`，环境变量统一为 `SAFETY_*`；移除旧 `internal/jev`、`internal/scorecache` 与 JEV 密钥池。
 - 审核结果去重缓存改为 `internal/verdictcache`，缓存 key 覆盖渠道配置哈希；审计写入改为异步批量 `internal/audit`。
 - 相同内容去重增加并发合并：并发相同送审内容只触发一次渠道调用，等待者复用结果；失败不缓存，主请求取消时等待者自动接管。

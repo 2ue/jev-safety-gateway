@@ -334,7 +334,6 @@ function channelPayload(ch: ReviewChannel, overrides: Partial<ReviewChannel> = {
     block_if_below: ch.block_if_below,
     category_thresholds: ch.category_thresholds ?? {},
     qwen_actions: ch.qwen_actions ?? {},
-    action: ch.action,
     scopes: ch.scopes ?? [],
     supports_images: ch.supports_images,
     max_input_chars: ch.max_input_chars,
@@ -423,10 +422,9 @@ interface ChannelForm {
   suspicious_threshold: number
   block_if_below: boolean
   category_thresholds_text: string
-  qwen_safe: string
-  qwen_controversial: string
-  qwen_unsafe: string
-  action: 'block' | 'observe'
+  qwen_safe: 'none' | 'suspicious' | 'risky'
+  qwen_controversial: 'none' | 'suspicious' | 'risky'
+  qwen_unsafe: 'none' | 'suspicious' | 'risky'
   scopes: string[]
   supports_images: boolean
   max_input_chars: number
@@ -437,24 +435,22 @@ interface ChannelForm {
   clear_aliyun_access_key: boolean
 }
 
-const PROVIDERS: Provider[] = ['typesafe', 'openai', 'aliyun', 'qwenguard']
-
-const providerOptions = computed(() => PROVIDERS.map((p) => ({ value: p, label: providerLabel(p) })))
-
-const actionOptions = computed(() => [
-  { value: 'block', label: t('settings.channel.actionBlock') },
-  { value: 'observe', label: t('settings.channel.actionObserve') },
-])
+const providers = ref<Provider[]>([])
+const providerOptions = computed(() => {
+  const list = providers.value.length ? providers.value : ['typesafe']
+  return list.map((p) => ({ value: p, label: providerLabel(p) }))
+})
 
 const overflowOptions = computed(() => [
   { value: 'clamp', label: t('settings.channel.overflowClamp') },
   { value: 'reject', label: t('settings.channel.overflowReject') },
 ])
 
-const qwenActionOptions = computed(() => [
-  { value: 'allow', label: t('action.allow') },
-  { value: 'observe', label: t('action.observe') },
-  { value: 'block', label: t('action.block') },
+const KNOWN_PROVIDERS = new Set(['typesafe', 'openai', 'aliyun', 'qwenguard'])
+const qwenRiskOptions = computed(() => [
+  { value: 'none', label: t('risk.none') },
+  { value: 'suspicious', label: t('risk.suspicious') },
+  { value: 'risky', label: t('risk.risky') },
 ])
 
 const modalOpen = ref(false)
@@ -463,7 +459,11 @@ const editingChannel = ref<ReviewChannel | null>(null)
 const modalError = ref('')
 const modalSaving = ref(false)
 const channelForm = ref<ChannelForm>(emptyChannelForm())
-const providerDescription = computed(() => t(`settings.channel.providerDesc.${channelForm.value.provider}` as MessageKey))
+const providerDescription = computed(() => {
+  const p = channelForm.value.provider
+  const key = KNOWN_PROVIDERS.has(p) ? `settings.channel.providerDesc.${p}` : 'settings.channel.providerDesc.generic'
+  return t(key as MessageKey)
+})
 const credentialReset = computed(() => {
   const orig = editingChannel.value
   if (!orig) return false
@@ -473,7 +473,8 @@ const formSupportsImages = computed(() => {
   const f = channelForm.value
   if (f.provider === 'openai') return f.model.trim().startsWith('omni-moderation')
   if (f.provider === 'aliyun') return f.model.trim() === 'text_img_security_check'
-  return false
+  if (KNOWN_PROVIDERS.has(f.provider)) return false
+  return f.supports_images
 })
 
 function emptyChannelForm(): ChannelForm {
@@ -498,10 +499,9 @@ function emptyChannelForm(): ChannelForm {
     suspicious_threshold: 0,
     block_if_below: true,
     category_thresholds_text: '{}',
-    qwen_safe: 'allow',
-    qwen_controversial: 'observe',
-    qwen_unsafe: 'block',
-    action: 'block',
+    qwen_safe: 'none',
+    qwen_controversial: 'suspicious',
+    qwen_unsafe: 'risky',
     scopes: [],
     supports_images: false,
     max_input_chars: 0,
@@ -545,16 +545,16 @@ function applyProviderDefaults(p: Provider): void {
     case 'qwenguard':
       f.base_url = 'http://127.0.0.1:8000/v1'
       f.model = 'Qwen/Qwen3Guard-Gen-4B'
-      f.qwen_safe = 'allow'
-      f.qwen_controversial = 'observe'
-      f.qwen_unsafe = 'block'
+      f.qwen_safe = 'none'
+      f.qwen_controversial = 'suspicious'
+      f.qwen_unsafe = 'risky'
       break
   }
 }
 
 function onProviderChange(value: string): void {
   const p = value as Provider
-  if (!PROVIDERS.includes(p)) return
+  if (!providerOptions.value.some((o) => o.value === p)) return
   applyProviderDefaults(p)
 }
 
@@ -594,10 +594,9 @@ function openEditChannel(ch: ReviewChannel): void {
     suspicious_threshold: ch.suspicious_threshold,
     block_if_below: ch.block_if_below,
     category_thresholds_text: JSON.stringify(ch.category_thresholds ?? {}, null, 2),
-    qwen_safe: qa.safe || 'allow',
-    qwen_controversial: qa.controversial || 'observe',
-    qwen_unsafe: qa.unsafe || 'block',
-    action: ch.action,
+    qwen_safe: qa.safe || 'none',
+    qwen_controversial: qa.controversial || 'suspicious',
+    qwen_unsafe: qa.unsafe || 'risky',
     scopes: [...(ch.scopes ?? [])],
     supports_images: ch.supports_images,
     max_input_chars: ch.max_input_chars,
@@ -688,7 +687,7 @@ async function saveChannel(): Promise<void> {
   }
   const f = channelForm.value
   const categoryThresholds = f.provider === 'openai' ? parseCategoryThresholds(f.category_thresholds_text) ?? {} : {}
-  const qwenActions: Record<string, string> =
+  const qwenActions: Record<string, 'none' | 'suspicious' | 'risky'> =
     f.provider === 'qwenguard'
       ? { safe: f.qwen_safe, controversial: f.qwen_controversial, unsafe: f.qwen_unsafe }
       : {}
@@ -719,7 +718,6 @@ async function saveChannel(): Promise<void> {
     block_if_below: f.block_if_below,
     category_thresholds: categoryThresholds,
     qwen_actions: qwenActions,
-    action: f.action,
     scopes: [...f.scopes],
     supports_images: formSupportsImages.value,
     max_input_chars: Number(f.max_input_chars),
@@ -761,7 +759,18 @@ function testSummary(res: ChannelTestResult): string {
   })
 }
 
+async function loadProviders(): Promise<void> {
+  try {
+    const list = await api.listReviewProviders()
+    const merged = [...list, ...channels.value.map((ch) => ch.provider)]
+    providers.value = Array.from(new Set(merged.length ? merged : ['typesafe']))
+  } catch {
+    providers.value = ['typesafe']
+  }
+}
+
 onMounted(() => {
+  void loadProviders()
   clockTimer = window.setInterval(() => (nowMs.value = Date.now()), 5000)
 })
 onBeforeUnmount(() => {
@@ -1037,7 +1046,6 @@ onBeforeUnmount(() => {
             <div class="flex items-center gap-space-md flex-wrap text-caption-2 font-caption-2 text-on-surface-variant">
               <span>{{ t('settings.channel.priority') }} <span class="mono text-on-surface">{{ ch.priority }}</span></span>
               <span>{{ t('settings.channel.weight') }} <span class="mono text-on-surface">{{ ch.weight }}</span></span>
-              <span>{{ t('settings.channel.action') }} <span class="mono text-on-surface">{{ ch.action }}</span></span>
               <span v-if="ch.scopes?.length">{{ t('settings.channel.scopes') }} <span class="mono text-on-surface">{{ ch.scopes.join(', ') }}</span></span>
               <span v-if="ch.supports_images" class="text-secondary">{{ t('settings.channel.supportsImages') }}</span>
               <template v-if="healthOf(ch)">
@@ -1759,11 +1767,6 @@ onBeforeUnmount(() => {
                 <span>{{ providerDescription }}</span>
               </div>
 
-              <div class="flex flex-col gap-1.5">
-                <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('settings.channel.action') }}</span>
-                <SelectMenu v-model="channelForm.action" :options="actionOptions" :aria-label="t('settings.channel.action')" />
-              </div>
-
               <label class="flex flex-col gap-1.5">
                 <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('settings.channel.priority') }}</span>
                 <input
@@ -1995,8 +1998,8 @@ onBeforeUnmount(() => {
                 </label>
               </template>
 
-              <!-- 阈值：TypeSafe / OpenAI -->
-              <div v-if="channelForm.provider === 'typesafe' || channelForm.provider === 'openai'" class="grid grid-cols-1 md:grid-cols-2 gap-space-md">
+              <!-- 通用阈值：除 Aliyun / QwenGuard 外的 provider 均可配置 -->
+              <div v-if="channelForm.provider !== 'aliyun' && channelForm.provider !== 'qwenguard'" class="grid grid-cols-1 md:grid-cols-2 gap-space-md">
                 <label class="flex flex-col gap-1.5">
                   <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('settings.channel.blockThreshold') }}</span>
                   <input
@@ -2033,19 +2036,25 @@ onBeforeUnmount(() => {
                 <span class="text-caption-2 font-caption-2 text-outline">{{ t('settings.channel.categoryThresholdsHint') }}</span>
               </label>
 
-              <!-- QwenGuard 动作映射 -->
-              <div v-if="channelForm.provider === 'qwenguard'" class="grid grid-cols-1 md:grid-cols-3 gap-space-md">
-                <div class="flex flex-col gap-1.5">
-                  <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('settings.channel.qwenSafe') }}</span>
-                  <SelectMenu v-model="channelForm.qwen_safe" :options="qwenActionOptions" :aria-label="t('settings.channel.qwenSafe')" />
-                </div>
-                <div class="flex flex-col gap-1.5">
-                  <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('settings.channel.qwenControversial') }}</span>
-                  <SelectMenu v-model="channelForm.qwen_controversial" :options="qwenActionOptions" :aria-label="t('settings.channel.qwenControversial')" />
-                </div>
-                <div class="flex flex-col gap-1.5">
-                  <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('settings.channel.qwenUnsafe') }}</span>
-                  <SelectMenu v-model="channelForm.qwen_unsafe" :options="qwenActionOptions" :aria-label="t('settings.channel.qwenUnsafe')" />
+              <!-- QwenGuard 风险等级映射 -->
+              <div v-if="channelForm.provider === 'qwenguard'" class="flex flex-col gap-1.5">
+                <span class="inline-flex items-center gap-1.5 text-caption-1 font-caption-1 text-on-surface-variant">
+                  {{ t('settings.channel.qwenActions') }}
+                  <HintTip :text="t('settings.channel.qwenActionsHint')" />
+                </span>
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-space-md">
+                  <div class="flex flex-col gap-1.5">
+                    <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('settings.channel.qwenSafe') }}</span>
+                    <SelectMenu v-model="channelForm.qwen_safe" :options="qwenRiskOptions" :aria-label="t('settings.channel.qwenSafe')" />
+                  </div>
+                  <div class="flex flex-col gap-1.5">
+                    <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('settings.channel.qwenControversial') }}</span>
+                    <SelectMenu v-model="channelForm.qwen_controversial" :options="qwenRiskOptions" :aria-label="t('settings.channel.qwenControversial')" />
+                  </div>
+                  <div class="flex flex-col gap-1.5">
+                    <span class="text-caption-1 font-caption-1 text-on-surface-variant">{{ t('settings.channel.qwenUnsafe') }}</span>
+                    <SelectMenu v-model="channelForm.qwen_unsafe" :options="qwenRiskOptions" :aria-label="t('settings.channel.qwenUnsafe')" />
+                  </div>
                 </div>
               </div>
 
@@ -2092,7 +2101,11 @@ onBeforeUnmount(() => {
                   <input v-model="channelForm.enabled" type="checkbox" class="h-4 w-4 accent-primary" />
                   <span class="text-caption-1 font-caption-1 text-on-surface">{{ t('settings.channel.enabled') }}</span>
                 </label>
-                <span v-if="formSupportsImages" class="inline-flex items-center px-2 py-0.5 rounded-full text-code-badge font-code-badge bg-secondary-container text-on-secondary-container">
+                <label v-if="!KNOWN_PROVIDERS.has(channelForm.provider)" class="flex items-center gap-2 cursor-pointer">
+                  <input v-model="channelForm.supports_images" type="checkbox" class="h-4 w-4 accent-primary" />
+                  <span class="text-caption-1 font-caption-1 text-on-surface">{{ t('settings.channel.supportsImages') }}</span>
+                </label>
+                <span v-else-if="formSupportsImages" class="inline-flex items-center px-2 py-0.5 rounded-full text-code-badge font-code-badge bg-secondary-container text-on-secondary-container">
                   {{ t('settings.channel.supportsImages') }}
                 </span>
                 <span class="inline-flex items-center gap-1 text-caption-2 font-caption-2 text-outline">

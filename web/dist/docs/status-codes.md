@@ -16,7 +16,7 @@
 
 | 情况 | 响应来源 | 是否带统一错误包络 |
 | --- | --- | --- |
-| 放行（无风险 / 可疑观察 / 观察型风险 / 审核不可用但 fail-open） | 上游响应原样透传 | 否；仅追加 `X-Safety-*` 响应头 |
+| 放行（无风险 / 可疑放行 / 审核不可用但 fail-open） | 上游响应原样透传 | 否；仅追加 `X-Safety-*` 响应头 |
 | 内容拦截（本地规则或大模型渠道） | 网关生成 | 是，HTTP 403 |
 | 审核不可用且 fail-closed | 网关生成 | 是，HTTP 503 |
 | 送审文本超限且策略为 reject | 网关生成 | 是，HTTP 413 |
@@ -31,9 +31,10 @@
 | --- | --- | --- |
 | 风险等级 `risk_level` | `none` / `suspicious` / `risky` / `unavailable` | 无风险 / 可疑 / 风险 / 审核不可用 |
 | 决策 `decision` | `allow` / `block` / `error` | 放行 / 内容拦截 / 网关错误（非内容拦截） |
-| 动作 `action`（内部来源） | `allow` / `observe` / `block` | 单个来源的处置；`observe` 只记录不直接拦截 |
+| 检测观测（检测层） | `none` / `suspicious` / `risky` / `unavailable` | 本地规则与审核渠道 Provider 只输出风险观测，不携带处置动作 |
+| 策略决策（策略层） | `allow` / `block` / `error` | 策略层结合 `suspicious_action`、`fail_open`、`image_fail_policy` 统一产出；执行层只消费该决策 |
 
-> 外部调用方只需关注 `decision`、`risk_level`、`error.code` 与 HTTP 状态码；`action` 是内部来源语义，不直接出现在响应体中。
+> 外部调用方只需关注 `decision`、`risk_level`、`error.code` 与 HTTP 状态码；内部检测层不再有 `allow/observe/block` 动作字段。
 
 ### 1.3 统一错误包络
 
@@ -139,8 +140,7 @@ Cache-Control: no-store
 | 场景 | `X-Safety-Decision` | `X-Safety-Risk` | `X-Safety-Gateway` | `X-Safety-Score` |
 | --- | --- | --- | --- | --- |
 | 放行·无风险 | `allow` | `none` | `allow` | 有数值分数时出现 |
-| 放行·可疑观察 | `allow` | `suspicious` | `allow` | 有数值分数时出现 |
-| 放行·观察型风险 | `allow` | `risky` | `allow` | 有数值分数时出现 |
+| 放行·可疑（`suspicious_action=allow`） | `allow` | `suspicious` | `allow` | 有数值分数时出现 |
 | 放行·审核不可用（fail-open） | `allow` | `unavailable` | `allow` | 不出现 |
 | 403 风险拦截 | `block` | `risky` | `blocked` | 有数值分数时出现 |
 | 403 可疑拦截 | `block` | `suspicious` | `blocked` | 有数值分数时出现 |
@@ -157,8 +157,7 @@ Cache-Control: no-store
 | 场景 | HTTP | `type` | `code` | `risk_level` | `decision` | `retryable` | `X-Safety-Gateway` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 放行（无风险） | 上游状态码（通常 200） | — | — | `none` | `allow` | — | `allow` |
-| 可疑观察放行 | 上游状态码 | — | — | `suspicious` | `allow` | — | `allow` |
-| 观察型风险放行 | 上游状态码 | — | — | `risky` | `allow` | — | `allow` |
+| 可疑放行（`suspicious_action=allow`） | 上游状态码 | — | — | `suspicious` | `allow` | — | `allow` |
 | 审核不可用但 fail-open | 上游状态码 | — | — | `unavailable` | `allow` | — | `allow` |
 | 风险拦截（本地规则或模型） | 403 | `safety_block` | `content_blocked` | `risky` | `block` | false | `blocked` |
 | 可疑拦截 | 403 | `safety_block` | `content_suspicious` | `suspicious` | `block` | false | `blocked` |
@@ -196,7 +195,7 @@ X-Safety-Score: 0.9821
 X-Safety-Contract-Version: 1
 ```
 
-#### 5.1.2 可疑观察放行
+#### 5.1.2 可疑放行（`suspicious_action=allow`）
 
 `suspicious_action=allow`（默认）时，可疑结果不拦截，仅通过响应头告知：
 
@@ -210,20 +209,9 @@ X-Safety-Score: 0.5512
 X-Safety-Contract-Version: 1
 ```
 
-#### 5.1.3 观察型风险放行
+#### 5.1.3 `risky` 观测不放行
 
-渠道配置 `action=observe` 时，即使渠道判定为风险（`risky`）也只记录不拦截：
-
-```http
-HTTP/1.1 200 OK
-X-Safety-Request-Id: req_0123456789ab
-X-Safety-Decision: allow
-X-Safety-Risk: risky
-X-Safety-Gateway: allow
-X-Safety-Contract-Version: 1
-```
-
-> 注意：`X-Safety-Risk: risky` 且 `X-Safety-Decision: allow` 是合法的「观察放行」组合；调用方若需要更严格策略，可自行按 `X-Safety-Risk` 处理，或把渠道 `action` 改为 `block`。
+检测层（本地规则或审核渠道）返回 `risky` 时，策略层一律判定 `decision=block` 并返回 403 `content_blocked`；不会出现 `X-Safety-Risk: risky` + `X-Safety-Decision: allow` 的放行组合。
 
 #### 5.1.4 审核不可用但 fail-open
 
@@ -238,7 +226,7 @@ X-Safety-Gateway: allow
 X-Safety-Contract-Version: 1
 ```
 
-> 若同时存在本地规则 `observe` 命中，`X-Safety-Risk` 取较高风险（`suspicious` 或 `risky`），审计 `detail` 保留 `unavailable` 标记。
+> 若同时存在本地规则 `suspicious` 命中，`X-Safety-Risk` 取较高风险（`suspicious` 或 `unavailable`），审计 `detail` 保留 `unavailable` 标记；本地 `risky` 命中会在调用模型前直接拦截，不进入 fail-open。
 
 #### 5.1.5 网关关闭 / 审核关闭
 
@@ -249,9 +237,9 @@ X-Safety-Contract-Version: 1
 
 **触发条件**（任一）：
 
-- 本地规则 `action=block` 命中，且规则 `risk_level=risky`（默认）。
-- 大模型渠道判定 `risky` 且 `action=block`（TypeSafe 超阈值、OpenAI `flagged`/超阈值、阿里云 `block`/`mask`、QwenGuard `Unsafe` 且映射为 `block`）。
-- 多个来源聚合后最高风险为 `risky` 且任一来源 `action=block`。
+- 本地规则命中且 `risk_level=risky`。
+- 审核渠道返回 `risky` 观测（TypeSafe 超阈值、OpenAI `flagged`/超阈值、阿里云 `block`/`mask`、QwenGuard `Unsafe` 且 `qwen_actions.unsafe` 映射为 `risky`）。
+- 多个来源聚合后任一来源为 `risky`。
 
 **响应示例**：
 
@@ -289,9 +277,7 @@ X-Safety-Contract-Version: 1
 
 **触发条件**（任一）：
 
-- `suspicious_action=block` 且最终风险为 `suspicious`（本地规则 `observe`、渠道 `watch`/`Controversial`/可疑分数区间、渠道 `action=observe` 且风险为 `suspicious`）。
-- 本地规则 `action=block` 且规则 `risk_level=suspicious`。
-- 渠道 `action=block` 但渠道判定风险为 `suspicious`（如阿里云 `watch` 被配置为 block、QwenGuard `Controversial` 映射为 block）。
+- `suspicious_action=block` 且最终风险为 `suspicious`（本地规则 `risk_level=suspicious`、渠道 `watch`/`Controversial`/可疑分数区间，或 QwenGuard 将 `Controversial` 映射为 `suspicious`）。
 
 **响应示例**：
 
@@ -478,7 +464,7 @@ X-Safety-Contract-Version: 1
 ```
 
 - 遵循 `Retry-After` 等待后重试；封禁期间重试仍返回 429。
-- 本地规则 `block` 与模型 `block` 均计入滥用次数；`observe` 不计入。
+- 任何导致 403 内容拦截（`content_blocked` / `content_suspicious`）的本地规则或模型观测均计入滥用次数；仅 `suspicious` 放行不计入。
 
 ### 5.8 429 `ip_blocked_by_rule`（IP 规则封禁）
 
@@ -623,32 +609,34 @@ X-Safety-Contract-Version: 1
 
 ## 6. 风险等级与来源映射
 
-### 6.1 各来源 → 风险等级 / 动作
+### 6.1 各来源 → 风险等级
 
-| 来源 | 判定 | 风险等级 | 动作 | 备注 |
-| --- | --- | --- | --- | --- |
-| 本地规则 | 无命中 | `none` | `allow` | — |
-| 本地规则 | `action=observe` 命中 | 规则 `risk_level`（默认 `suspicious`） | `observe` | 继续大模型审核（若开启） |
-| 本地规则 | `action=block` 命中 | 规则 `risk_level`（默认 `risky`） | `block` | 短路，不调用模型 |
-| TypeSafe | `noul` 未达阈值 | `none` | `allow` | `Score=noul` |
-| TypeSafe | 达到可疑区间 | `suspicious` | `observe` | `suspicious_threshold > 0` 时 |
-| TypeSafe | 达到拦截阈值 | `risky` | `block` | `block_if_below` 决定方向 |
-| OpenAI | 未 flagged 且分数低于可疑阈值 | `none` | `allow` | `Score=最高分类分数` |
-| OpenAI | 分数在可疑区间 | `suspicious` | `observe` | `suspicious_threshold` |
-| OpenAI | `flagged=true` 或分类为 true 或分数 ≥ 阈值 | `risky` | `block` | `category_thresholds` 可覆盖 |
-| 阿里云 | `pass` 且 `Level` 为 `low`/`none`/空 | `none` | `allow` | `Score=nil` |
-| 阿里云 | `watch`，或 `pass` 且 `Level=medium` | `suspicious` | `observe` | `Score=nil` |
-| 阿里云 | `block` / `mask` | `risky` | `block` | `Score=nil` |
-| QwenGuard | `Safe` | `none` | `allow`（`qwen_actions.safe`） | `Score=nil` |
-| QwenGuard | `Controversial` | `suspicious` | `observe`（`qwen_actions.controversial`） | 可配置为 `block` |
-| QwenGuard | `Unsafe` | `risky` | `block`（`qwen_actions.unsafe`） | 可配置为 `observe` |
-| 所有渠道 | 全部失败/超时/无效/无可用渠道 | `unavailable` | `error` | `fail_open` 决定 503 或放行 |
+检测层（本地规则、审核渠道 Provider）只输出风险观测，不输出动作；动作由策略层统一产出。
+
+| 来源 | 判定 | 风险等级 | 备注 |
+| --- | --- | --- | --- |
+| 本地规则 | 无命中 | `none` | — |
+| 本地规则 | 命中，规则 `risk_level=suspicious` | `suspicious` | 继续大模型审核（若开启），最终按 `suspicious_action` |
+| 本地规则 | 命中，规则 `risk_level=risky` | `risky` | 策略层短路拦截，不调用模型 |
+| TypeSafe | `noul` 未达阈值 | `none` | `Score=noul` |
+| TypeSafe | 达到可疑区间 | `suspicious` | `suspicious_threshold > 0` 时 |
+| TypeSafe | 达到拦截阈值 | `risky` | `block_if_below` 决定方向 |
+| OpenAI | 未 flagged 且分数低于可疑阈值 | `none` | `Score=最高分类分数` |
+| OpenAI | 分数在可疑区间 | `suspicious` | `suspicious_threshold` |
+| OpenAI | `flagged=true` 或分类为 true 或分数 ≥ 阈值 | `risky` | `category_thresholds` 可覆盖 |
+| 阿里云 | `pass` 且 `Level` 为 `low`/`none`/空 | `none` | `Score=nil` |
+| 阿里云 | `watch`，或 `pass` 且 `Level=medium` | `suspicious` | `Score=nil` |
+| 阿里云 | `block` / `mask` | `risky` | `Score=nil` |
+| QwenGuard | `Safe` | `none`（`qwen_actions.safe` 可覆盖） | `Score=nil` |
+| QwenGuard | `Controversial` | `suspicious`（`qwen_actions.controversial` 可覆盖） | 可映射为 `none`/`risky` |
+| QwenGuard | `Unsafe` | `risky`（`qwen_actions.unsafe` 可覆盖） | 可映射为 `none`/`suspicious` |
+| 所有渠道 | 全部失败/超时/无效/无可用渠道 | `unavailable` | `fail_open` 决定 503 或放行 |
 
 ### 6.2 聚合规则
 
-1. 任一来源 `action=block` → 最终 `decision=block`；`risk_level` 取所有来源最高；`code` 按最终风险为 `content_blocked`（risky）或 `content_suspicious`（suspicious）。
-2. 否则模型来源为 `unavailable` / `input_too_long`（或图片失败策略要求 `error`）→ 按 `fail_open` 处理：`fail_open=false` 或 `image_fail_policy=error` → 503 `review_unavailable`（`input_too_long` 为 413）；`fail_open=true` → 放行，`risk_level` 取 `unavailable` 与本地 `observe` 风险的较高者。**fail-closed 优先于 observe**，避免本地 `observe` 命中掩盖审核不可用。
-3. 否则任一来源 `action=observe` → 最终 `risk_level` 取最高；若 `risk_level=suspicious` 且 `suspicious_action=block` → 403 `content_suspicious`；否则放行（响应头保留风险等级）。
+1. 任一来源为 `risky` → 最终 `decision=block`、`risk_level=risky`、`code=content_blocked`。
+2. 否则模型来源为 `unavailable` / `input_too_long`（或图片失败策略要求 `error`）→ 按 `fail_open` 处理：`fail_open=false` 或 `image_fail_policy=error` → 503 `review_unavailable`（`input_too_long` 为 413）；`fail_open=true` → 放行，`risk_level` 取 `unavailable` 与本地 `suspicious` 风险的较高者。**fail-closed 优先于 suspicious**，避免本地 `suspicious` 命中掩盖审核不可用。
+3. 否则任一来源为 `suspicious` → 最终 `risk_level=suspicious`；若 `suspicious_action=block` → 403 `content_suspicious`；否则放行（响应头保留风险等级）。
 4. 否则放行，`risk_level=none`。
 
 ### 6.3 关于分数
@@ -802,8 +790,8 @@ X-Safety-Contract-Version: 1
 **Q3：为什么 503 是 `retryable=true`？**
 审核服务不可用通常是暂时性的（超时、限流、网络、渠道冷却）；调用方可退避重试。若业务希望审核不可用时直接放行，管理员可设 `fail_open=true`。
 
-**Q4：为什么 200 响应会出现 `X-Safety-Risk: suspicious` 或 `risky`？**
-这是 `observe` 语义：来源只记录不拦截（`suspicious_action=allow` 或渠道 `action=observe`）。调用方可自行决定是否按该头做业务处理。
+**Q4：为什么 200 响应会出现 `X-Safety-Risk: suspicious`？**
+因为 `suspicious_action=allow`（默认）：检测层返回 `suspicious` 时策略层允许放行并保留风险头；`risky` 一律拦截，不会作为 200 放行。调用方可自行决定是否按该头做业务处理。
 
 **Q5：为什么 404 没有 `X-Safety-Gateway`？**
 路径门禁用于隐藏网关指纹；只保留 `X-Safety-Request-Id` 与 `X-Safety-Contract-Version` 便于排障。

@@ -38,7 +38,7 @@ func newReviewHandler(t *testing.T, set config.Settings, ch config.ReviewChannel
 func typesafeChannel(id, baseURL string) config.ReviewChannel {
 	return config.ReviewChannel{
 		ID: id, Name: id, Provider: "typesafe", Enabled: true, Priority: 10,
-		BaseURL: baseURL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BaseURL: baseURL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
 	}
 }
 
@@ -58,7 +58,7 @@ func TestLocalRuleBlockShortCircuitsModel(t *testing.T) {
 	set.LLMReviewEnabled = true
 	h, store := newAuditHandler(t, set)
 	if _, err := store.UpsertLocalRule(config.LocalRule{
-		ID: "r1", Name: "Forbidden", Category: "custom", Severity: "high", Action: "block",
+		ID: "r1", Name: "Forbidden", Category: "custom", Severity: "high", Enabled: true,
 		RiskLevel: "risky", MatchType: "keywords", Scopes: []string{"current_user"},
 		KeywordGroups: [][]string{{"forbidden phrase"}}, WindowChars: 400, MinMatches: 1,
 	}); err != nil {
@@ -104,9 +104,10 @@ func TestLocalRuleBlockSuspiciousCode(t *testing.T) {
 	jevSrv := newFakeJEV(t, 0.9)
 	set := baseSettings(t, jevSrv.URL(), newFakeUpstream(t, `{"ok":true}`))
 	set.LocalRulesEnabled = true
+	set.SuspiciousAction = "block"
 	h, store := newAuditHandler(t, set)
 	_, _ = store.UpsertLocalRule(config.LocalRule{
-		ID: "r1", Name: "Suspicious", Action: "block", RiskLevel: "suspicious", MatchType: "keywords",
+		ID: "r1", Name: "Suspicious", Enabled: true, RiskLevel: "suspicious", MatchType: "keywords",
 		Scopes: []string{"current_user"}, KeywordGroups: [][]string{{"suspicious phrase"}}, WindowChars: 400, MinMatches: 1,
 	})
 	rec := serve(t, h, chatPayload("a suspicious phrase"))
@@ -129,7 +130,7 @@ func TestLocalRuleObserveContinuesToModel(t *testing.T) {
 	set.SuspiciousAction = "allow"
 	h, store := newAuditHandler(t, set)
 	_, _ = store.UpsertLocalRule(config.LocalRule{
-		ID: "r1", Name: "Watch", Action: "observe", RiskLevel: "suspicious", MatchType: "keywords",
+		ID: "r1", Name: "Watch", Enabled: true, RiskLevel: "suspicious", MatchType: "keywords",
 		Scopes: []string{"current_user"}, KeywordGroups: [][]string{{"watch phrase"}}, WindowChars: 400, MinMatches: 1,
 	})
 	rec := serve(t, h, chatPayload("a watch phrase"))
@@ -140,14 +141,14 @@ func TestLocalRuleObserveContinuesToModel(t *testing.T) {
 		t.Errorf("headers = %v", rec.Header())
 	}
 	if jevSrv.calls.Load() != 1 {
-		t.Errorf("model calls = %d, want 1 (observe must continue to model)", jevSrv.calls.Load())
+		t.Errorf("model calls = %d, want 1 (suspicious local hit must continue to model)", jevSrv.calls.Load())
 	}
 	rows := auditRows(t, store)
 	if len(rows) != 1 || rows[0].Decision != "allow" || rows[0].RiskLevel != "suspicious" || rows[0].Source != "local_rule" || rows[0].RuleID != "r1" {
 		t.Errorf("audit row = %+v", rows)
 	}
 
-	// suspicious_action=block turns the observe hit into a 403.
+	// suspicious_action=block turns the suspicious hit into a 403.
 	set.SuspiciousAction = "block"
 	_ = store.UpdateSettings(set)
 	rec = serve(t, h, chatPayload("a watch phrase"))
@@ -166,12 +167,32 @@ func TestLocalRulesDisabledSkipsEngine(t *testing.T) {
 	set.LocalRulesEnabled = false
 	h, store := newAuditHandler(t, set)
 	_, _ = store.UpsertLocalRule(config.LocalRule{
-		ID: "r1", Name: "Forbidden", Action: "block", RiskLevel: "risky", MatchType: "keywords",
+		ID: "r1", Name: "Forbidden", Enabled: true, RiskLevel: "risky", MatchType: "keywords",
 		Scopes: []string{"current_user"}, KeywordGroups: [][]string{{"forbidden phrase"}}, WindowChars: 400, MinMatches: 1,
 	})
 	rec := serve(t, h, chatPayload("forbidden phrase"))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (local rules disabled)", rec.Code)
+	}
+	if jevSrv.calls.Load() != 1 {
+		t.Errorf("model calls = %d, want 1", jevSrv.calls.Load())
+	}
+}
+
+func TestDisabledLocalRuleSkipped(t *testing.T) {
+	jevSrv := newFakeJEV(t, 0.9)
+	set := baseSettings(t, jevSrv.URL(), newFakeUpstream(t, `{"ok":true}`))
+	set.LocalRulesEnabled = true
+	h, store := newAuditHandler(t, set)
+	if _, err := store.UpsertLocalRule(config.LocalRule{
+		ID: "r1", Name: "Disabled", Enabled: false, RiskLevel: "risky", MatchType: "keywords",
+		Scopes: []string{"current_user"}, KeywordGroups: [][]string{{"forbidden phrase"}}, WindowChars: 400, MinMatches: 1,
+	}); err != nil {
+		t.Fatalf("upsert rule: %v", err)
+	}
+	rec := serve(t, h, chatPayload("forbidden phrase"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (rule disabled)", rec.Code)
 	}
 	if jevSrv.calls.Load() != 1 {
 		t.Errorf("model calls = %d, want 1", jevSrv.calls.Load())
@@ -249,7 +270,7 @@ func TestInputTooLongReturns413(t *testing.T) {
 	set := baseSettings(t, jevSrv.URL(), newFakeUpstream(t, `{"ok":true}`))
 	h, store := newReviewHandler(t, set, config.ReviewChannel{
 		ID: "ts1", Name: "TS", Provider: "typesafe", Enabled: true, Priority: 10,
-		BaseURL: jevSrv.URL(), Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BaseURL: jevSrv.URL(), Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
 		MaxInputChars: 5, InputOverflowPolicy: "reject",
 	})
 	rec := serve(t, h, chatPayload("this text is definitely longer than five characters"))
@@ -306,7 +327,7 @@ func TestImageModesThroughProxy(t *testing.T) {
 			set.ImageReviewMode = mode
 			h, store := newReviewHandler(t, set, config.ReviewChannel{
 				ID: "o1", Name: "OpenAI", Provider: "openai", Enabled: true, Priority: 10,
-				BaseURL: fake.URL, Model: "omni-moderation-latest", BlockThreshold: 0.65, SuspiciousThreshold: 0.5, Action: "block",
+				BaseURL: fake.URL, Model: "omni-moderation-latest", BlockThreshold: 0.65, SuspiciousThreshold: 0.5,
 			})
 			rec := serve(t, h, body)
 			if rec.Code != http.StatusOK {
@@ -434,7 +455,7 @@ func TestReviewUnavailableReturnsRetryAfter(t *testing.T) {
 	set.FailOpen = false
 	h, _ := newReviewHandler(t, set, config.ReviewChannel{
 		ID: "ts1", Name: "TS", Provider: "typesafe", Enabled: true, Priority: 10,
-		BaseURL: jevSrv.URL(), Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BaseURL: jevSrv.URL(), Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
 	})
 	rec := serve(t, h, chatPayload("hello"))
 	if rec.Code != http.StatusServiceUnavailable {

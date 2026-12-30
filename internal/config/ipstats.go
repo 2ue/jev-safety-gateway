@@ -58,7 +58,7 @@ func (s *Store) IPStats(since time.Time, limit int, geo GeoResolver) ([]IPStat, 
 			SUM(CASE WHEN risk_level='risky' THEN 1 ELSE 0 END),
 			SUM(CASE WHEN risk_level='unavailable' THEN 1 ELSE 0 END),
 			SUM(CASE WHEN decision='block' AND source='local_rule' THEN 1 ELSE 0 END),
-			SUM(CASE WHEN decision='block' AND source IN ('typesafe','openai','aliyun','qwenguard','bailian') THEN 1 ELSE 0 END),
+			SUM(CASE WHEN decision='block' AND source NOT IN ('local_rule','iprule','abuse','path','none','unavailable','') THEN 1 ELSE 0 END),
 			COUNT(score), AVG(score), MIN(score),
 			MIN(ts), MAX(ts)
 		 FROM logs WHERE ts>=? AND ip<>'' GROUP BY ip`, sinceMS)

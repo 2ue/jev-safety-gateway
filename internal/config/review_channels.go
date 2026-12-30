@@ -13,13 +13,9 @@ import (
 )
 
 var (
-	channelIDRe      = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
-	aliyunEndpointRe = regexp.MustCompile(`^green-cip(?:-vpc)?\.[a-z0-9]+(?:-[a-z0-9]+)+\.aliyuncs\.com$`)
-	aliyunCredRe     = regexp.MustCompile(`^[A-Za-z0-9]{1,128}$`)
+	channelIDRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	providerNameRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
 )
-
-// SupportedProviders lists the provider names implemented in this build.
-var SupportedProviders = []string{"typesafe", "openai", "aliyun", "qwenguard"}
 
 // MaskSecret returns a display-safe mask for a credential.
 func MaskSecret(s string) string {
@@ -89,8 +85,9 @@ func validateAPIKeyList(keys []string, maxKeys int) error {
 	return nil
 }
 
-// NormalizeReviewChannel fills provider defaults and trims fields. It does not
-// validate; call ValidateReviewChannel afterwards.
+// NormalizeReviewChannel trims fields and fills provider-neutral defaults.
+// Provider-specific defaults are applied by the registered review provider via
+// review.NormalizeChannel or review.ChannelConfigFrom.
 func NormalizeReviewChannel(ch *ReviewChannel) {
 	ch.ID = strings.TrimSpace(ch.ID)
 	ch.Name = strings.TrimSpace(ch.Name)
@@ -98,7 +95,6 @@ func NormalizeReviewChannel(ch *ReviewChannel) {
 	ch.BaseURL = strings.TrimRight(strings.TrimSpace(ch.BaseURL), "/")
 	ch.Model = strings.TrimSpace(ch.Model)
 	ch.Region = strings.TrimSpace(ch.Region)
-	ch.Action = strings.ToLower(strings.TrimSpace(ch.Action))
 	ch.InputOverflowPolicy = strings.ToLower(strings.TrimSpace(ch.InputOverflowPolicy))
 	ch.Instruction = strings.TrimSpace(ch.Instruction)
 
@@ -110,9 +106,6 @@ func NormalizeReviewChannel(ch *ReviewChannel) {
 	}
 	if ch.TimeoutMS == 0 {
 		ch.TimeoutMS = 5000
-	}
-	if ch.Action == "" {
-		ch.Action = "block"
 	}
 	if ch.InputOverflowPolicy == "" {
 		ch.InputOverflowPolicy = "clamp"
@@ -128,65 +121,6 @@ func NormalizeReviewChannel(ch *ReviewChannel) {
 	}
 	ch.APIKeys = normalizeAPIKeys(ch.APIKeys)
 	ch.NewAPIKeys = normalizeAPIKeys(ch.NewAPIKeys)
-
-	blockDefaulted := ch.BlockThreshold == 0
-	switch ch.Provider {
-	case "typesafe":
-		if ch.BaseURL == "" {
-			ch.BaseURL = "https://api.typesafe.ai"
-		}
-		if ch.Model == "" {
-			ch.Model = "jev-latest"
-		}
-		if blockDefaulted {
-			ch.BlockThreshold = 0.5
-		}
-		if ch.SuspiciousThreshold < 0 {
-			ch.SuspiciousThreshold = 0
-		}
-		ch.SupportsImages = false
-	case "openai":
-		if ch.BaseURL == "" {
-			ch.BaseURL = "https://api.openai.com"
-		}
-		if ch.Model == "" {
-			ch.Model = "omni-moderation-latest"
-		}
-		if blockDefaulted {
-			ch.BlockThreshold = 0.65
-			if ch.SuspiciousThreshold == 0 {
-				ch.SuspiciousThreshold = 0.5
-			}
-		}
-		if !ch.SupportsImages {
-			ch.SupportsImages = strings.HasPrefix(ch.Model, "omni-moderation")
-		}
-	case "aliyun":
-		if ch.Region == "" {
-			ch.Region = "cn-beijing"
-		}
-		if ch.Model == "" {
-			ch.Model = "query_security_check_pro"
-		}
-		if !ch.SupportsImages {
-			ch.SupportsImages = ch.Model == "text_img_security_check"
-		}
-	case "qwenguard":
-		if ch.BaseURL == "" {
-			ch.BaseURL = "http://127.0.0.1:8000/v1"
-		}
-		if ch.Model == "" {
-			ch.Model = "Qwen/Qwen3Guard-Gen-4B"
-		}
-		if len(ch.QwenActions) == 0 {
-			ch.QwenActions = map[string]string{
-				"safe":          "allow",
-				"controversial": "observe",
-				"unsafe":        "block",
-			}
-		}
-		ch.SupportsImages = false
-	}
 }
 
 // ValidateReviewChannel checks common channel fields and provider-specific
@@ -195,8 +129,9 @@ func ValidateReviewChannel(ch ReviewChannel) error {
 	return ValidateReviewChannelWithLimit(ch, DefaultReviewChannelMaxKeys)
 }
 
-// ValidateReviewChannelWithLimit checks common channel fields and
-// provider-specific constraints, using maxAPIKeys for the per-channel key pool.
+// ValidateReviewChannelWithLimit checks provider-neutral channel fields using
+// maxAPIKeys for the per-channel key pool. Provider registration and
+// provider-specific validation are handled by internal/review.
 func ValidateReviewChannelWithLimit(ch ReviewChannel, maxAPIKeys int) error {
 	if !channelIDRe.MatchString(ch.ID) {
 		return errors.New("id must match ^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -204,8 +139,8 @@ func ValidateReviewChannelWithLimit(ch ReviewChannel, maxAPIKeys int) error {
 	if ch.Name == "" || len([]rune(ch.Name)) > 80 {
 		return errors.New("name is required and must be at most 80 characters")
 	}
-	if !containsString(SupportedProviders, ch.Provider) {
-		return fmt.Errorf("unsupported provider %q", ch.Provider)
+	if !providerNameRe.MatchString(ch.Provider) {
+		return errors.New("provider is required and must match ^[a-z][a-z0-9_-]{0,63}$")
 	}
 	if ch.Priority < 1 || ch.Priority > 1000 {
 		return errors.New("priority must be between 1 and 1000")
@@ -218,9 +153,6 @@ func ValidateReviewChannelWithLimit(ch ReviewChannel, maxAPIKeys int) error {
 	}
 	if ch.TimeoutMS < 100 || ch.TimeoutMS > 30000 {
 		return errors.New("timeout_ms must be between 100 and 30000")
-	}
-	if ch.Action != "block" && ch.Action != "observe" {
-		return errors.New("action must be block or observe")
 	}
 	if ch.InputOverflowPolicy != "clamp" && ch.InputOverflowPolicy != "reject" {
 		return errors.New("input_overflow_policy must be clamp or reject")
@@ -257,20 +189,7 @@ func ValidateReviewChannelWithLimit(ch ReviewChannel, maxAPIKeys int) error {
 			return fmt.Errorf("invalid scope %q", s)
 		}
 	}
-	if ch.Provider == "aliyun" {
-		if ch.BaseURL != "" {
-			if err := validateAliyunEndpoint(ch.BaseURL); err != nil {
-				return err
-			}
-		} else if ch.Region == "" {
-			return errors.New("region is required for aliyun when base_url is empty")
-		}
-		if ch.AccessKeyID != "" || ch.AccessKeySecret != "" {
-			if !aliyunCredRe.MatchString(ch.AccessKeyID) || !aliyunCredRe.MatchString(ch.AccessKeySecret) {
-				return errors.New("aliyun access_key_id and access_key_secret must match ^[A-Za-z0-9]{1,128}$")
-			}
-		}
-	} else if ch.BaseURL != "" {
+	if ch.BaseURL != "" {
 		if err := ValidateBaseURL(ch.BaseURL); err != nil {
 			return err
 		}
@@ -300,39 +219,10 @@ func ValidateBaseURL(raw string) error {
 	return nil
 }
 
-func validateAliyunEndpoint(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("invalid aliyun base_url: %w", err)
-	}
-	if u.Scheme != "https" {
-		return errors.New("aliyun base_url must use https")
-	}
-	if u.Host != u.Hostname() || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("aliyun base_url must not include userinfo, query or fragment")
-	}
-	if u.Path != "" && u.Path != "/" {
-		return errors.New("aliyun base_url must not include a path")
-	}
-	if !aliyunEndpointRe.MatchString(u.Host) {
-		return errors.New("aliyun base_url must be green-cip[.region].aliyuncs.com")
-	}
-	return nil
-}
-
 func validScopeString(s string) bool {
 	switch s {
 	case "latest_turn", "current_user", "system", "user_history", "tool_results":
 		return true
-	}
-	return false
-}
-
-func containsString(list []string, v string) bool {
-	for _, s := range list {
-		if s == v {
-			return true
-		}
 	}
 	return false
 }
@@ -342,7 +232,7 @@ func (s *Store) reloadReviewChannels() error {
 	rows, err := s.db.Query(`SELECT id,name,provider,enabled,priority,weight,max_concurrency,timeout_ms,
 		base_url,model,api_keys,access_key_id,access_key_secret,region,instruction,
 		block_threshold,suspicious_threshold,block_if_below,category_thresholds,qwen_actions,
-		action,scopes,supports_images,max_input_chars,input_overflow_policy,cooldown_sec,rate_limit_rps,rate_limit_burst,created_at,updated_at
+		scopes,supports_images,max_input_chars,input_overflow_policy,cooldown_sec,rate_limit_rps,rate_limit_burst,created_at,updated_at
 		FROM review_channels ORDER BY priority ASC, id ASC`)
 	if err != nil {
 		return err
@@ -374,7 +264,7 @@ func scanReviewChannel(sc interface{ Scan(...any) error }) (ReviewChannel, error
 		&ch.MaxConcurrency, &ch.TimeoutMS, &ch.BaseURL, &ch.Model, &keysJSON,
 		&ch.AccessKeyID, &ch.AccessKeySecret, &ch.Region, &ch.Instruction,
 		&ch.BlockThreshold, &ch.SuspiciousThreshold, &blockIfBelow, &catJSON, &qwenJSON,
-		&ch.Action, &scopesJSON, &supportsImages, &ch.MaxInputChars, &ch.InputOverflowPolicy, &ch.CooldownSec,
+		&scopesJSON, &supportsImages, &ch.MaxInputChars, &ch.InputOverflowPolicy, &ch.CooldownSec,
 		&ch.RateLimitRPS, &ch.RateLimitBurst, &created, &updated); err != nil {
 		return ch, err
 	}
@@ -470,8 +360,8 @@ func (s *Store) UpsertReviewChannel(ch ReviewChannel) (ReviewChannel, error) {
 		id,name,provider,enabled,priority,weight,max_concurrency,timeout_ms,
 		base_url,model,api_keys,access_key_id,access_key_secret,region,instruction,
 		block_threshold,suspicious_threshold,block_if_below,category_thresholds,qwen_actions,
-		action,scopes,supports_images,max_input_chars,input_overflow_policy,cooldown_sec,rate_limit_rps,rate_limit_burst,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		scopes,supports_images,max_input_chars,input_overflow_policy,cooldown_sec,rate_limit_rps,rate_limit_burst,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 		name=excluded.name,provider=excluded.provider,enabled=excluded.enabled,
 		priority=excluded.priority,weight=excluded.weight,max_concurrency=excluded.max_concurrency,
@@ -480,14 +370,14 @@ func (s *Store) UpsertReviewChannel(ch ReviewChannel) (ReviewChannel, error) {
 		region=excluded.region,instruction=excluded.instruction,block_threshold=excluded.block_threshold,
 		suspicious_threshold=excluded.suspicious_threshold,block_if_below=excluded.block_if_below,
 		category_thresholds=excluded.category_thresholds,qwen_actions=excluded.qwen_actions,
-		action=excluded.action,scopes=excluded.scopes,supports_images=excluded.supports_images,
+		scopes=excluded.scopes,supports_images=excluded.supports_images,
 		max_input_chars=excluded.max_input_chars,input_overflow_policy=excluded.input_overflow_policy,
 		cooldown_sec=excluded.cooldown_sec,rate_limit_rps=excluded.rate_limit_rps,
 		rate_limit_burst=excluded.rate_limit_burst,updated_at=excluded.updated_at`,
 		ch.ID, ch.Name, ch.Provider, enabled, ch.Priority, ch.Weight, ch.MaxConcurrency, ch.TimeoutMS,
 		ch.BaseURL, ch.Model, string(keysJSON), ch.AccessKeyID, ch.AccessKeySecret, ch.Region, ch.Instruction,
 		ch.BlockThreshold, ch.SuspiciousThreshold, blockIfBelow, string(catJSON), string(qwenJSON),
-		ch.Action, string(scopesJSON), supportsImages, ch.MaxInputChars, ch.InputOverflowPolicy, ch.CooldownSec, ch.RateLimitRPS, ch.RateLimitBurst, created, now)
+		string(scopesJSON), supportsImages, ch.MaxInputChars, ch.InputOverflowPolicy, ch.CooldownSec, ch.RateLimitRPS, ch.RateLimitBurst, created, now)
 	if err != nil {
 		return ReviewChannel{}, err
 	}

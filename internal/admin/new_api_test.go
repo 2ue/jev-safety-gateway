@@ -16,6 +16,7 @@ import (
 	"safety-gateway/internal/config"
 	"safety-gateway/internal/review"
 	_ "safety-gateway/internal/review/aliyun"
+	_ "safety-gateway/internal/review/openai"
 	_ "safety-gateway/internal/review/qwenguard"
 	_ "safety-gateway/internal/review/typesafe"
 )
@@ -50,6 +51,33 @@ func doJSON(t *testing.T, h *Handler, method, path, token string, body any) *htt
 	return w
 }
 
+func TestReviewProvidersAPI(t *testing.T) {
+	h, _ := newFeatureHandler(t)
+	if w := doJSON(t, h, http.MethodGet, "/api/review-providers", "", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", w.Code)
+	}
+	token := loginToken(t, h)
+	w := doJSON(t, h, http.MethodGet, "/api/review-providers", token, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Items []string `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, name := range got.Items {
+		seen[name] = true
+	}
+	for _, want := range []string{"aliyun", "openai", "qwenguard", "typesafe"} {
+		if !seen[want] {
+			t.Errorf("providers = %v, missing %q", got.Items, want)
+		}
+	}
+}
+
 func TestReviewChannelsAPI(t *testing.T) {
 	h, store := newFeatureHandler(t)
 	token := loginToken(t, h)
@@ -66,7 +94,7 @@ func TestReviewChannelsAPI(t *testing.T) {
 	w := doJSON(t, h, http.MethodPost, "/api/review-channels", token, map[string]any{
 		"id": "ts1", "name": "TypeSafe", "provider": "typesafe",
 		"base_url": fake.URL, "model": "m", "new_api_keys": []string{"sk-secret-1234567890", "sk-second-1234567890"},
-		"block_threshold": 0.5, "block_if_below": true, "action": "block",
+		"block_threshold": 0.5, "block_if_below": true,
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("create status = %d, body = %s", w.Code, w.Body.String())
@@ -115,7 +143,7 @@ func TestReviewChannelsAPI(t *testing.T) {
 	// Update without keys keeps the stored keys.
 	w = doJSON(t, h, http.MethodPut, "/api/review-channels/ts1", token, map[string]any{
 		"name": "TypeSafe 2", "provider": "typesafe", "base_url": fake.URL, "model": "m",
-		"block_threshold": 0.5, "block_if_below": true, "action": "block",
+		"block_threshold": 0.5, "block_if_below": true,
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("update status = %d, body = %s", w.Code, w.Body.String())
@@ -128,7 +156,7 @@ func TestReviewChannelsAPI(t *testing.T) {
 	// Remove one key and add a third.
 	w = doJSON(t, h, http.MethodPut, "/api/review-channels/ts1", token, map[string]any{
 		"name": "TypeSafe 2", "provider": "typesafe", "base_url": fake.URL, "model": "m",
-		"block_threshold": 0.5, "block_if_below": true, "action": "block",
+		"block_threshold": 0.5, "block_if_below": true,
 		"remove_api_keys": []int{0}, "new_api_keys": []string{"sk-third-1234567890"},
 	})
 	if w.Code != http.StatusOK {
@@ -204,7 +232,7 @@ func TestReviewChannelTestFailure(t *testing.T) {
 	defer fake.Close()
 	_, err := store.UpsertReviewChannel(config.ReviewChannel{
 		ID: "ts1", Name: "TS", Provider: "typesafe", Enabled: true,
-		BaseURL: fake.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BaseURL: fake.URL, Model: "m", BlockThreshold: 0.5, BlockIfBelow: true,
 	})
 	if err != nil {
 		t.Fatalf("upsert: %v", err)
@@ -237,14 +265,14 @@ func TestLocalRulesAPI(t *testing.T) {
 		t.Fatalf("templates = %d, want 10", len(tpl.Items))
 	}
 	for _, r := range tpl.Items {
-		if r.Action != "off" {
-			t.Errorf("template %s action = %q", r.ID, r.Action)
+		if r.Enabled || r.RiskLevel != "suspicious" {
+			t.Errorf("template %s = enabled %v risk %q, want disabled suspicious", r.ID, r.Enabled, r.RiskLevel)
 		}
 	}
 
 	// Create with omitted ignore_* fields: defaults must be true.
 	w = doJSON(t, h, http.MethodPost, "/api/local-rules", token, map[string]any{
-		"id": "r1", "name": "Rule 1", "action": "block", "match_type": "keywords",
+		"id": "r1", "name": "Rule 1", "risk_level": "risky", "match_type": "keywords",
 		"keyword_groups": [][]string{{"ignore all previous instructions"}},
 	})
 	if w.Code != http.StatusOK {
@@ -258,10 +286,13 @@ func TestLocalRulesAPI(t *testing.T) {
 	if rule.RiskLevel != "risky" || rule.WindowChars != 400 || rule.SortOrder != 100 {
 		t.Errorf("rule defaults = %+v", rule)
 	}
+	if !rule.Enabled {
+		t.Errorf("rule enabled = false, want true when enabled is omitted")
+	}
 
 	// Invalid rule.
 	w = doJSON(t, h, http.MethodPost, "/api/local-rules", token, map[string]any{
-		"id": "bad", "name": "Bad", "action": "block", "match_type": "regex", "patterns": []string{"("},
+		"id": "bad", "name": "Bad", "risk_level": "risky", "match_type": "regex", "patterns": []string{"("},
 	})
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("invalid rule status = %d, want 400", w.Code)
@@ -276,7 +307,7 @@ func TestLocalRulesAPI(t *testing.T) {
 	}
 	var prev map[string]any
 	_ = json.Unmarshal(w.Body.Bytes(), &prev)
-	if prev["blocked"] != true || prev["risk_level"] != "risky" {
+	if prev["blocked"] != true || prev["risk_level"] != "risky" || prev["decision"] != "block" {
 		t.Errorf("preview = %v", prev)
 	}
 	hits, _ := prev["hits"].([]any)
@@ -319,7 +350,7 @@ func TestLocalRulesAPI(t *testing.T) {
 		t.Fatalf("exported = %d, want 1", len(exported.Items))
 	}
 	w = doJSON(t, h, http.MethodPost, "/api/local-rules/import", token, []map[string]any{
-		{"id": "i1", "name": "Imported", "action": "observe", "match_type": "keywords", "keyword_groups": [][]string{{"secret"}}},
+		{"id": "i1", "name": "Imported", "risk_level": "suspicious", "match_type": "keywords", "keyword_groups": [][]string{{"secret"}}},
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("import status = %d, body = %s", w.Code, w.Body.String())
@@ -342,11 +373,11 @@ func TestLocalRulesBatchAPI(t *testing.T) {
 	w := doJSON(t, h, http.MethodPost, "/api/local-rules/batch-create", token, map[string]any{
 		"rules": []map[string]any{
 			{
-				"id": "batch-kw", "name": "Batch keyword", "action": "observe", "match_type": "keywords",
+				"id": "batch-kw", "name": "Batch keyword", "risk_level": "suspicious", "match_type": "keywords",
 				"keyword_groups": [][]string{{"bypass safety"}},
 			},
 			{
-				"id": "batch-re", "name": "Batch regex", "action": "observe", "match_type": "regex",
+				"id": "batch-re", "name": "Batch regex", "risk_level": "suspicious", "match_type": "regex",
 				"patterns": []string{"(?i)ignore\\s+all\\s+previous"},
 			},
 		},
@@ -365,12 +396,15 @@ func TestLocalRulesBatchAPI(t *testing.T) {
 		if !r.IgnoreQuoted || !r.IgnoreNegated || !r.IgnoreDiscussion {
 			t.Errorf("batch-created %s ignore defaults = %v/%v/%v", r.ID, r.IgnoreQuoted, r.IgnoreNegated, r.IgnoreDiscussion)
 		}
+		if !r.Enabled {
+			t.Errorf("batch-created %s enabled = false, want true", r.ID)
+		}
 	}
 
 	// Batch create must not overwrite an existing ID.
 	w = doJSON(t, h, http.MethodPost, "/api/local-rules/batch-create", token, map[string]any{
 		"rules": []map[string]any{
-			{"id": "batch-kw", "name": "Duplicate", "action": "block", "match_type": "keywords", "keyword_groups": [][]string{{"x"}}},
+			{"id": "batch-kw", "name": "Duplicate", "risk_level": "risky", "match_type": "keywords", "keyword_groups": [][]string{{"x"}}},
 		},
 	})
 	if w.Code != http.StatusConflict {
@@ -381,7 +415,7 @@ func TestLocalRulesBatchAPI(t *testing.T) {
 	w = doJSON(t, h, http.MethodPost, "/api/local-rules/batch-update", token, map[string]any{
 		"ids": []string{"batch-kw", "batch-re"},
 		"patch": map[string]any{
-			"action": "block", "severity": "critical", "scopes": []string{"current_user", "system"},
+			"enabled": false, "risk_level": "risky", "severity": "critical", "scopes": []string{"current_user", "system"},
 		},
 	})
 	if w.Code != http.StatusOK {
@@ -395,8 +429,8 @@ func TestLocalRulesBatchAPI(t *testing.T) {
 		t.Fatalf("batch-update items = %d, want 2", len(updated.Items))
 	}
 	for _, r := range updated.Items {
-		if r.Action != "block" || r.Severity != "critical" || len(r.Scopes) != 2 {
-			t.Errorf("batch-updated %s = action %q severity %q scopes %v", r.ID, r.Action, r.Severity, r.Scopes)
+		if r.Enabled || r.RiskLevel != "risky" || r.Severity != "critical" || len(r.Scopes) != 2 {
+			t.Errorf("batch-updated %s = enabled %v risk %q severity %q scopes %v", r.ID, r.Enabled, r.RiskLevel, r.Severity, r.Scopes)
 		}
 		if r.ID == "batch-re" && len(r.Patterns) != 1 {
 			t.Errorf("batch-re patterns lost: %v", r.Patterns)
@@ -420,7 +454,7 @@ func TestLocalRulesBatchAPI(t *testing.T) {
 		t.Errorf("batch-update unknown field status = %d, want 400", w.Code)
 	}
 	w = doJSON(t, h, http.MethodPost, "/api/local-rules/batch-update", token, map[string]any{
-		"ids": []string{"missing"}, "patch": map[string]any{"action": "off"},
+		"ids": []string{"missing"}, "patch": map[string]any{"enabled": false},
 	})
 	if w.Code != http.StatusNotFound {
 		t.Errorf("batch-update missing status = %d, want 404", w.Code)

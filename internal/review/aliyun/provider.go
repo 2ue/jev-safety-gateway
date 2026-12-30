@@ -58,6 +58,18 @@ func init() {
 
 func (p *Provider) Name() string { return "aliyun" }
 
+func (p *Provider) NormalizeConfig(cfg *review.ChannelConfig) {
+	if strings.TrimSpace(cfg.Region) == "" {
+		cfg.Region = defaultRegion
+	}
+	if strings.TrimSpace(cfg.Model) == "" {
+		cfg.Model = "query_security_check_pro"
+	}
+	if !cfg.SupportsImages {
+		cfg.SupportsImages = cfg.Model == "text_img_security_check"
+	}
+}
+
 func (p *Provider) Capabilities(cfg review.ChannelConfig) review.Capabilities {
 	return review.Capabilities{
 		Text:  true,
@@ -223,14 +235,13 @@ func (p *Provider) Review(ctx context.Context, cfg review.ChannelConfig, req rev
 		}
 		cats = append(cats, label)
 	}
-	risk, action := classify(suggestion, level)
-	if action != review.ActionAllow {
+	risk := classify(suggestion, level)
+	if risk != review.RiskNone {
 		cats = append(cats, suggestion)
 	}
 	cats = dedupe(cats)
 	res := review.ChannelResult{
 		RiskLevel:     risk,
-		Action:        action,
 		Categories:    cats,
 		Model:         service,
 		SkippedImages: skippedImages,
@@ -241,17 +252,17 @@ func (p *Provider) Review(ctx context.Context, cfg review.ChannelConfig, req rev
 	return res, nil
 }
 
-func classify(suggestion, level string) (review.RiskLevel, review.Action) {
+func classify(suggestion, level string) review.RiskLevel {
 	switch suggestion {
 	case "block", "mask":
-		return review.RiskRisky, review.ActionBlock
+		return review.RiskRisky
 	case "watch":
-		return review.RiskSuspicious, review.ActionObserve
+		return review.RiskSuspicious
 	default: // pass
 		if level == "medium" || level == "high" {
-			return review.RiskSuspicious, review.ActionObserve
+			return review.RiskSuspicious
 		}
-		return review.RiskNone, review.ActionAllow
+		return review.RiskNone
 	}
 }
 

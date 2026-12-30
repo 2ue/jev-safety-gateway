@@ -2,13 +2,13 @@ package review
 
 import "testing"
 
-func TestAggregateLocalBlockWinsOverModelAllow(t *testing.T) {
+func TestAggregateLocalRiskyWinsOverModelAllow(t *testing.T) {
 	hits := []LocalRuleHit{{
 		RuleID: "r1", RuleName: "override", Category: "instruction_override",
-		Action: ActionBlock, Risk: RiskRisky, Severity: "high", Scope: ScopeCurrentUser,
+		Risk: RiskRisky, Severity: "high", Scope: ScopeCurrentUser,
 	}}
-	model := ModelResult{Evaluated: true, RiskLevel: RiskNone, Action: ActionAllow, Source: "typesafe", ChannelID: "c1", ChannelName: "C1"}
-	v := Aggregate(hits, model, PolicyOptions{SuspiciousAction: ActionAllow, FailOpen: true})
+	model := ModelResult{Evaluated: true, RiskLevel: RiskNone, Source: "typesafe", ChannelID: "c1", ChannelName: "C1"}
+	v := Aggregate(hits, model, PolicyOptions{SuspiciousAction: "allow", FailOpen: true})
 	if v.Decision != DecisionBlock || v.RiskLevel != RiskRisky {
 		t.Fatalf("verdict = %+v, want block/risky", v)
 	}
@@ -20,23 +20,36 @@ func TestAggregateLocalBlockWinsOverModelAllow(t *testing.T) {
 	}
 }
 
-func TestAggregateLocalBlockSuspiciousUsesSuspiciousCode(t *testing.T) {
-	hits := []LocalRuleHit{{RuleID: "r1", Action: ActionBlock, Risk: RiskSuspicious}}
-	v := Aggregate(hits, ModelResult{}, PolicyOptions{SuspiciousAction: ActionAllow, FailOpen: true})
+func TestAggregateLocalSuspiciousUsesPolicy(t *testing.T) {
+	hits := []LocalRuleHit{{RuleID: "r1", RuleName: "watch", Risk: RiskSuspicious}}
+	v := Aggregate(hits, ModelResult{}, PolicyOptions{SuspiciousAction: "allow", FailOpen: true})
+	if v.Decision != DecisionAllow || v.RiskLevel != RiskSuspicious || v.Source != "local_rule" {
+		t.Fatalf("allow verdict = %+v, want allow/suspicious/local_rule", v)
+	}
+	v = Aggregate(hits, ModelResult{}, PolicyOptions{SuspiciousAction: "block", FailOpen: true})
 	if v.Decision != DecisionBlock || v.RiskLevel != RiskSuspicious || v.ErrorCode != CodeContentSuspicious {
-		t.Fatalf("verdict = %+v, want block/suspicious/content_suspicious", v)
+		t.Fatalf("block verdict = %+v, want block/suspicious/content_suspicious", v)
 	}
 }
 
-func TestAggregateModelBlockWinsOverLocalObserve(t *testing.T) {
-	hits := []LocalRuleHit{{RuleID: "r1", Action: ActionObserve, Risk: RiskSuspicious}}
-	model := ModelResult{Evaluated: true, RiskLevel: RiskRisky, Action: ActionBlock, Source: "openai", ChannelID: "c1", Categories: []string{"violence"}}
-	v := Aggregate(hits, model, PolicyOptions{SuspiciousAction: ActionAllow, FailOpen: true})
+func TestAggregateModelRiskyWinsOverLocalSuspicious(t *testing.T) {
+	hits := []LocalRuleHit{{RuleID: "r1", Risk: RiskSuspicious}}
+	model := ModelResult{Evaluated: true, RiskLevel: RiskRisky, Source: "openai", ChannelID: "c1", Categories: []string{"violence"}}
+	v := Aggregate(hits, model, PolicyOptions{SuspiciousAction: "allow", FailOpen: true})
 	if v.Decision != DecisionBlock || v.RiskLevel != RiskRisky || v.ErrorCode != CodeContentBlocked {
 		t.Fatalf("verdict = %+v, want block/risky/content_blocked", v)
 	}
 	if v.Source != "openai" || v.ChannelID != "c1" {
 		t.Errorf("source/channel = %q/%q", v.Source, v.ChannelID)
+	}
+}
+
+func TestAggregateLocalRiskyBeatsModelUnavailable(t *testing.T) {
+	hits := []LocalRuleHit{{RuleID: "r1", Risk: RiskRisky}}
+	model := ModelResult{Evaluated: true, Unavailable: true, RiskLevel: RiskUnavailable}
+	v := Aggregate(hits, model, PolicyOptions{FailOpen: false})
+	if v.Decision != DecisionBlock || v.RiskLevel != RiskRisky || v.Source != "local_rule" {
+		t.Fatalf("verdict = %+v, want block/risky/local_rule", v)
 	}
 }
 
@@ -57,26 +70,26 @@ func TestAggregateUnavailableFailOpen(t *testing.T) {
 }
 
 func TestAggregateUnavailableFailOpenKeepsPartialModelRisk(t *testing.T) {
-	model := ModelResult{Evaluated: true, Unavailable: true, RiskLevel: RiskSuspicious, Action: ActionObserve, Source: "typesafe"}
-	v := Aggregate(nil, model, PolicyOptions{FailOpen: true, SuspiciousAction: ActionAllow})
+	model := ModelResult{Evaluated: true, Unavailable: true, RiskLevel: RiskSuspicious, Source: "typesafe"}
+	v := Aggregate(nil, model, PolicyOptions{FailOpen: true, SuspiciousAction: "allow"})
 	if v.Decision != DecisionAllow || v.RiskLevel != RiskSuspicious || v.Source != "typesafe" {
 		t.Fatalf("verdict = %+v, want allow/suspicious/typesafe", v)
 	}
 }
 
-func TestAggregateUnavailableFailOpenKeepsLocalObserveRisk(t *testing.T) {
-	hits := []LocalRuleHit{{RuleID: "r1", Action: ActionObserve, Risk: RiskSuspicious}}
+func TestAggregateUnavailableFailOpenKeepsLocalSuspiciousRisk(t *testing.T) {
+	hits := []LocalRuleHit{{RuleID: "r1", Risk: RiskSuspicious}}
 	model := ModelResult{Evaluated: true, Unavailable: true, RiskLevel: RiskUnavailable}
-	v := Aggregate(hits, model, PolicyOptions{FailOpen: true, SuspiciousAction: ActionAllow})
+	v := Aggregate(hits, model, PolicyOptions{FailOpen: true, SuspiciousAction: "allow"})
 	if v.Decision != DecisionAllow || v.RiskLevel != RiskSuspicious || v.Source != "local_rule" {
 		t.Fatalf("verdict = %+v, want allow/suspicious/local_rule", v)
 	}
 }
 
-func TestAggregateUnavailableFailClosedBeatsLocalObserve(t *testing.T) {
-	hits := []LocalRuleHit{{RuleID: "r1", Action: ActionObserve, Risk: RiskSuspicious}}
+func TestAggregateUnavailableFailClosedBeatsLocalSuspicious(t *testing.T) {
+	hits := []LocalRuleHit{{RuleID: "r1", Risk: RiskSuspicious}}
 	model := ModelResult{Evaluated: true, Unavailable: true, RiskLevel: RiskUnavailable}
-	v := Aggregate(hits, model, PolicyOptions{FailOpen: false, SuspiciousAction: ActionAllow})
+	v := Aggregate(hits, model, PolicyOptions{FailOpen: false, SuspiciousAction: "allow"})
 	if v.Decision != DecisionError || v.RiskLevel != RiskUnavailable || v.ErrorCode != CodeReviewUnavailable {
 		t.Fatalf("verdict = %+v, want error/unavailable/review_unavailable", v)
 	}
@@ -90,42 +103,42 @@ func TestAggregateInputTooLongBeatsFailOpen(t *testing.T) {
 	}
 }
 
-func TestAggregateObserveSuspiciousAllowAndBlock(t *testing.T) {
-	model := ModelResult{Evaluated: true, RiskLevel: RiskSuspicious, Action: ActionObserve, Source: "qwenguard", ChannelID: "q1"}
-	v := Aggregate(nil, model, PolicyOptions{SuspiciousAction: ActionAllow, FailOpen: true})
+func TestAggregateSuspiciousAllowAndBlock(t *testing.T) {
+	model := ModelResult{Evaluated: true, RiskLevel: RiskSuspicious, Source: "qwenguard", ChannelID: "q1"}
+	v := Aggregate(nil, model, PolicyOptions{SuspiciousAction: "allow", FailOpen: true})
 	if v.Decision != DecisionAllow || v.RiskLevel != RiskSuspicious || v.Source != "qwenguard" {
 		t.Fatalf("allow verdict = %+v", v)
 	}
-	v = Aggregate(nil, model, PolicyOptions{SuspiciousAction: ActionBlock, FailOpen: true})
+	v = Aggregate(nil, model, PolicyOptions{SuspiciousAction: "block", FailOpen: true})
 	if v.Decision != DecisionBlock || v.RiskLevel != RiskSuspicious || v.ErrorCode != CodeContentSuspicious {
 		t.Fatalf("block verdict = %+v", v)
 	}
 }
 
-func TestAggregateObserveRiskyStaysAllow(t *testing.T) {
-	model := ModelResult{Evaluated: true, RiskLevel: RiskRisky, Action: ActionObserve, Source: "openai"}
-	v := Aggregate(nil, model, PolicyOptions{SuspiciousAction: ActionBlock, FailOpen: true})
-	if v.Decision != DecisionAllow || v.RiskLevel != RiskRisky {
-		t.Fatalf("verdict = %+v, want allow/risky", v)
+func TestAggregateRiskyAlwaysBlocks(t *testing.T) {
+	model := ModelResult{Evaluated: true, RiskLevel: RiskRisky, Source: "openai"}
+	v := Aggregate(nil, model, PolicyOptions{SuspiciousAction: "allow", FailOpen: true})
+	if v.Decision != DecisionBlock || v.RiskLevel != RiskRisky || v.ErrorCode != CodeContentBlocked {
+		t.Fatalf("verdict = %+v, want block/risky/content_blocked", v)
 	}
 }
 
-func TestAggregateLocalObserveWithModelAllow(t *testing.T) {
-	hits := []LocalRuleHit{{RuleID: "r1", Action: ActionObserve, Risk: RiskSuspicious}}
-	model := ModelResult{Evaluated: true, RiskLevel: RiskNone, Action: ActionAllow, Source: "typesafe"}
-	v := Aggregate(hits, model, PolicyOptions{SuspiciousAction: ActionAllow, FailOpen: true})
+func TestAggregateLocalSuspiciousWithModelAllow(t *testing.T) {
+	hits := []LocalRuleHit{{RuleID: "r1", Risk: RiskSuspicious}}
+	model := ModelResult{Evaluated: true, RiskLevel: RiskNone, Source: "typesafe"}
+	v := Aggregate(hits, model, PolicyOptions{SuspiciousAction: "allow", FailOpen: true})
 	if v.Decision != DecisionAllow || v.RiskLevel != RiskSuspicious || v.Source != "local_rule" {
 		t.Fatalf("verdict = %+v, want allow/suspicious/local_rule", v)
 	}
-	v = Aggregate(hits, model, PolicyOptions{SuspiciousAction: ActionBlock, FailOpen: true})
+	v = Aggregate(hits, model, PolicyOptions{SuspiciousAction: "block", FailOpen: true})
 	if v.Decision != DecisionBlock || v.ErrorCode != CodeContentSuspicious {
 		t.Fatalf("verdict = %+v, want block/content_suspicious", v)
 	}
 }
 
 func TestAggregateCleanAllow(t *testing.T) {
-	model := ModelResult{Evaluated: true, RiskLevel: RiskNone, Action: ActionAllow, Source: "typesafe", ChannelID: "c1"}
-	v := Aggregate(nil, model, PolicyOptions{SuspiciousAction: ActionAllow, FailOpen: true})
+	model := ModelResult{Evaluated: true, RiskLevel: RiskNone, Source: "typesafe", ChannelID: "c1"}
+	v := Aggregate(nil, model, PolicyOptions{SuspiciousAction: "allow", FailOpen: true})
 	if v.Decision != DecisionAllow || v.RiskLevel != RiskNone || v.Source != "typesafe" {
 		t.Fatalf("verdict = %+v, want allow/none/typesafe", v)
 	}

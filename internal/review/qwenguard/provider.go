@@ -27,6 +27,29 @@ func init() {
 
 func (p *Provider) Name() string { return "qwenguard" }
 
+func (p *Provider) NormalizeConfig(cfg *review.ChannelConfig) {
+	if strings.TrimSpace(cfg.BaseURL) == "" {
+		cfg.BaseURL = "http://127.0.0.1:8000/v1"
+	}
+	if strings.TrimSpace(cfg.Model) == "" {
+		cfg.Model = "Qwen/Qwen3Guard-Gen-4B"
+	}
+	if cfg.QwenActions == nil {
+		cfg.QwenActions = map[string]review.RiskLevel{}
+	}
+	defaults := map[string]review.RiskLevel{
+		"safe":          review.RiskNone,
+		"controversial": review.RiskSuspicious,
+		"unsafe":        review.RiskRisky,
+	}
+	for k, def := range defaults {
+		if _, ok := cfg.QwenActions[k]; !ok {
+			cfg.QwenActions[k] = def
+		}
+	}
+	cfg.SupportsImages = false
+}
+
 func (p *Provider) Capabilities(_ review.ChannelConfig) review.Capabilities {
 	return review.Capabilities{Text: true, Image: false}
 }
@@ -44,8 +67,8 @@ func (p *Provider) ValidateConfig(cfg review.ChannelConfig) error {
 		default:
 			return errors.New("qwen_actions keys must be safe, controversial or unsafe")
 		}
-		if !review.ValidAction(v) {
-			return errors.New("qwen_actions values must be allow, observe or block")
+		if v != review.RiskNone && v != review.RiskSuspicious && v != review.RiskRisky {
+			return errors.New("qwen_actions values must be none, suspicious or risky")
 		}
 	}
 	return nil
@@ -125,10 +148,9 @@ func (p *Provider) Review(ctx context.Context, cfg review.ChannelConfig, req rev
 	if err != nil {
 		return review.ChannelResult{}, review.NewProviderError("qwenguard", resp.StatusCode, review.ErrCodeInvalidResponse, err.Error())
 	}
-	risk, action := classify(cfg, safety)
+	risk := classify(cfg, safety)
 	res := review.ChannelResult{
 		RiskLevel:  risk,
-		Action:     action,
 		Categories: cats,
 		Model:      cfg.Model,
 	}
@@ -209,26 +231,20 @@ func parseGuardOutput(content string) (string, []string, error) {
 	return safety, dedupe(cats), nil
 }
 
-func classify(cfg review.ChannelConfig, safety string) (review.RiskLevel, review.Action) {
-	actionFor := func(key string, def review.Action) review.Action {
-		if a, ok := cfg.QwenActions[key]; ok && review.ValidAction(a) {
-			return a
+func classify(cfg review.ChannelConfig, safety string) review.RiskLevel {
+	riskFor := func(key string, def review.RiskLevel) review.RiskLevel {
+		if r, ok := cfg.QwenActions[key]; ok && r != "" {
+			return r
 		}
 		return def
 	}
-	safeAction := actionFor("safe", review.ActionAllow)
-	controversialAction := actionFor("controversial", review.ActionObserve)
-	unsafeAction := actionFor("unsafe", review.ActionBlock)
-	if len(cfg.QwenActions) == 0 && cfg.BlockThreshold <= 0.5 {
-		controversialAction = review.ActionBlock
-	}
 	switch safety {
 	case "safe":
-		return review.RiskNone, safeAction
+		return riskFor("safe", review.RiskNone)
 	case "controversial":
-		return review.RiskSuspicious, controversialAction
+		return riskFor("controversial", review.RiskSuspicious)
 	default:
-		return review.RiskRisky, unsafeAction
+		return riskFor("unsafe", review.RiskRisky)
 	}
 }
 

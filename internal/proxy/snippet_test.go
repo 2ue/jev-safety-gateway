@@ -142,7 +142,7 @@ func newAuditHandler(t *testing.T, set config.Settings) (*Handler, *config.Store
 	ch := config.ReviewChannel{
 		ID: "test", Name: "Test TypeSafe", Provider: "typesafe", Enabled: true,
 		BaseURL: testChannelBaseURL, Model: "test-model",
-		BlockThreshold: 0.5, BlockIfBelow: true, Action: "block",
+		BlockThreshold: 0.5, BlockIfBelow: true,
 	}
 	if _, err := store.UpsertReviewChannel(ch); err != nil {
 		t.Fatalf("upsert channel: %v", err)

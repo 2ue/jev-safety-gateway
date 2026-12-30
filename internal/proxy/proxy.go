@@ -397,7 +397,7 @@ func (h *Handler) evaluate(r *http.Request, set config.Settings, body *requestBo
 			MaxEvents:       set.LocalRulesMaxEvents,
 		})
 	}
-	if hasBlockHit(localHits) {
+	if hasRiskyHit(localHits) {
 		verdict := review.Aggregate(localHits, review.ModelResult{}, opts)
 		return evalResult{
 			verdict: verdict, kind: kind, model: model, snippet: snippet, stateText: stateText,
@@ -446,9 +446,9 @@ func (h *Handler) evaluate(r *http.Request, set config.Settings, body *requestBo
 	}
 }
 
-func hasBlockHit(hits []review.LocalRuleHit) bool {
+func hasRiskyHit(hits []review.LocalRuleHit) bool {
 	for _, h := range hits {
-		if h.Action == review.ActionBlock {
+		if h.Risk == review.RiskRisky {
 			return true
 		}
 	}
@@ -457,7 +457,7 @@ func hasBlockHit(hits []review.LocalRuleHit) bool {
 
 func policyOpts(set config.Settings) review.PolicyOptions {
 	return review.PolicyOptions{
-		SuspiciousAction: review.NormalizeAction(set.SuspiciousAction),
+		SuspiciousAction: set.SuspiciousAction,
 		FailOpen:         set.FailOpen,
 		ImageFailPolicy:  set.ImageFailPolicy,
 		ExposeDetails:    set.ExposeReviewDetails,

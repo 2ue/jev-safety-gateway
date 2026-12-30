@@ -6,12 +6,12 @@
 # 删除或覆盖数据库与 /etc/safety-gateway/env）。
 #
 # 用法（需 root）：
-#   curl -fsSL https://raw.githubusercontent.com/dark-hxx/jev-safety-gateway/master/deploy/linux/install-remote.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/2ue/jev-safety-gateway/master/deploy/linux/install-remote.sh | sudo bash
 # 或克隆仓库后：
 #   sudo bash deploy/linux/install-remote.sh
 set -euo pipefail
 
-REPO="dark-hxx/jev-safety-gateway"
+REPO="2ue/jev-safety-gateway"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "需要 root 权限：请用 sudo 运行（如 curl ... | sudo bash）。" >&2

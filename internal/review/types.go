@@ -24,16 +24,6 @@ const (
 	DecisionError Decision = "error"
 )
 
-// Action is one source's disposition. Observe records evidence without
-// blocking; the final policy decides whether suspicious content is blocked.
-type Action string
-
-const (
-	ActionAllow   Action = "allow"
-	ActionObserve Action = "observe"
-	ActionBlock   Action = "block"
-)
-
 // Scope identifies which part of a request is sent for review.
 type Scope string
 
@@ -115,8 +105,7 @@ type ChannelConfig struct {
 	SuspiciousThreshold float64
 	BlockIfBelow        bool
 	CategoryThresholds  map[string]float64
-	QwenActions         map[string]Action
-	Action              Action
+	QwenActions         map[string]RiskLevel
 	Scopes              []Scope
 	SupportsImages      bool
 	MaxInputChars       int
@@ -125,10 +114,9 @@ type ChannelConfig struct {
 	RateLimitBurst      int
 }
 
-// ChannelResult is one provider's normalized verdict.
+// ChannelResult is one provider's normalized risk observation.
 type ChannelResult struct {
 	RiskLevel       RiskLevel          `json:"risk_level"`
-	Action          Action             `json:"action"`
 	Categories      []string           `json:"categories,omitempty"`
 	Scores          map[string]float64 `json:"scores,omitempty"`
 	HighestCategory string             `json:"highest_category,omitempty"`
@@ -160,7 +148,6 @@ type LocalRuleHit struct {
 	RuleID   string    `json:"rule_id"`
 	RuleName string    `json:"rule_name"`
 	Category string    `json:"category"`
-	Action   Action    `json:"action"`
 	Risk     RiskLevel `json:"risk_level"`
 	Severity string    `json:"severity,omitempty"`
 	Scope    Scope     `json:"scope,omitempty"`
@@ -186,7 +173,6 @@ type ImageSummary struct {
 type ModelResult struct {
 	Evaluated       bool
 	RiskLevel       RiskLevel
-	Action          Action
 	Source          string
 	ChannelID       string
 	ChannelName     string
@@ -234,9 +220,10 @@ type Verdict struct {
 	Cached          bool               `json:"cached,omitempty"`
 }
 
-// PolicyOptions are the settings that turn source results into a final verdict.
+// PolicyOptions are the settings that turn risk observations into a final
+// verdict. SuspiciousAction is allow or block.
 type PolicyOptions struct {
-	SuspiciousAction Action
+	SuspiciousAction string
 	FailOpen         bool
 	ImageFailPolicy  string // inherit | allow | error
 	ExposeDetails    bool
@@ -290,27 +277,6 @@ func ValidImageMode(m ImageMode) bool {
 		return true
 	}
 	return false
-}
-
-// ValidAction reports whether a is allow, observe or block.
-func ValidAction(a Action) bool {
-	switch a {
-	case ActionAllow, ActionObserve, ActionBlock:
-		return true
-	}
-	return false
-}
-
-// NormalizeAction maps an empty action to allow and rejects unknown values.
-func NormalizeAction(s string) Action {
-	switch Action(s) {
-	case ActionObserve:
-		return ActionObserve
-	case ActionBlock:
-		return ActionBlock
-	default:
-		return ActionAllow
-	}
 }
 
 // Now is a small indirection so tests can control time without touching the

@@ -100,7 +100,6 @@ func (s *Store) migrate() error {
 			block_if_below        INTEGER NOT NULL DEFAULT 1,
 			category_thresholds   TEXT NOT NULL DEFAULT '{}',
 			qwen_actions          TEXT NOT NULL DEFAULT '',
-			action                TEXT NOT NULL DEFAULT 'block',
 			scopes                TEXT NOT NULL DEFAULT '[]',
 			supports_images       INTEGER NOT NULL DEFAULT 0,
 			max_input_chars       INTEGER NOT NULL DEFAULT 0,
@@ -116,8 +115,8 @@ func (s *Store) migrate() error {
 			name              TEXT NOT NULL,
 			category          TEXT NOT NULL DEFAULT 'custom',
 			severity          TEXT NOT NULL DEFAULT 'high',
-			action            TEXT NOT NULL DEFAULT 'off',
-			risk_level        TEXT NOT NULL DEFAULT 'risky',
+			enabled           INTEGER NOT NULL DEFAULT 1,
+			risk_level        TEXT NOT NULL DEFAULT 'suspicious',
 			match_type        TEXT NOT NULL DEFAULT 'keywords',
 			scopes            TEXT NOT NULL DEFAULT '["current_user"]',
 			keyword_groups    TEXT NOT NULL DEFAULT '[]',
@@ -199,6 +198,7 @@ func (s *Store) migrate() error {
 		{"review_channels", "api_keys", `ALTER TABLE review_channels ADD COLUMN api_keys TEXT NOT NULL DEFAULT '[]'`},
 		{"review_channels", "rate_limit_rps", `ALTER TABLE review_channels ADD COLUMN rate_limit_rps REAL NOT NULL DEFAULT 0`},
 		{"review_channels", "rate_limit_burst", `ALTER TABLE review_channels ADD COLUMN rate_limit_burst INTEGER NOT NULL DEFAULT 0`},
+		{"local_rules", "enabled", `ALTER TABLE local_rules ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`},
 	}
 	for _, c := range additive {
 		has, err := s.hasColumn(c.table, c.column)
@@ -210,6 +210,21 @@ func (s *Store) migrate() error {
 		}
 		if _, err := s.db.Exec(c.ddl); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)
+		}
+	}
+	hasAction, err := s.hasColumn("local_rules", "action")
+	if err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	if hasAction {
+		if _, err := s.db.Exec(`UPDATE local_rules SET risk_level='risky' WHERE action='block'`); err != nil {
+			return fmt.Errorf("migrate local_rules.action: %w", err)
+		}
+		if _, err := s.db.Exec(`UPDATE local_rules SET risk_level='suspicious' WHERE action IN ('observe','off')`); err != nil {
+			return fmt.Errorf("migrate local_rules.action: %w", err)
+		}
+		if _, err := s.db.Exec(`UPDATE local_rules SET enabled=0 WHERE action='off'`); err != nil {
+			return fmt.Errorf("migrate local_rules.action: %w", err)
 		}
 	}
 	if _, err := s.getSetting("settings"); errors.Is(err, sql.ErrNoRows) {

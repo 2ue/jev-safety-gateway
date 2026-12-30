@@ -30,6 +30,22 @@ func init() {
 
 func (p *Provider) Name() string { return "typesafe" }
 
+func (p *Provider) NormalizeConfig(cfg *review.ChannelConfig) {
+	if strings.TrimSpace(cfg.BaseURL) == "" {
+		cfg.BaseURL = "https://api.typesafe.ai"
+	}
+	if strings.TrimSpace(cfg.Model) == "" {
+		cfg.Model = "jev-latest"
+	}
+	if cfg.BlockThreshold == 0 {
+		cfg.BlockThreshold = 0.5
+	}
+	if cfg.SuspiciousThreshold < 0 {
+		cfg.SuspiciousThreshold = 0
+	}
+	cfg.SupportsImages = false
+}
+
 func (p *Provider) Capabilities(_ review.ChannelConfig) review.Capabilities {
 	return review.Capabilities{Text: true, Image: false}
 }
@@ -130,23 +146,22 @@ func (p *Provider) Review(ctx context.Context, cfg review.ChannelConfig, req rev
 	if math.IsNaN(score) || math.IsInf(score, 0) || score < 0 || score > 1 {
 		return review.ChannelResult{}, review.NewProviderError("typesafe", resp.StatusCode, review.ErrCodeInvalidResponse, "score out of range")
 	}
-	risk, action := classify(cfg, score)
+	risk := classify(cfg, score)
 	return review.ChannelResult{
 		RiskLevel:    risk,
-		Action:       action,
 		Score:        &score,
 		HighestScore: score,
 		Model:        cfg.Model,
 	}, nil
 }
 
-func classify(cfg review.ChannelConfig, score float64) (review.RiskLevel, review.Action) {
+func classify(cfg review.ChannelConfig, score float64) review.RiskLevel {
 	blocked := score < cfg.BlockThreshold
 	if !cfg.BlockIfBelow {
 		blocked = score >= cfg.BlockThreshold
 	}
 	if blocked {
-		return review.RiskRisky, review.ActionBlock
+		return review.RiskRisky
 	}
 	if cfg.SuspiciousThreshold > 0 {
 		suspicious := score < cfg.SuspiciousThreshold
@@ -154,8 +169,8 @@ func classify(cfg review.ChannelConfig, score float64) (review.RiskLevel, review
 			suspicious = score >= cfg.SuspiciousThreshold
 		}
 		if suspicious {
-			return review.RiskSuspicious, review.ActionObserve
+			return review.RiskSuspicious
 		}
 	}
-	return review.RiskNone, review.ActionAllow
+	return review.RiskNone
 }

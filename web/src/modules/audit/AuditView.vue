@@ -8,7 +8,6 @@ import * as api from '../../api'
 import { confirmDialog } from '../../confirm'
 import { useConsole } from '../../console'
 import {
-  actionStyle,
   clockOf,
   dateTimeOf,
   decisionStyle,
@@ -940,7 +939,6 @@ onBeforeUnmount(() => {
                     <div class="flex items-center justify-between gap-space-sm flex-wrap">
                       <span class="text-caption-1 font-caption-1 text-on-surface">{{ h.rule_name || h.rule_id }}</span>
                       <div class="flex items-center gap-1.5">
-                        <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-code-badge font-code-badge" :class="actionStyle(h.action).badge">{{ actionStyle(h.action).label }}</span>
                         <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-code-badge font-code-badge" :class="riskStyle(h.risk_level).badge">{{ riskStyle(h.risk_level).label }}</span>
                       </div>
                     </div>
